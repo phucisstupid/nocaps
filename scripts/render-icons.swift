@@ -1,23 +1,17 @@
 import AppKit
 
 func drawIcon(in context: CGContext, size: CGFloat, monochrome: Bool) {
-    context.saveGState()
-    defer { context.restoreGState() }
     context.scaleBy(x: size / 100, y: size / 100)
     if !monochrome {
         context.setFillColor(CGColor(red: 0.08, green: 0.09, blue: 0.11, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: 100, height: 100))
+        context.setFillColor(CGColor(red: 0.15, green: 0.17, blue: 0.20, alpha: 1))
     }
 
     let keycap = CGPath(
         roundedRect: CGRect(x: 9, y: 9, width: 82, height: 82),
         cornerWidth: 16, cornerHeight: 16, transform: nil
     )
-    if !monochrome {
-        context.addPath(keycap)
-        context.setFillColor(CGColor(red: 0.15, green: 0.17, blue: 0.20, alpha: 1))
-        context.fillPath()
-    }
     context.addPath(keycap)
     context.setStrokeColor(
         monochrome
@@ -25,7 +19,7 @@ func drawIcon(in context: CGContext, size: CGFloat, monochrome: Bool) {
             : CGColor(red: 0.45, green: 0.48, blue: 0.53, alpha: 1)
     )
     context.setLineWidth(5.5)
-    context.strokePath()
+    context.drawPath(using: monochrome ? .stroke : .fillStroke)
 
     context.move(to: CGPoint(x: 32, y: 43))
     context.addLine(to: CGPoint(x: 50, y: 61))

@@ -9,19 +9,19 @@ assert(key.release(at: 0) == [])
 assert(key.promote() == [])
 
 // A tap emits Escape only when Caps Lock is released.
-assert(key.press(at: 0) == [])
+assert(key.press(at: 0))
 assert(key.isPressed && !key.isHoldingControl)
 assert(key.release(at: 0.05) == [.escape])
 assert(!key.isPressed)
 
 // The threshold is a hold, even if its timer has not run yet.
-assert(key.press(at: 0) == [])
+assert(key.press(at: 0))
 assert(key.release(at: KeyBehavior.holdDelay) == [.controlDown, .controlUp])
-assert(key.press(at: 0) == [])
+assert(key.press(at: 0))
 assert(key.release(at: 1) == [.controlDown, .controlUp])
 
 // A timer or another input promotes a pending press to Control immediately.
-assert(key.press(at: 0) == [])
+assert(key.press(at: 0))
 assert(key.promote() == [.controlDown])
 assert(key.isPressed && key.isHoldingControl)
 assert(key.promote() == [])
@@ -29,19 +29,19 @@ assert(key.release(at: 0.01) == [.controlUp])
 assert(!key.isPressed && !key.isHoldingControl)
 
 // Repeated presses cannot change the initial timestamp or release held Control.
-assert(key.press(at: 0) == [])
-assert(key.press(at: 0.17) == [])
+assert(key.press(at: 0))
+assert(!key.press(at: 0.17))
 assert(key.release(at: 0.2) == [.controlDown, .controlUp])
-assert(key.press(at: 0) == [])
+assert(key.press(at: 0))
 assert(key.promote() == [.controlDown])
-assert(key.press(at: 0.1) == [])
+assert(!key.press(at: 0.1))
 assert(key.release(at: 0.2) == [.controlUp])
 
 // Disabling or losing the event tap cancels Escape and releases held Control.
-assert(key.press(at: 0) == [])
+assert(key.press(at: 0))
 assert(key.reset() == [])
 assert(key.release(at: 0.05) == [])
-assert(key.press(at: 0) == [])
+assert(key.press(at: 0))
 assert(key.promote() == [.controlDown])
 assert(key.reset() == [.controlUp])
 assert(!key.isPressed && !key.isHoldingControl)
@@ -54,14 +54,12 @@ let caps: KeyboardMapping.Entry = [source: KeyboardMapping.capsUsage, destinatio
 let unrelated: KeyboardMapping.Entry = [source: 0x7_0000_00E3, destination: 0x7_0000_00E0, "vendor": 99]
 let owned: KeyboardMapping.Entry = [source: KeyboardMapping.capsUsage, destination: KeyboardMapping.reservedUsage]
 
-let installed = try KeyboardMapping.installing(in: [caps, unrelated])
-assert(installed == [unrelated, owned])
-let installedWithoutPreviousCaps = try KeyboardMapping.installing(in: [unrelated])
-assert(installedWithoutPreviousCaps == [unrelated, owned])
-let restored = try KeyboardMapping.restoring(in: installed, originalCaps: [caps])
-assert(restored == [unrelated, caps])
-let restoredWithoutPreviousCaps = try KeyboardMapping.restoring(in: installed, originalCaps: [])
-assert(restoredWithoutPreviousCaps == [unrelated])
+for original in [[caps], []] {
+    let installed = try KeyboardMapping.installing(in: original + [unrelated])
+    assert(installed == [unrelated, owned])
+    let restored = try KeyboardMapping.restoring(in: installed, originalCaps: original)
+    assert(restored == [unrelated] + original)
+}
 
 let externallyChanged = [unrelated, caps]
 let restoredAfterExternalChange = try KeyboardMapping.restoring(in: externallyChanged, originalCaps: [])
@@ -69,32 +67,15 @@ assert(restoredAfterExternalChange == externallyChanged)
 let restoredAfterExternalRemoval = try KeyboardMapping.restoring(in: [unrelated], originalCaps: [caps])
 assert(restoredAfterExternalRemoval == [unrelated])
 
-func expectMappingError(_ operation: () throws -> [KeyboardMapping.Entry]) {
-    do {
-        _ = try operation()
-        assertionFailure("Expected a malformed mapping or reserved-key collision to fail")
-    } catch {}
+let reservedMappings: [KeyboardMapping.Entry] = [
+    [source: KeyboardMapping.reservedUsage, destination: 0x7_0000_0004],
+    [source: 0x7_0000_0004, destination: KeyboardMapping.reservedUsage],
+]
+let incompleteCaps = [source: KeyboardMapping.capsUsage]
+for invalid in reservedMappings + [incompleteCaps, [destination: 0x7_0000_0004]] {
+    expectMappingError { try KeyboardMapping.installing(in: [invalid]) }
 }
-
-expectMappingError { try KeyboardMapping.installing(in: [[source: KeyboardMapping.capsUsage]]) }
-expectMappingError { try KeyboardMapping.installing(in: [[destination: 0x7_0000_0004]]) }
-expectMappingError {
-    try KeyboardMapping.installing(in: [
-        [
-            source: KeyboardMapping.reservedUsage,
-            destination: 0x7_0000_0004,
-        ]
-    ])
-}
-expectMappingError {
-    try KeyboardMapping.installing(in: [
-        [
-            source: 0x7_0000_0004,
-            destination: KeyboardMapping.reservedUsage,
-        ]
-    ])
-}
-expectMappingError { try KeyboardMapping.restoring(in: [[source: KeyboardMapping.capsUsage]], originalCaps: []) }
+expectMappingError { try KeyboardMapping.restoring(in: [incompleteCaps], originalCaps: []) }
 
 print("KeyBehavior and KeyboardMapping: all checks passed")
 
@@ -125,7 +106,7 @@ for (keyCode, pressedBit, otherBit, genericFlag) in modifiers {
     assert(!KeyRemapper.isModifierDown(up))
 
     var pendingCaps = KeyBehavior()
-    _ = pendingCaps.press(at: 0)
+    pendingCaps.press(at: 0)
     if KeyRemapper.isModifierDown(up) {
         _ = pendingCaps.promote()
     }
@@ -140,29 +121,29 @@ print("Modifier events: left/right Shift, Control, Command, Option, Fn, and modi
 
 let ordinaryKey = modifierEvent(kVK_ANSI_A, flags: [])
 let capsKey = modifierEvent(kVK_F20, flags: [])
-assert(!KeyRemapper.needsHandling(type: .keyDown, event: ordinaryKey, capsPressed: false))
-assert(!KeyRemapper.needsHandling(type: .keyUp, event: ordinaryKey, capsPressed: false))
-assert(!KeyRemapper.needsHandling(type: .flagsChanged, event: capsKey, capsPressed: false))
-assert(KeyRemapper.needsHandling(type: .keyDown, event: capsKey, capsPressed: false))
-assert(KeyRemapper.needsHandling(type: .keyUp, event: capsKey, capsPressed: false))
-assert(KeyRemapper.needsHandling(type: .keyDown, event: ordinaryKey, capsPressed: true))
-assert(KeyRemapper.needsHandling(type: .keyUp, event: ordinaryKey, capsPressed: true))
-assert(KeyRemapper.needsHandling(type: .flagsChanged, event: ordinaryKey, capsPressed: true))
+assert(!KeyRemapper.handling(type: .keyDown, event: ordinaryKey, capsPressed: false).needed)
+assert(!KeyRemapper.handling(type: .keyUp, event: ordinaryKey, capsPressed: false).needed)
+assert(!KeyRemapper.handling(type: .flagsChanged, event: capsKey, capsPressed: false).needed)
+assert(KeyRemapper.handling(type: .keyDown, event: capsKey, capsPressed: false).needed)
+assert(KeyRemapper.handling(type: .keyUp, event: capsKey, capsPressed: false).needed)
+assert(KeyRemapper.handling(type: .keyDown, event: ordinaryKey, capsPressed: true).needed)
+assert(KeyRemapper.handling(type: .keyUp, event: ordinaryKey, capsPressed: true).needed)
+assert(KeyRemapper.handling(type: .flagsChanged, event: ordinaryKey, capsPressed: true).needed)
 
 try KeyboardMapping.verify(in: [unrelated, owned])
-for conflicting in [
-    [unrelated],
-    [unrelated, caps],
-    [owned, [source: KeyboardMapping.reservedUsage, destination: 0x7_0000_0004]],
-    [owned, [source: 0x7_0000_0004, destination: KeyboardMapping.reservedUsage]],
-    [owned, [source: 0x7_0000_0004]],
-] {
-    do {
-        try KeyboardMapping.verify(in: conflicting)
-        assertionFailure("Expected an external mapping change to fail verification")
-    } catch {}
+let conflictingMappings = reservedMappings + [[source: 0x7_0000_0004]]
+for conflicting in [[unrelated], [unrelated, caps]] + conflictingMappings.map({ [owned, $0] }) {
+    expectMappingError { try KeyboardMapping.verify(in: conflicting) }
 }
 print("Idle keyboard filtering and active mapping-conflict checks passed")
 
-try checkKeyboardMappingRecovery()
-runKeyRemapperChecks()
+try withTestDirectory("recovery", checkKeyboardMappingRecovery)
+try runKeyRemapperChecks()
+
+func withTestDirectory(_ name: String, _ check: (URL) throws -> Void) throws {
+    let files = FileManager.default
+    let directory = files.temporaryDirectory.appendingPathComponent("nocaps-\(name)-\(UUID().uuidString)")
+    try files.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? files.removeItem(at: directory) }
+    try check(directory)
+}

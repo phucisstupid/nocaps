@@ -29,10 +29,11 @@ struct KeyBehavior {
         return false
     }
 
-    mutating func press(at time: TimeInterval) -> [KeyAction] {
-        guard !isPressed else { return [] }
+    @discardableResult
+    mutating func press(at time: TimeInterval) -> Bool {
+        guard !isPressed else { return false }
         state = .pending(time)
-        return []
+        return true
     }
 
     mutating func promote() -> [KeyAction] {

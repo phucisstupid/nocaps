@@ -39,8 +39,7 @@ check_build() {
     local expected="$1" result=0
     shift
     rm -f "$SIGNING_CHECK_DIR/compiler-reached" "$SIGNING_CHECK_DIR/security-reached"
-    "$BASH" scripts/build.sh "$@" > "$SIGNING_CHECK_DIR/output" 2>&1 || result=$?
-    output="$(cat "$SIGNING_CHECK_DIR/output")"
+    output="$("$BASH" scripts/build.sh "$@" 2>&1)" || result=$?
     if [[ "$result" != "$expected" ]]; then
         printf '%s\n' "$output" >&2
         printf 'Expected exit %s, got %s for %s\n' "$expected" "$result" "$SIGNING_CHECK_CASE" >&2

@@ -23,13 +23,6 @@ final class KeyboardMapping {
         var originalCaps: [String: [Entry]] = [:]
     }
 
-    private struct MappingError: LocalizedError {
-        let message: String
-        var errorDescription: String? {
-            message
-        }
-    }
-
     private lazy var client = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
     private var manager: IOHIDManager?
     private var cachedKeyboards: [Keyboard] = []
@@ -81,44 +74,36 @@ final class KeyboardMapping {
         keyboardChangePending = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.keyboardChangePending = false
-            let generation = self.keyboardChangeGeneration
-            self.onKeyboardsChanged?(true)
+            keyboardChangePending = false
+            let generation = keyboardChangeGeneration
+            onKeyboardsChanged?(true)
             // shortcut: publication after 1s needs manual refresh; add readiness tracking if keyboards exceed this delay.
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-                guard let self, self.keyboardChangeGeneration == generation else { return }
-                self.onKeyboardsChanged?(false)
+                guard let self, keyboardChangeGeneration == generation else { return }
+                onKeyboardsChanged?(false)
             }
         }
     }
 
     static func installing(in mappings: [Entry]) throws -> [Entry] {
         try validate(mappings)
-        guard !mappings.contains(where: { $0[sourceKey] == reservedUsage || $0[destinationKey] == reservedUsage })
-        else {
-            throw MappingError(
-                message: "F20 is already used by another keyboard mapping. Remove that mapping before enabling NoCaps."
-            )
-        }
-        return mappings.filter { $0[sourceKey] != capsUsage } + [ownedEntry]
+        try checkReservedUsage(in: mappings)
+        return mappings.filter { !isCapsMapping($0) } + [ownedEntry]
     }
 
     static func restoring(in mappings: [Entry], originalCaps: [Entry]) throws -> [Entry] {
         try validate(mappings)
-        try validate(originalCaps)
-        guard originalCaps.allSatisfy({ $0[sourceKey] == capsUsage }) else {
-            throw MappingError(message: "NoCaps' recovery file contains an invalid Caps Lock mapping.")
-        }
-        guard mappings.filter({ $0[sourceKey] == capsUsage }) == [ownedEntry] else { return mappings }
-        return mappings.filter { $0[sourceKey] != capsUsage } + originalCaps
+        try validateOriginalCaps(originalCaps)
+        guard mappings.filter(isCapsMapping) == [ownedEntry] else { return mappings }
+        return mappings.filter { !isCapsMapping($0) } + originalCaps
     }
 
     static func verify(in mappings: [Entry]) throws {
         try validate(mappings)
-        guard mappings.filter({ $0[sourceKey] == capsUsage }) == [ownedEntry] else {
-            throw MappingError(message: "Another app changed Caps Lock. Disable NoCaps before enabling it again.")
+        guard mappings.filter(isCapsMapping) == [ownedEntry] else {
+            throw NoCapsError("Another app changed Caps Lock. Disable NoCaps before enabling it again.")
         }
-        _ = try installing(in: mappings.filter { $0[sourceKey] != capsUsage })
+        try checkReservedUsage(in: mappings.filter { !isCapsMapping($0) })
     }
 
     func verify() throws {
@@ -136,7 +121,7 @@ final class KeyboardMapping {
                 try Self.verify(in: current)
             } else {
                 let updated = try Self.installing(in: current)
-                journal.originalCaps[keyboard.id] = current.filter { $0[Self.sourceKey] == Self.capsUsage }
+                journal.originalCaps[keyboard.id] = current.filter(Self.isCapsMapping)
                 try saveJournal(journal)
                 try keyboard.writeMappings(updated)
             }
@@ -164,9 +149,7 @@ final class KeyboardMapping {
                 journal.originalCaps.removeValue(forKey: keyboard.id)
                 try saveJournal(journal)
             } catch {
-                if firstError == nil {
-                    firstError = error
-                }
+                firstError = firstError ?? error
             }
         }
         if let firstError {
@@ -174,24 +157,39 @@ final class KeyboardMapping {
         }
     }
 
+    private static func isCapsMapping(_ entry: Entry) -> Bool {
+        entry[sourceKey] == capsUsage
+    }
+
+    private static func validateOriginalCaps(_ mappings: [Entry]) throws {
+        try validate(mappings)
+        guard mappings.allSatisfy(isCapsMapping) else {
+            throw NoCapsError("NoCaps' recovery file contains an invalid Caps Lock mapping.")
+        }
+    }
+
+    private static func checkReservedUsage(in mappings: [Entry]) throws {
+        if mappings.contains(where: { $0[sourceKey] == reservedUsage || $0[destinationKey] == reservedUsage }) {
+            throw NoCapsError(
+                "F20 is already used by another keyboard mapping. Remove that mapping before enabling NoCaps.")
+        }
+    }
+
     private static func validate(_ mappings: [Entry]) throws {
         guard mappings.allSatisfy({ $0[sourceKey] != nil && $0[destinationKey] != nil }) else {
-            throw MappingError(
-                message: "The keyboard has an invalid UserKeyMapping property. NoCaps left it unchanged."
-            )
+            throw NoCapsError("The keyboard has an invalid UserKeyMapping property. NoCaps left it unchanged.")
         }
     }
 
     private func keyboards() throws -> [Keyboard] {
         if let listKeyboards { return try listKeyboards() }
         guard let services = IOHIDEventSystemClientCopyServices(client) as? [IOHIDServiceClient] else {
-            throw MappingError(
-                message: "macOS did not provide access to keyboard services. Check NoCaps' permissions and reopen it."
-            )
+            throw NoCapsError(
+                "macOS did not provide access to keyboard services. Check NoCaps' permissions and reopen it.")
         }
         return try services.filter { IOHIDServiceClientConformsTo($0, 1, 6) != 0 }.map { service in
             guard let id = IOHIDServiceClientGetRegistryID(service) as? NSNumber else {
-                throw MappingError(message: "macOS returned an invalid keyboard identifier. NoCaps left it unchanged.")
+                throw NoCapsError("macOS returned an invalid keyboard identifier. NoCaps left it unchanged.")
             }
             return Keyboard(
                 id: id.stringValue,
@@ -209,23 +207,18 @@ final class KeyboardMapping {
             try Self.validate(mappings)
             return mappings
         } catch {
-            throw MappingError(
-                message: "The keyboard has an unreadable UserKeyMapping property. NoCaps left it unchanged."
-            )
+            throw NoCapsError("The keyboard has an unreadable UserKeyMapping property. NoCaps left it unchanged.")
         }
     }
 
     private static func setMappings(_ mappings: [Entry], for service: IOHIDServiceClient) throws {
         guard IOHIDServiceClientSetProperty(service, propertyKey, mappings as CFArray) else {
-            throw MappingError(
-                message:
-                    "macOS refused to update Caps Lock. NoCaps kept its recovery file; reopen it to restore the key."
-            )
+            throw NoCapsError(
+                "macOS refused to update Caps Lock. NoCaps kept its recovery file; reopen it to restore the key.")
         }
         guard try Self.mappings(for: service) == mappings else {
-            throw MappingError(
-                message:
-                    "The Caps Lock mapping could not be verified. NoCaps kept its recovery file; reopen it to restore the key."
+            throw NoCapsError(
+                "The Caps Lock mapping could not be verified. NoCaps kept its recovery file; reopen it to restore the key."
             )
         }
     }
@@ -236,50 +229,34 @@ final class KeyboardMapping {
         do {
             let journal = try PropertyListDecoder().decode(Journal.self, from: Data(contentsOf: journalURL))
             guard journal.bootSession == bootSession else { return Journal(bootSession: bootSession) }
-            for original in journal.originalCaps.values {
-                try Self.validate(original)
-                guard original.allSatisfy({ $0[Self.sourceKey] == Self.capsUsage }) else {
-                    throw MappingError(message: "Invalid recovery entries.")
-                }
-            }
+            try journal.originalCaps.values.forEach(Self.validateOriginalCaps)
             return journal
         } catch {
-            throw MappingError(
-                message:
-                    "NoCaps could not read its keyboard recovery file. Caps Lock was left unchanged. File: \(journalURL.path)"
+            throw NoCapsError(
+                "NoCaps could not read its keyboard recovery file. Caps Lock was left unchanged. File: \(journalURL.path)"
             )
         }
     }
 
     private func saveJournal(_ journal: Journal) throws {
+        let files = FileManager.default
         if journal.originalCaps.isEmpty {
-            if FileManager.default
-                .fileExists(atPath: journalURL.path)
-            {
-                try FileManager.default.removeItem(at: journalURL)
+            if files.fileExists(atPath: journalURL.path) {
+                try files.removeItem(at: journalURL)
             }
             return
         }
-        try FileManager.default.createDirectory(
-            at: journalURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
+        try files.createDirectory(at: journalURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try PropertyListEncoder().encode(journal).write(to: journalURL, options: .atomic)
     }
 
     private func currentBootSession() throws -> String {
+        let unavailable = NoCapsError(
+            "NoCaps could not identify this macOS boot session. Caps Lock was left unchanged.")
         var size = 0
-        guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 else {
-            throw MappingError(
-                message: "NoCaps could not identify this macOS boot session. Caps Lock was left unchanged."
-            )
-        }
+        guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 else { throw unavailable }
         var bytes = [CChar](repeating: 0, count: size)
-        guard sysctlbyname("kern.bootsessionuuid", &bytes, &size, nil, 0) == 0 else {
-            throw MappingError(
-                message: "NoCaps could not identify this macOS boot session. Caps Lock was left unchanged."
-            )
-        }
+        guard sysctlbyname("kern.bootsessionuuid", &bytes, &size, nil, 0) == 0 else { throw unavailable }
         return String(cString: bytes)
     }
 }

@@ -1,7 +1,7 @@
 import AppKit
 import Carbon
 
-func runKeyRemapperChecks() {
+func runKeyRemapperChecks() throws {
     let source = CGEventSource(stateID: .privateState)
     let syntheticControl: CGEventFlags = [.maskControl, CGEventFlags(rawValue: 1)]
     let chordFlags = syntheticControl.union(.maskShift)
@@ -29,18 +29,28 @@ func runKeyRemapperChecks() {
         assert(release.flags == chordFlags)
     }
 
-    var down: [CGEvent] = []
-    KeyRemapper.emitEvents(
-        for: .controlDown, flags: .maskShift,
-        physicalFlags: {
-            assertionFailure("Pressing synthetic Control must not read physical flags")
+    func capture(
+        _ action: KeyAction, flags: CGEventFlags,
+        physicalFlags: () -> CGEventFlags = {
+            assertionFailure("Unexpected read of physical flags")
             return []
-        }, source: source, emit: { down.append($0) }
-    )
-    assert(down.count == 1 && down[0].type == .flagsChanged)
-    assert(down[0].getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_Control))
-    assert(down[0].flags == chordFlags)
-    assert(down[0].getIntegerValueField(.eventSourceUserData) == marker)
+        }
+    ) -> [CGEvent] {
+        var events: [CGEvent] = []
+        KeyRemapper.emitEvents(for: action, flags: flags, physicalFlags: physicalFlags, source: source) {
+            events.append($0)
+        }
+        return events
+    }
+
+    func checkControl(_ events: [CGEvent], flags: CGEventFlags) {
+        assert(events.count == 1 && events[0].type == .flagsChanged)
+        assert(events[0].getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_Control))
+        assert(events[0].flags == flags)
+        assert(events[0].getIntegerValueField(.eventSourceUserData) == marker)
+    }
+
+    checkControl(capture(.controlDown, flags: .maskShift), flags: chordFlags)
 
     for physical in [
         CGEventFlags(), .maskShift,
@@ -48,29 +58,15 @@ func runKeyRemapperChecks() {
         [.maskShift, .maskControl, CGEventFlags(rawValue: 0x2000)],
     ] {
         var reads = 0
-        var up: [CGEvent] = []
-        KeyRemapper.emitEvents(
-            for: .controlUp, flags: chordFlags,
-            physicalFlags: {
-                reads += 1
-                return physical
-            }, source: source, emit: { up.append($0) }
-        )
+        let up = capture(.controlUp, flags: chordFlags) {
+            reads += 1
+            return physical
+        }
         assert(reads == 1)
-        assert(up.count == 1 && up[0].type == .flagsChanged)
-        assert(up[0].getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_Control))
-        assert(up[0].flags == physical)
-        assert(up[0].getIntegerValueField(.eventSourceUserData) == marker)
+        checkControl(up, flags: physical)
     }
 
-    var escape: [CGEvent] = []
-    KeyRemapper.emitEvents(
-        for: .escape, flags: [.maskShift, .maskAlternate],
-        physicalFlags: {
-            assertionFailure("Escape must not read physical flags")
-            return []
-        }, source: source, emit: { escape.append($0) }
-    )
+    let escape = capture(.escape, flags: [.maskShift, .maskAlternate])
     assert(escape.map(\.type) == [.keyDown, .keyUp])
     for event in escape {
         assert(event.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_Escape))
@@ -78,22 +74,15 @@ func runKeyRemapperChecks() {
         assert(event.getIntegerValueField(.eventSourceUserData) == marker)
     }
     print("Control flag preservation and in-memory synthetic events passed")
-    do {
-        try checkControlCleanup()
-    } catch {
-        fatalError("Control cleanup check failed: \(error)")
-    }
+    try withTestDirectory("control-cleanup", checkControlCleanup)
 }
 
 private struct SimulatedRestoreFailure: Error {}
 
-private func checkControlCleanup() throws {
+private func checkControlCleanup(in directory: URL) throws {
     let files = FileManager.default
-    let directory = files.temporaryDirectory.appendingPathComponent("nocaps-control-cleanup-\(UUID().uuidString)")
-    try files.createDirectory(at: directory, withIntermediateDirectories: true)
-    defer { try? files.removeItem(at: directory) }
     var held = KeyBehavior()
-    _ = held.press(at: 0)
+    held.press(at: 0)
     assert(held.promote() == [.controlDown])
     let caps: KeyboardMapping.Entry = [
         KeyboardMapping.sourceKey: KeyboardMapping.capsUsage,
