@@ -1,10 +1,8 @@
 #pragma once
 
-#include <array>
 #include <cstdint>
 
-enum class KeyAction { none, controlDown, controlUp, escape };
-using KeyActions = std::array<KeyAction, 2>;
+enum class KeyAction { none, controlDown, controlUp, controlTap, escape };
 
 class KeyBehavior {
 public:
@@ -13,36 +11,27 @@ public:
     bool isPressed() const { return state_ != State::idle; }
     bool isHoldingControl() const { return state_ == State::holding; }
 
-    KeyActions press(std::uint64_t time) {
-        if (!isPressed()) {
-            state_ = State::pending;
-            pressedAt_ = time;
-        }
-        return {};
+    void press(std::uint64_t time) {
+        if (isPressed()) return;
+        state_ = State::pending;
+        pressedAt_ = time;
     }
 
-    KeyActions promote() {
-        if (state_ != State::pending) return {};
+    KeyAction promote() {
+        if (state_ != State::pending) return KeyAction::none;
         state_ = State::holding;
-        return {KeyAction::controlDown};
+        return KeyAction::controlDown;
     }
 
-    KeyActions release(std::uint64_t time) {
+    KeyAction release(std::uint64_t time) {
         const auto previous = state_;
-        state_ = State::idle;
-        if (previous == State::holding) return {KeyAction::controlUp};
-        if (previous == State::pending) {
-            if (time - pressedAt_ < holdDelay) return {KeyAction::escape};
-            return {KeyAction::controlDown, KeyAction::controlUp};
-        }
-        return {};
+        reset();
+        if (previous == State::holding) return KeyAction::controlUp;
+        if (previous == State::idle) return KeyAction::none;
+        return time - pressedAt_ < holdDelay ? KeyAction::escape : KeyAction::controlTap;
     }
 
-    KeyActions reset() {
-        const bool holding = isHoldingControl();
-        state_ = State::idle;
-        return holding ? KeyActions{KeyAction::controlUp} : KeyActions{};
-    }
+    void reset() { state_ = State::idle; }
 
 private:
     enum class State { idle, pending, holding };

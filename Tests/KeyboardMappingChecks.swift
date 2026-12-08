@@ -11,18 +11,15 @@ private func readMappingJournal(_ url: URL) throws -> StoredMappingJournal {
     try PropertyListDecoder().decode(StoredMappingJournal.self, from: Data(contentsOf: url))
 }
 
-private func expectRecoveryFailure(_ operation: () throws -> Void) {
+func expectMappingError<T>(_ operation: () throws -> T) {
     do {
-        try operation()
-        assertionFailure("Expected keyboard recovery to fail")
+        _ = try operation()
+        assertionFailure("Expected keyboard mapping operation to fail")
     } catch {}
 }
 
-func checkKeyboardMappingRecovery() throws {
+func checkKeyboardMappingRecovery(in directory: URL) throws {
     let files = FileManager.default
-    let directory = files.temporaryDirectory.appendingPathComponent("nocaps-recovery-\(UUID().uuidString)")
-    try files.createDirectory(at: directory, withIntermediateDirectories: true)
-    defer { try? files.removeItem(at: directory) }
     let journalURL = directory.appendingPathComponent("NoCaps/keyboard-mapping.plist")
     let source = KeyboardMapping.sourceKey
     let destination = KeyboardMapping.destinationKey
@@ -64,7 +61,7 @@ func checkKeyboardMappingRecovery() throws {
     let addedUnrelated: KeyboardMapping.Entry = [source: 0x7_0000_0005, destination: 0x7_0000_0006]
     current["first"] = [changedUnrelated, owned, addedUnrelated]
     failFirstRestore = true
-    expectRecoveryFailure { try mapping.restore() }
+    expectMappingError { try mapping.restore() }
     assert(current["first"] == [changedUnrelated, owned, addedUnrelated])
     assert(current["second"] == [unrelated])
     let retainedJournal = try readMappingJournal(journalURL)
@@ -86,7 +83,7 @@ func checkKeyboardMappingRecovery() throws {
         current = ["first": [caps, unrelated], "second": [unrelated]]
         failSecondInstallAfterChange = failAfterChange
         let partial = KeyboardMapping(journalURL: journalURL, keyboards: { keyboards })
-        expectRecoveryFailure { _ = try partial.apply() }
+        expectMappingError { try partial.apply() }
         assert(current["first"] == [unrelated, owned])
         assert(current["second"] == (failAfterChange ? [unrelated, owned] : [unrelated]))
         let partialJournal = try readMappingJournal(journalURL)
@@ -102,25 +99,15 @@ func checkKeyboardMappingRecovery() throws {
     // A file where the recovery directory belongs makes persistence fail deterministically.
     let blockedDirectory = directory.appendingPathComponent("blocked")
     try Data("not a directory".utf8).write(to: blockedDirectory)
-    var blockedMappings = [caps, unrelated]
-    var blockedWrites = 0
+    let blockedKeyboard = KeyboardMapping.Keyboard(
+        id: "blocked", readMappings: { [caps, unrelated] },
+        writeMappings: { _ in assertionFailure("Attempted to change Caps Lock before saving recovery data") }
+    )
     let blocked = KeyboardMapping(
         journalURL: blockedDirectory.appendingPathComponent("keyboard-mapping.plist"),
-        keyboards: {
-            [
-                KeyboardMapping.Keyboard(
-                    id: "blocked",
-                    readMappings: { blockedMappings },
-                    writeMappings: {
-                        blockedWrites += 1
-                        blockedMappings = $0
-                    }
-                )
-            ]
-        }
+        keyboards: { [blockedKeyboard] }
     )
-    expectRecoveryFailure { _ = try blocked.apply() }
-    assert(blockedWrites == 0 && blockedMappings == [caps, unrelated])
+    expectMappingError { try blocked.apply() }
     print(
         "Keyboard recovery: write-ahead journal, partial installs, persistence failure, and failed-restore retry passed"
     )

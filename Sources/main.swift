@@ -5,9 +5,9 @@ import ServiceManagement
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let remapper = KeyRemapper()
-    private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+    private let appTitle =
+        "NoCaps \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?")"
     private var statusItem: NSStatusItem!
-    private var status = "Starting…"
     private let toggle = NSMenuItem(title: "Enable NoCaps", action: #selector(toggleEnabled), keyEquivalent: "")
     private let launchAtLogin = NSMenuItem(
         title: "Launch at Login",
@@ -25,40 +25,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var trusted = false
     private var secureInput = false
     private var cleanupPending = false
-    private var keyboardCount = 0
+    private var hasKeyboard = false
     private var enabled = true
     private var lastError: String?
+
+    private var pauseReason: String? {
+        if !enabled { return lastError == nil ? "Paused" : "Paused — needs attention" }
+        if !trusted { return "Keyboard access required" }
+        if secureInput { return "Paused during Secure Input" }
+        if !session.isActive { return "Paused while session is inactive" }
+        return nil
+    }
 
     func applicationDidFinishLaunching(_: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let icon = Bundle.main.url(forResource: "NoCapsMenu", withExtension: "pdf").flatMap(NSImage.init(contentsOf:))
         icon?.isTemplate = true
-        icon?.accessibilityDescription = "NoCaps \(version)"
+        icon?.accessibilityDescription = appTitle
         statusItem.button?.image = icon
-        statusItem.button?.toolTip = "NoCaps \(version)"
+        statusItem.button?.toolTip = appTitle
         let menu = NSMenu()
         menu.delegate = self
-        menu.addItem(NSMenuItem(title: "NoCaps \(version)", action: nil, keyEquivalent: ""))
+        menu.addItem(withTitle: appTitle, action: nil, keyEquivalent: "")
         menu.addItem(.separator())
-        toggle.target = self
-        menu.addItem(toggle)
-        launchAtLogin.target = self
-        menu.addItem(launchAtLogin)
-        permissions.target = self
-        menu.addItem(permissions)
-        details.target = self
-        menu.addItem(details)
+        for item in [toggle, launchAtLogin, permissions, details] {
+            item.target = self
+            menu.addItem(item)
+        }
         menu.addItem(.separator())
-        let quit = NSMenuItem(title: "Quit NoCaps", action: #selector(quitApp), keyEquivalent: "q")
-        quit.target = self
-        menu.addItem(quit)
+        menu.addItem(withTitle: "Quit NoCaps", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+            .target = NSApp
         statusItem.menu = menu
         let center = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
-            center.addObserver(self, selector: #selector(suspend), name: name, object: nil)
-        }
-        for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
-            center.addObserver(self, selector: #selector(resume), name: name, object: nil)
+        for name in [
+            NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification,
+            NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification,
+        ] {
+            center.addObserver(self, selector: #selector(sessionChanged), name: name, object: nil)
         }
         session.resume()
         remapper.onAccessChanged = { [weak self] in
@@ -71,12 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lastError = error.localizedDescription
             cleanupPending = true
         }
-        trusted = CGPreflightPostEventAccess()
-        if !trusted {
-            openPermissions()
-        } else {
-            refresh()
-        }
+        refresh(requestingAccess: true)
         updateLoginItem()
     }
 
@@ -86,37 +84,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         secureInput = IsSecureEventInputEnabled()
         do {
-            if cleanupPending {
-                try remapper.stop()
-                cleanupPending = false
-            }
-            if enabled, trusted, !secureInput, session.isActive {
+            if cleanupPending { try stopRemapping() }
+            if pauseReason == nil {
                 if !remapper.isRunning || keyboardsChanged {
-                    keyboardCount = try remapper.start()
+                    hasKeyboard = try remapper.start() > 0
                 }
-                status = keyboardCount > 0 ? "Active" : "Waiting for a keyboard"
                 lastError = nil
-            } else {
-                if remapper.isRunning || keyboardsChanged {
-                    cleanupPending = true
-                    try remapper.stop()
-                    cleanupPending = false
-                }
-                if !enabled {
-                    status = lastError == nil ? "Paused" : "Paused — needs attention"
-                } else if !trusted {
-                    status = "Keyboard access required"
-                } else if secureInput {
-                    status = "Paused during Secure Input"
-                } else {
-                    status = "Paused while session is inactive"
-                }
+            } else if remapper.isRunning || keyboardsChanged {
+                try stopRemapping()
             }
         } catch {
             handleError(error)
         }
-        updateMenu()
-        updateSafetyTimer()
+        updateStatus()
     }
 
     private func pollSafety() {
@@ -132,8 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard remapper.isRunning else { return }
         do { try remapper.verifyMapping() } catch {
             handleError(error)
-            updateMenu()
-            updateSafetyTimer()
+            updateStatus()
         }
     }
 
@@ -153,21 +132,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func handleError(_ error: Error) {
         enabled = false
         lastError = error.localizedDescription
-        status = "Paused — needs attention"
-        cleanupPending = true
         // A partial install must be restored before removing the event listener.
-        do {
-            try remapper.stop()
-            cleanupPending = false
-        } catch {}
+        try? stopRemapping()
     }
 
-    private func updateMenu() {
+    private func stopRemapping() throws {
+        cleanupPending = true
+        try remapper.stop()
+        cleanupPending = false
+    }
+
+    private func updateStatus() {
+        let pauseReason = self.pauseReason
+        let status = pauseReason ?? (hasKeyboard ? "Active" : "Waiting for a keyboard")
         toggle.state = enabled ? .on : .off
         permissions.isHidden = trusted
         details.isHidden = lastError == nil
-        statusItem.button?.appearsDisabled = status != "Active"
-        statusItem.button?.toolTip = lastError ?? "NoCaps \(version) — \(status.lowercased())"
+        statusItem.button?.appearsDisabled = pauseReason != nil || !hasKeyboard
+        statusItem.button?.toolTip = lastError ?? "\(appTitle) — \(status.lowercased())"
+        updateSafetyTimer()
     }
 
     private func updateLoginItem() {
@@ -185,16 +168,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleEnabled() {
         enabled.toggle()
         lastError = nil
-        if enabled {
-            trusted = CGPreflightPostEventAccess()
-        }
-        if enabled, !trusted {
+        refresh(requestingAccess: enabled)
+        showLastError()
+    }
+
+    private func refresh(requestingAccess: Bool) {
+        if requestingAccess { trusted = CGPreflightPostEventAccess() }
+        if requestingAccess && !trusted {
             openPermissions()
         } else {
             refresh()
-        }
-        if let lastError {
-            showError(lastError)
         }
     }
 
@@ -233,18 +216,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateLoginItem()
     }
 
-    @objc private func suspend() {
-        session.suspend()
-        refresh()
-    }
-
-    @objc private func resume() {
-        session.resume()
-        refresh(checkPermission: true)
-    }
-
-    @objc private func quitApp() {
-        NSApp.terminate(nil)
+    @objc private func sessionChanged(_ notification: Notification) {
+        let resuming =
+            notification.name == NSWorkspace.didWakeNotification
+            || notification.name == NSWorkspace.sessionDidBecomeActiveNotification
+        if resuming { session.resume() } else { session.suspend() }
+        refresh(checkPermission: resuming)
     }
 
     @objc private func showLastError() {
@@ -255,12 +232,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
         do {
-            try remapper.stop()
+            try stopRemapping()
             return .terminateNow
         } catch {
             handleError(error)
-            updateMenu()
-            updateSafetyTimer()
+            updateStatus()
             showError(
                 "Caps Lock could not be restored. \(error.localizedDescription)\nTry quitting again, or restart your Mac to clear the temporary remap."
             )

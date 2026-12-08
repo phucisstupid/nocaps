@@ -17,11 +17,9 @@ public:
 
     bool physicalEvent(bool down, bool capsHolding) {
         physicalLeftDown = down;
-        if (!down && capsHolding) {
-            // Suppress physical key-up until Caps releases its share of Control.
-            syntheticLeftDown = true;
-            return true;
-        }
-        return false;
+        if (down || !capsHolding) return false;
+        // Suppress physical key-up until Caps releases its share of Control.
+        syntheticLeftDown = true;
+        return true;
     }
 };
