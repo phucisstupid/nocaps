@@ -17,6 +17,8 @@ final class KeyboardMapping {
     static let sourceKey = "HIDKeyboardModifierMappingSrc"
     static let destinationKey = "HIDKeyboardModifierMappingDst"
     private static let ownedEntry: Entry = [sourceKey: capsUsage, destinationKey: reservedUsage]
+    private static let ownedMappings = [ownedEntry]
+    private static let ownedMappingProperty = ownedMappings as CFArray
 
     private struct Journal: Codable {
         var bootSession: String
@@ -99,6 +101,7 @@ final class KeyboardMapping {
     }
 
     static func verify(in mappings: [Entry]) throws {
+        if mappings == ownedMappings { return }
         try validate(mappings)
         guard mappings.filter(isCapsMapping) == [ownedEntry] else {
             throw NoCapsError("Another app changed Caps Lock. Disable NoCaps before enabling it again.")
@@ -201,6 +204,12 @@ final class KeyboardMapping {
 
     private static func mappings(for service: IOHIDServiceClient) throws -> [Entry] {
         guard let property = IOHIDServiceClientCopyProperty(service, propertyKey) else { return [] }
+        return try decodeMappings(property)
+    }
+
+    static func decodeMappings(_ property: CFTypeRef) throws -> [Entry] {
+        // The live snapshot with only our mapping needs no binary property-list round trip.
+        if CFEqual(property, ownedMappingProperty) { return ownedMappings }
         do {
             let data = try PropertyListSerialization.data(fromPropertyList: property, format: .binary, options: 0)
             let mappings = try PropertyListDecoder().decode([Entry].self, from: data)

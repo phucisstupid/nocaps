@@ -83,7 +83,7 @@ private func checkControlCleanup(in directory: URL) throws {
     let files = FileManager.default
     var held = KeyBehavior()
     held.press(at: 0)
-    assert(held.promote() == [.controlDown])
+    assert(held.promote() == .one(.controlDown))
     let caps: KeyboardMapping.Entry = [
         KeyboardMapping.sourceKey: KeyboardMapping.capsUsage,
         KeyboardMapping.destinationKey: 0x7_0000_0004,

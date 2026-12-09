@@ -5,48 +5,48 @@ checkSessionState()
 
 var key = KeyBehavior()
 assert(!key.isPressed && !key.isHoldingControl)
-assert(key.release(at: 0) == [])
-assert(key.promote() == [])
+assert(key.release(at: 0) == .none)
+assert(key.promote() == .none)
 
 // A tap emits Escape only when Caps Lock is released.
 assert(key.press(at: 0))
 assert(key.isPressed && !key.isHoldingControl)
-assert(key.release(at: 0.05) == [.escape])
+assert(key.release(at: 0.05) == .one(.escape))
 assert(!key.isPressed)
 
 // The threshold is a hold, even if its timer has not run yet.
 assert(key.press(at: 0))
-assert(key.release(at: KeyBehavior.holdDelay) == [.controlDown, .controlUp])
+assert(key.release(at: KeyBehavior.holdDelay) == .controlTap)
 assert(key.press(at: 0))
-assert(key.release(at: 1) == [.controlDown, .controlUp])
+assert(key.release(at: 1) == .controlTap)
 
 // A timer or another input promotes a pending press to Control immediately.
 assert(key.press(at: 0))
-assert(key.promote() == [.controlDown])
+assert(key.promote() == .one(.controlDown))
 assert(key.isPressed && key.isHoldingControl)
-assert(key.promote() == [])
-assert(key.release(at: 0.01) == [.controlUp])
+assert(key.promote() == .none)
+assert(key.release(at: 0.01) == .one(.controlUp))
 assert(!key.isPressed && !key.isHoldingControl)
 
 // Repeated presses cannot change the initial timestamp or release held Control.
 assert(key.press(at: 0))
 assert(!key.press(at: 0.17))
-assert(key.release(at: 0.2) == [.controlDown, .controlUp])
+assert(key.release(at: 0.2) == .controlTap)
 assert(key.press(at: 0))
-assert(key.promote() == [.controlDown])
+assert(key.promote() == .one(.controlDown))
 assert(!key.press(at: 0.1))
-assert(key.release(at: 0.2) == [.controlUp])
+assert(key.release(at: 0.2) == .one(.controlUp))
 
 // Disabling or losing the event tap cancels Escape and releases held Control.
 assert(key.press(at: 0))
-assert(key.reset() == [])
-assert(key.release(at: 0.05) == [])
+assert(key.reset() == .none)
+assert(key.release(at: 0.05) == .none)
 assert(key.press(at: 0))
-assert(key.promote() == [.controlDown])
-assert(key.reset() == [.controlUp])
+assert(key.promote() == .one(.controlDown))
+assert(key.reset() == .one(.controlUp))
 assert(!key.isPressed && !key.isHoldingControl)
-assert(key.reset() == [])
-assert(key.release(at: 0.05) == [])
+assert(key.reset() == .none)
+assert(key.release(at: 0.05) == .none)
 
 let source = "HIDKeyboardModifierMappingSrc"
 let destination = "HIDKeyboardModifierMappingDst"
@@ -111,7 +111,7 @@ for (keyCode, pressedBit, otherBit, genericFlag) in modifiers {
         _ = pendingCaps.promote()
     }
     assert(!pendingCaps.isHoldingControl)
-    assert(pendingCaps.release(at: 0.05) == [.escape])
+    assert(pendingCaps.release(at: 0.05) == .one(.escape))
 }
 
 assert(KeyRemapper.isModifierDown(modifierEvent(kVK_Function, flags: .maskSecondaryFn)))
@@ -137,6 +137,7 @@ for conflicting in [[unrelated], [unrelated, caps]] + conflictingMappings.map({ 
 }
 print("Idle keyboard filtering and active mapping-conflict checks passed")
 
+try checkKeyboardMappingProperty()
 try withTestDirectory("recovery", checkKeyboardMappingRecovery)
 try runKeyRemapperChecks()
 
