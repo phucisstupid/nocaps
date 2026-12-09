@@ -111,8 +111,10 @@ jobs:
           cd build
           sha256sum --check NoCaps.zip.sha256 NoCaps-Windows-x64.zip.sha256 NoCaps.exe.sha256
           cat > release-notes.md <<'NOTES'
-          - Enable remapping automatically on macOS and Windows when NoCaps opens. Pausing applies to the current run.
-          - Use a persistent macOS signing identity to retain keyboard access across future updates signed with the same certificate.
+          - Simplify keyboard event handling, cleanup, and status updates on macOS and Windows.
+          - Reduce work on ordinary macOS key events and routine keyboard safety checks.
+          - Skip redundant Windows desktop checks while paused and reduce temporary memory for common paths.
+          - Shrink the macOS download and Windows icon while preserving the artwork.
           NOTES
           gh release create "$RELEASE_TAG" NoCaps.zip NoCaps.zip.sha256 \
             NoCaps-Windows-x64.zip NoCaps-Windows-x64.zip.sha256 \

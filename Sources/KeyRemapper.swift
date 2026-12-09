@@ -99,11 +99,11 @@ final class KeyRemapper {
             suspendInput()
             return forwarded
         }
-        guard acceptingInput, event.getIntegerValueField(.eventSourceUserData) != Self.marker else {
+        guard acceptingInput else { return forwarded }
+        let handling = Self.handling(type: type, event: event, capsPressed: behavior.isPressed)
+        guard handling.needed, event.getIntegerValueField(.eventSourceUserData) != Self.marker, allowsInput() else {
             return forwarded
         }
-        let handling = Self.handling(type: type, event: event, capsPressed: behavior.isPressed)
-        guard handling.needed, allowsInput() else { return forwarded }
 
         if handling.isCaps {
             let time = TimeInterval(event.timestamp) / 1_000_000_000
@@ -196,8 +196,8 @@ final class KeyRemapper {
         return event.flags.rawValue & bit != 0
     }
 
-    private func send(_ actions: [KeyAction], flags: CGEventFlags, proxy: CGEventTapProxy?) {
-        for action in actions {
+    private func send(_ actions: KeyActions, flags: @autoclosure () -> CGEventFlags, proxy: CGEventTapProxy?) {
+        func post(_ action: KeyAction, flags: CGEventFlags) {
             Self.emitEvents(for: action, flags: flags, physicalFlags: physicalFlags, source: eventSource) { event in
                 if let eventCollector {
                     eventCollector(action, event)
@@ -207,6 +207,15 @@ final class KeyRemapper {
                     event.post(tap: .cgSessionEventTap)
                 }
             }
+        }
+        switch actions {
+        case .none:
+            break
+        case .one(let action):
+            post(action, flags: action == .controlUp ? [] : flags())
+        case .controlTap:
+            post(.controlDown, flags: flags())
+            post(.controlUp, flags: [])
         }
     }
 

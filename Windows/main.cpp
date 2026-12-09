@@ -3,6 +3,7 @@
 #include <wtsapi32.h>
 #include <dbt.h>
 
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -13,6 +14,7 @@ namespace {
 constexpr wchar_t appTitle[] = L"NoCaps " NOCAPS_VERSION;
 constexpr wchar_t windowClass[] = L"NoCaps.Native.Windows";
 constexpr wchar_t loginKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr DWORD modulePathCapacity = 32768;
 constexpr ULONG_PTR marker = 0x4E6F4361;
 constexpr UINT trayMessage = WM_APP + 1;
 constexpr UINT failureMessage = WM_APP + 2;
@@ -42,12 +44,19 @@ void updateTray();
 bool inputDesktopIsActive() {
     HDESK desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
     if (!desktop) return false;
-    wchar_t inputName[256]{}, threadName[256]{};
+    wchar_t inputName[256]{};
+    // This thread owns the tray window and hook, so its desktop cannot change.
+    // The input desktop can still change at any time and is always queried live.
+    static wchar_t threadName[256]{};
+    static bool haveThreadName = false;
     DWORD length = 0;
-    const bool active = GetUserObjectInformationW(desktop, UOI_NAME, inputName, sizeof(inputName), &length)
-        && GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME,
-                                     threadName, sizeof(threadName), &length)
-        && lstrcmpW(inputName, threadName) == 0;
+    const bool haveInputName =
+        GetUserObjectInformationW(desktop, UOI_NAME, inputName, sizeof(inputName), &length) != FALSE;
+    if (haveInputName && !haveThreadName) {
+        haveThreadName = GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME,
+                                                   threadName, sizeof(threadName), &length) != FALSE;
+    }
+    const bool active = haveInputName && haveThreadName && lstrcmpW(inputName, threadName) == 0;
     CloseDesktop(desktop);
     return active;
 }
@@ -80,7 +89,7 @@ bool releaseKeys() {
 }
 
 void cancelPress() {
-    KillTimer(window, holdTimer);
+    if (behavior.isPressed() && !behavior.isHoldingControl()) KillTimer(window, holdTimer);
     behavior.reset();
     if (!releaseKeys()) acceptingInput = false;
 }
@@ -161,7 +170,7 @@ bool interceptKey(const KBDLLHOOKSTRUCT& key, bool down) {
         }
         return true;
     }
-    if (down && behavior.isPressed()) {
+    if (down && behavior.isPressed() && !behavior.isHoldingControl()) {
         KillTimer(window, holdTimer);
         return sendAction(behavior.promote(), &key);
     }
@@ -175,11 +184,18 @@ LRESULT CALLBACK keyboardHook(int code, WPARAM message, LPARAM data) {
 }
 
 bool launchesAtLogin() {
-    wchar_t value[32768]{};
+    wchar_t value[MAX_PATH];
     DWORD bytes = sizeof(value);
+    const LSTATUS result = RegGetValueW(HKEY_CURRENT_USER, loginKey, L"NoCaps", RRF_RT_REG_SZ,
+                                        nullptr, value, &bytes);
+    if (result == ERROR_SUCCESS) return launchCommand == value;
+    if (result != ERROR_MORE_DATA || bytes > modulePathCapacity * sizeof(wchar_t)) return false;
+
+    std::unique_ptr<wchar_t[]> longValue(new wchar_t[modulePathCapacity]);
+    bytes = modulePathCapacity * sizeof(wchar_t);
     return RegGetValueW(HKEY_CURRENT_USER, loginKey, L"NoCaps", RRF_RT_REG_SZ,
-                        nullptr, value, &bytes) == ERROR_SUCCESS
-        && launchCommand == value;
+                        nullptr, longValue.get(), &bytes) == ERROR_SUCCESS
+        && launchCommand == longValue.get();
 }
 
 void toggleLogin() {
@@ -228,10 +244,10 @@ void stopHook() {
 }
 
 void refresh() {
-    const bool active = sessionActive && !sleeping && inputDesktopIsActive();
-    if (!active || !enabled || !acceptingInput) stopHook();
+    const bool canRemap = enabled && sessionActive && !sleeping && inputDesktopIsActive();
+    if (!canRemap || !acceptingInput) stopHook();
     // Finish pending releases and wait for Caps to come up before installing the hook.
-    if (active && enabled && !hook && releaseKeys() && !(GetAsyncKeyState(VK_CAPITAL) & 0x8000)) {
+    if (canRemap && !hook && releaseKeys() && !(GetAsyncKeyState(VK_CAPITAL) & 0x8000)) {
         capsDown = false;
         control.physicalLeftDown = (GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0;
         hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardHook, GetModuleHandleW(nullptr), 0);
@@ -359,12 +375,25 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
     }
     return DefWindowProcW(handle, message, wParam, lParam);
 }
+
+bool loadLaunchCommand() {
+    wchar_t shortPath[MAX_PATH];
+    DWORD length = GetModuleFileNameW(nullptr, shortPath, ARRAYSIZE(shortPath));
+    const wchar_t* path = shortPath;
+    std::unique_ptr<wchar_t[]> longPath;
+    if (length == ARRAYSIZE(shortPath)) {
+        longPath.reset(new wchar_t[modulePathCapacity]);
+        path = longPath.get();
+        length = GetModuleFileNameW(nullptr, longPath.get(), modulePathCapacity);
+    }
+    if (!length || length >= modulePathCapacity) return false;
+    launchCommand.assign(1, L'"');
+    launchCommand.append(path, length).push_back(L'"');
+    return true;
+}
+
 int run(HINSTANCE instance) {
-    wchar_t path[32768]{};
-    const DWORD pathLength = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
-    if (!pathLength || pathLength >= ARRAYSIZE(path)) return 1;
-    launchCommand = L"\"";
-    launchCommand.append(path, pathLength).append(L"\"");
+    if (!loadLaunchCommand()) return 1;
     LPWSTR sessionData = nullptr;
     DWORD sessionBytes = 0;
     sessionActive = WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,

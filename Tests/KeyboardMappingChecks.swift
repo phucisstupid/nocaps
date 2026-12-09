@@ -18,6 +18,24 @@ func expectMappingError<T>(_ operation: () throws -> T) {
     } catch {}
 }
 
+func checkKeyboardMappingProperty() throws {
+    let source = KeyboardMapping.sourceKey
+    let destination = KeyboardMapping.destinationKey
+    let owned = [source: KeyboardMapping.capsUsage, destination: KeyboardMapping.reservedUsage]
+    let custom = [source: 0x7_0000_00E3, destination: 0x7_0000_00E0, "vendor": UInt64.max]
+    for expected in [[owned], [owned, custom]] {
+        let decoded = try KeyboardMapping.decodeMappings(expected as CFArray)
+        assert(decoded == expected)
+        try KeyboardMapping.verify(in: decoded)
+    }
+
+    let reserved = [source: KeyboardMapping.reservedUsage, destination: 0x7_0000_00E0]
+    let conflict = try KeyboardMapping.decodeMappings([owned, reserved] as CFArray)
+    expectMappingError { try KeyboardMapping.verify(in: conflict) }
+    let malformed: [String: Any] = [source: true, destination: KeyboardMapping.reservedUsage]
+    expectMappingError { try KeyboardMapping.decodeMappings([malformed] as CFArray) }
+}
+
 func checkKeyboardMappingRecovery(in directory: URL) throws {
     let files = FileManager.default
     let journalURL = directory.appendingPathComponent("NoCaps/keyboard-mapping.plist")

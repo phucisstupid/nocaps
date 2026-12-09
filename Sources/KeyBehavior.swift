@@ -4,6 +4,12 @@ enum KeyAction: Equatable {
     case controlDown, controlUp, escape
 }
 
+enum KeyActions: Equatable {
+    case none
+    case one(KeyAction)
+    case controlTap
+}
+
 struct KeyBehavior {
     static let holdDelay: TimeInterval = 0.18
 
@@ -36,25 +42,25 @@ struct KeyBehavior {
         return true
     }
 
-    mutating func promote() -> [KeyAction] {
-        guard case .pending = state else { return [] }
+    mutating func promote() -> KeyActions {
+        guard case .pending = state else { return .none }
         state = .holding
-        return [.controlDown]
+        return .one(.controlDown)
     }
 
-    mutating func release(at time: TimeInterval) -> [KeyAction] {
+    mutating func release(at time: TimeInterval) -> KeyActions {
         let previous = state
         state = .idle
         switch previous {
-        case .idle: return []
+        case .idle: return .none
         case .pending(let pressedAt):
-            return time - pressedAt < Self.holdDelay ? [.escape] : [.controlDown, .controlUp]
-        case .holding: return [.controlUp]
+            return time - pressedAt < Self.holdDelay ? .one(.escape) : .controlTap
+        case .holding: return .one(.controlUp)
         }
     }
 
-    mutating func reset() -> [KeyAction] {
-        let actions: [KeyAction] = isHoldingControl ? [.controlUp] : []
+    mutating func reset() -> KeyActions {
+        let actions: KeyActions = isHoldingControl ? .one(.controlUp) : .none
         state = .idle
         return actions
     }

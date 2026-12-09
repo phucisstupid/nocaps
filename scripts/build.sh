@@ -43,7 +43,8 @@ mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources"
 binaries=()
 for architecture in "${architectures[@]}"; do
     binary="$staging_dir/NoCaps-$architecture"
-    "${compiler[@]}" -target "${architecture}-apple-macosx13.0" -O Sources/*.swift -o "$binary"
+    "${compiler[@]}" -target "${architecture}-apple-macosx13.0" \
+        -O -whole-module-optimization -Xlinker -dead_strip -Xlinker -x Sources/*.swift -o "$binary"
     binaries+=("$binary")
 done
 xcrun lipo -create "${binaries[@]}" -output "$app_bundle/Contents/MacOS/NoCaps"
@@ -54,6 +55,7 @@ cp Info.plist "$app_bundle/Contents/Info.plist"
 "${compiler[@]}" scripts/render-icons.swift -o .build/RenderIcons
 .build/RenderIcons "$staging_dir/NoCaps.iconset" "$app_bundle/Contents/Resources/NoCapsMenu.pdf"
 iconutil -c icns "$staging_dir/NoCaps.iconset" -o "$app_bundle/Contents/Resources/NoCaps.icns"
+xcrun python3 scripts/compress-icon.py "$app_bundle/Contents/Resources/NoCaps.icns"
 cp "$staging_dir/NoCaps.iconset/icon_512x512@2x.png" build/NoCaps.png
 plutil -lint "$app_bundle/Contents/Info.plist"
 codesign --force --sign "$nocaps_identity" --identifier app.nocaps.NoCaps "${nocaps_signing_options[@]}" "$app_bundle"
