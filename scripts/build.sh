@@ -1,9 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-mkdir -p .build/ModuleCache build
-architecture="$(uname -m)"
-architectures=("$architecture")
+host_architecture="$(uname -m)"
+architectures=("$host_architecture")
+mkdir -p ".build/ModuleCache/$host_architecture" build
 release=false
 for argument in "$@"; do
     case "$argument" in
@@ -33,30 +33,59 @@ fi
 if [[ "$nocaps_identity" == "-" ]]; then
     printf 'Using ad hoc signing for this development build. Replacing the installed app may require granting keyboard access again.\n' >&2
 fi
-compiler=(xcrun swiftc -swift-version 5 -module-cache-path .build/ModuleCache)
-"${compiler[@]}" -target "${architecture}-apple-macosx13.0" Sources/KeyBehavior.swift Sources/KeyboardMapping.swift Sources/KeyRemapper.swift Sources/SessionState.swift Tests/*.swift -o .build/NoCapsChecks
+compiler=(xcrun swiftc -swift-version 5)
+"${compiler[@]}" -module-cache-path ".build/ModuleCache/$host_architecture" \
+    -target "${host_architecture}-apple-macosx13.0" \
+    Sources/KeyBehavior.swift Sources/KeyboardMapping.swift Sources/KeyRemapper.swift Tests/*.swift -o .build/NoCapsChecks
 .build/NoCapsChecks
 # Cloud providers add bundle metadata that breaks signing; build the app locally.
 staging_dir="$(mktemp -d "${TMPDIR:-/tmp}/nocaps.XXXXXX")"
 app_bundle="$staging_dir/NoCaps.app"
 mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources"
 binaries=()
+build_pids=()
 for architecture in "${architectures[@]}"; do
+    mkdir -p ".build/ModuleCache/$architecture"
     binary="$staging_dir/NoCaps-$architecture"
-    "${compiler[@]}" -target "${architecture}-apple-macosx13.0" \
-        -O -whole-module-optimization -Xlinker -dead_strip -Xlinker -x Sources/*.swift -o "$binary"
     binaries+=("$binary")
+    "${compiler[@]}" -module-cache-path ".build/ModuleCache/$architecture" \
+        -target "${architecture}-apple-macosx13.0" \
+        -O -whole-module-optimization \
+        -Xfrontend -disable-force-load-symbols \
+        -Xfrontend -disable-reflection-metadata \
+        -Xlinker -dead_strip \
+        -Xlinker -dead_strip_dylibs \
+        -Xlinker -no_exported_symbols \
+        -Xlinker -no_adhoc_codesign \
+        -Xlinker -x \
+        Sources/*.swift -o "$binary" &
+    build_pids+=("$!")
 done
+(
+    if [[ ! -x .build/RenderIcons || Sources/Icon.swift -nt .build/RenderIcons || scripts/render-icons.swift -nt .build/RenderIcons ]]; then
+        "${compiler[@]}" -module-cache-path ".build/ModuleCache/$host_architecture" \
+            -target "${host_architecture}-apple-macosx13.0" \
+            Sources/Icon.swift scripts/render-icons.swift -o "$staging_dir/RenderIcons"
+        mv -f "$staging_dir/RenderIcons" .build/RenderIcons
+    fi
+    .build/RenderIcons "$staging_dir/NoCaps.iconset"
+    iconutil -c icns "$staging_dir/NoCaps.iconset" -o "$app_bundle/Contents/Resources/NoCaps.icns"
+    cp "$staging_dir/NoCaps.iconset/icon_512x512@2x.png" "$staging_dir/NoCaps.png"
+    xcrun python3 scripts/compress-icon.py "$app_bundle/Contents/Resources/NoCaps.icns" "$staging_dir/NoCaps.png"
+) &
+build_pids+=("$!")
+build_status=0
+for pid in "${build_pids[@]}"; do
+    wait "$pid" || build_status=$?
+done
+if [[ "$build_status" != 0 ]]; then
+    exit "$build_status"
+fi
 xcrun lipo -create "${binaries[@]}" -output "$app_bundle/Contents/MacOS/NoCaps"
 for architecture in "${architectures[@]}"; do
     xcrun lipo "$app_bundle/Contents/MacOS/NoCaps" -verify_arch "$architecture"
 done
 cp Info.plist "$app_bundle/Contents/Info.plist"
-"${compiler[@]}" scripts/render-icons.swift -o .build/RenderIcons
-.build/RenderIcons "$staging_dir/NoCaps.iconset" "$app_bundle/Contents/Resources/NoCapsMenu.pdf"
-iconutil -c icns "$staging_dir/NoCaps.iconset" -o "$app_bundle/Contents/Resources/NoCaps.icns"
-xcrun python3 scripts/compress-icon.py "$app_bundle/Contents/Resources/NoCaps.icns"
-cp "$staging_dir/NoCaps.iconset/icon_512x512@2x.png" build/NoCaps.png
 plutil -lint "$app_bundle/Contents/Info.plist"
 codesign --force --sign "$nocaps_identity" --identifier app.nocaps.NoCaps "${nocaps_signing_options[@]}" "$app_bundle"
 codesign --verify --strict --all-architectures "$app_bundle"
@@ -64,7 +93,9 @@ if [[ "$nocaps_identity" != "-" ]]; then
     codesign --verify --strict --all-architectures \
         -R="identifier \"app.nocaps.NoCaps\" and certificate leaf = H\"$nocaps_identity\"" "$app_bundle"
 fi
-ditto -c -k --keepParent --norsrc --noextattr "$app_bundle" build/NoCaps.zip
+cp "$staging_dir/NoCaps.png" build/NoCaps.png
+(cd "$staging_dir" && zip -ry -9 -X -q NoCaps.zip NoCaps.app)
+mv -f "$staging_dir/NoCaps.zip" build/NoCaps.zip
 (cd build && shasum -a 256 NoCaps.zip > NoCaps.zip.sha256)
 printf '%s\n' "$app_bundle" > .build/app-path
 printf 'Built %s\nArchive: %s/build/NoCaps.zip\n' "$app_bundle" "$PWD"

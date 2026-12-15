@@ -1,34 +1,75 @@
-import AppKit
 import Carbon
+import CoreGraphics
+import Foundation
 
 final class KeyRemapper {
+    // Keep hot event-tap state together on the first cache line.
+    private var acceptingInput: Bool
+    private var sawInput = true
+    private var behavior: KeyBehavior
     private let mapping: KeyboardMapping
     private var eventTap: CFMachPort?
-    private var holdTimer: Timer?
-    private var behavior: KeyBehavior
+    private var holdTimer: CFRunLoopTimer?
     private let eventCollector: ((KeyAction, CGEvent) -> Void)?
-    private let eventSource = CGEventSource(stateID: .privateState)
+    private let secureInputEnabled: () -> Bool
+    private var eventSource: CGEventSource?
+    // Retained unmanaged handles avoid retain/release pairs on every hot tap/chord emission.
+    private var escapeDownTemplate: Unmanaged<CGEvent>?
+    private var escapeUpTemplate: Unmanaged<CGEvent>?
+    private var escapeLocation = CGPoint.zero
+    private var controlDownTemplate: Unmanaged<CGEvent>?
+    private var controlDownLocation = CGPoint.zero
+    private var controlUpTemplate: Unmanaged<CGEvent>?
+    private var controlUpLocation = CGPoint.zero
+    // Compile-time constant avoids a swift_once check on the hot tap/chord path.
+    private static let inactiveDeadline: CFAbsoluteTime = 63_113_904_000.0
     private static let marker: Int64 = 0x4E6F_4361_7073
     private static let controlFlags: CGEventFlags = [.maskControl, CGEventFlags(rawValue: 1)]
-    private var acceptingInput = false
+    private static let onConsoleKey: CFString = kCGSessionOnConsoleKey as CFString
+    private(set) var sessionIsActive = false
     private var accessRefreshPending = false
-    var onAccessChanged: (() -> Void)?
+    private var skippedMappingChecks = 0
+    private static let idleMappingInterval = 10
+    var onInputSuspended: ((Error?) -> Void)?
 
     init(
         mapping: KeyboardMapping = KeyboardMapping(), behavior: KeyBehavior = KeyBehavior(),
-        eventCollector: ((KeyAction, CGEvent) -> Void)? = nil
+        eventCollector: ((KeyAction, CGEvent) -> Void)? = nil, acceptingInput: Bool = false,
+        secureInputEnabled: @escaping () -> Bool = { IsSecureEventInputEnabled() }
     ) {
-        self.mapping = mapping
+        self.acceptingInput = acceptingInput
         self.behavior = behavior
+        self.mapping = mapping
         self.eventCollector = eventCollector
+        self.secureInputEnabled = secureInputEnabled
+    }
+
+    deinit {
+        releaseTemplates()
+        if let holdTimer { CFRunLoopTimerInvalidate(holdTimer) }
+        if let eventTap { CFMachPortInvalidate(eventTap) }
     }
 
     var isRunning: Bool {
         eventTap != nil
     }
 
-    func recoverMapping() throws {
-        try mapping.restore()
+    static func isConsoleSession(_ session: CFDictionary? = CGSessionCopyCurrentDictionary()) -> Bool {
+        guard let session,
+            let raw = CFDictionaryGetValue(session, Unmanaged.passUnretained(Self.onConsoleKey).toOpaque())
+        else { return false }
+        return Unmanaged<AnyObject>.fromOpaque(raw)._withUnsafeGuaranteedRef { ref in
+            CFGetTypeID(ref) == CFBooleanGetTypeID()
+                && CFBooleanGetValue(unsafeBitCast(ref, to: CFBoolean.self))
+        }
+    }
+
+    func updateSession(isActive: Bool) throws {
+        // Finish suspension even if restoring the mapping fails.
+        defer { sessionIsActive = isActive }
+        if sessionIsActive, !isActive {
+            try stop()
+        }
     }
 
     func monitorKeyboards(_ callback: @escaping () -> Void) {
@@ -44,18 +85,31 @@ final class KeyRemapper {
     func verifyMapping() throws {
         if acceptingInput, let eventTap, !CGEvent.tapIsEnabled(tap: eventTap) {
             suspendInput()
-        } else {
-            try mapping.verify()
+            return
         }
+        // Keep the one-second tap and Secure Input checks. Only the per-device IOKit reads can wait.
+        if !sawInput && !behavior.isPressed {
+            skippedMappingChecks += 1
+            guard skippedMappingChecks >= Self.idleMappingInterval else { return }
+            releaseIdleResources()
+        }
+        try mapping.verify()
+        skippedMappingChecks = 0
+        sawInput = false
     }
 
     func start() throws -> Int {
+        guard sessionIsActive else {
+            throw NoCapsError("NoCaps cannot remap a keyboard while its session is inactive.")
+        }
         if eventTap == nil {
             guard !physicalFlags().contains(.maskAlphaShift) else {
                 throw NoCapsError("Turn Caps Lock off before enabling NoCaps.")
             }
-            let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged]
-            let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
+            let mask: CGEventMask =
+                (CGEventMask(1) << CGEventType.keyDown.rawValue)
+                | (CGEventMask(1) << CGEventType.keyUp.rawValue)
+                | (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
             guard
                 let newTap = CGEvent.tapCreate(
                     tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
@@ -77,6 +131,14 @@ final class KeyRemapper {
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         }
         let count = try mapping.apply()
+        sawInput = true
+        skippedMappingChecks = 0
+        guard count > 0 else {
+            acceptingInput = false
+            cancelPress()
+            removeEventTap()
+            return 0
+        }
         acceptingInput = true
         if let eventTap {
             CGEvent.tapEnable(tap: eventTap, enable: true)
@@ -84,11 +146,18 @@ final class KeyRemapper {
         return count
     }
 
-    func stop() throws {
+    @discardableResult
+    func stop() throws -> Bool {
         acceptingInput = false
         cancelPress()
+        guard sessionIsActive else { return false }
         // Restore before invalidating the port and its attached run loop source.
         try mapping.restore()
+        removeEventTap()
+        return true
+    }
+
+    private func removeEventTap() {
         if let eventTap { CFMachPortInvalidate(eventTap) }
         eventTap = nil
     }
@@ -100,58 +169,147 @@ final class KeyRemapper {
             return forwarded
         }
         guard acceptingInput else { return forwarded }
-        let handling = Self.handling(type: type, event: event, capsPressed: behavior.isPressed)
-        guard handling.needed, event.getIntegerValueField(.eventSourceUserData) != Self.marker, allowsInput() else {
+        sawInput = true
+        // F20 is reserved for the Caps Lock mapping while enabled.
+        if type == .keyDown || type == .keyUp {
+            let keycode = event.getIntegerValueField(.keyboardEventKeycode)
+            if keycode == Int64(kVK_F20) {
+                return handleCaps(proxy: proxy, type: type, event: event)
+            }
+            guard behavior.isPressed else { return forwarded }
+            return handleHeldKey(proxy: proxy, type: type, event: event, keycode: keycode)
+        }
+        guard behavior.isPressed else { return forwarded }
+        return handleHeldFlags(proxy: proxy, event: event)
+    }
+
+    // Keep Caps Lock press/release, timer, and synthetic event work off the ordinary typing path.
+    @inline(never)
+    private func handleCaps(proxy: CGEventTapProxy?, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        let forwarded = Unmanaged.passUnretained(event)
+        guard allowsInput() else { return forwarded }
+        // Never turn a stale F20 mapping into Escape or Control after a quiet period.
+        if type == .keyDown, skippedMappingChecks > 0 {
+            do {
+                try mapping.verify()
+                skippedMappingChecks = 0
+            } catch {
+                suspendInput(error)
+                return forwarded
+            }
+        }
+        if type == .keyUp {
+            let wasPending = behavior.isPending
+            let time = wasPending ? event.timestamp : 0
+            let actions = behavior.release(atNanoseconds: time)
+            if wasPending && !behavior.isPressed { disarmHold() }
+            switch actions {
+            case .none:
+                break
+            case .one(.escape):
+                emitEscape(flags: event.flags, location: event.location, proxy: proxy)
+            case .one(.controlUp):
+                emitControlUp(location: event.location, proxy: proxy)
+            case .one(.controlDown):
+                emitControlDown(flags: event.flags, location: event.location, proxy: proxy)
+            case .controlTap:
+                let location = event.location
+                emitControlDown(flags: event.flags, location: location, proxy: proxy)
+                emitControlUp(location: location, proxy: proxy)
+            }
+        } else if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+            behavior.press(atNanoseconds: behavior.isPressed ? 0 : event.timestamp)
+        {
+            scheduleHold()
+        }
+        return nil
+    }
+
+    private func handleHeldKey(
+        proxy: CGEventTapProxy?, type: CGEventType, event: CGEvent, keycode: Int64
+    ) -> Unmanaged<CGEvent>? {
+        let forwarded = Unmanaged.passUnretained(event)
+        // Among keyDown/keyUp events, NoCaps only synthesizes Escape.
+        if keycode == Int64(kVK_Escape) && event.getIntegerValueField(.eventSourceUserData) == Self.marker {
             return forwarded
         }
-
-        if handling.isCaps {
-            let time = TimeInterval(event.timestamp) / 1_000_000_000
-            if type == .keyUp {
-                cancelHoldTimer()
-                send(behavior.release(at: time), flags: event.flags, proxy: proxy)
-            } else if event.getIntegerValueField(.keyboardEventAutorepeat) == 0, behavior.press(at: time) {
-                scheduleHold()
-            }
-            return nil
+        guard allowsInput() else { return forwarded }
+        let flags = event.flags
+        if behavior.isPending {
+            guard type == .keyDown else { return forwarded }
+            disarmHold()
+            _ = behavior.promote()
+            emitControlDown(flags: flags, location: event.location, proxy: proxy)
         }
-
-        if type == .keyDown || (type == .flagsChanged && Self.isModifierDown(event)) {
-            cancelHoldTimer()
-            send(behavior.promote(), flags: event.flags, proxy: proxy)
+        if !flags.contains(Self.controlFlags) {
+            event.flags = flags.union(Self.controlFlags)
         }
-        Self.applyControl(to: event, holdingControl: behavior.isHoldingControl)
         return forwarded
     }
 
-    static func applyControl(to event: CGEvent, holdingControl: Bool) {
-        if holdingControl { event.flags.formUnion(controlFlags) }
-    }
-
-    static func handling(type: CGEventType, event: CGEvent, capsPressed: Bool) -> (needed: Bool, isCaps: Bool) {
-        // F20 is reserved for the Caps Lock mapping while enabled.
-        let isCaps =
-            (type == .keyDown || type == .keyUp)
-            && event.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_F20)
-        return (isCaps || capsPressed, isCaps)
-    }
-
-    private func scheduleHold() {
-        let timer = Timer(timeInterval: KeyBehavior.holdDelay, repeats: false) { [weak self] _ in
-            guard let self, acceptingInput, allowsInput() else { return }
-            send(behavior.promote(), flags: physicalFlags(), proxy: nil)
+    private func handleHeldFlags(proxy: CGEventTapProxy?, event: CGEvent) -> Unmanaged<CGEvent>? {
+        let forwarded = Unmanaged.passUnretained(event)
+        guard event.getIntegerValueField(.eventSourceUserData) != Self.marker, allowsInput() else { return forwarded }
+        let flags = event.flags
+        if behavior.isPending {
+            guard Self.isModifierDown(event) else { return forwarded }
+            disarmHold()
+            _ = behavior.promote()
+            emitControlDown(flags: flags, location: event.location, proxy: proxy)
         }
+        if !flags.contains(Self.controlFlags) {
+            event.flags = flags.union(Self.controlFlags)
+        }
+        return forwarded
+    }
+
+    @inline(never)
+    private func scheduleHold() {
+        // Reuse the registered one-shot C-callback timer across taps and fast chords with zero block allocation.
+        let deadline = CFAbsoluteTimeGetCurrent() + KeyBehavior.holdDelay
+        if let holdTimer {
+            CFRunLoopTimerSetNextFireDate(holdTimer, deadline)
+            return
+        }
+        createHoldTimer(deadline: deadline)
+    }
+
+    @inline(never)
+    private func createHoldTimer(deadline: CFAbsoluteTime) {
+        var context = CFRunLoopTimerContext(
+            version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: nil, release: nil, copyDescription: nil)
+        let timer = CFRunLoopTimerCreate(
+            kCFAllocatorDefault, deadline, 0, 0, 0,
+            { _, info in
+                guard let info else { return }
+                Unmanaged<KeyRemapper>.fromOpaque(info).takeUnretainedValue().handleHoldTimeout()
+            }, &context)
+        guard let timer else { return }
         holdTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
+        CFRunLoopAddTimer(CFRunLoopGetMain(), timer, .commonModes)
+    }
+
+    private func handleHoldTimeout() {
+        holdTimer = nil
+        guard acceptingInput, behavior.isPending, allowsInput() else { return }
+        _ = behavior.promote()
+        emitFreshControl(down: true, flags: physicalFlags())
+    }
+
+    @inline(never)
+    private func disarmHold() {
+        if let holdTimer { CFRunLoopTimerSetNextFireDate(holdTimer, Self.inactiveDeadline) }
     }
 
     private func allowsInput() -> Bool {
-        if !IsSecureEventInputEnabled() { return true }
+        if !secureInputEnabled() { return true }
         suspendInput()
         return false
     }
 
-    private func suspendInput() {
+    @inline(never)
+    private func suspendInput(_ error: Error? = nil) {
         acceptingInput = false
         cancelPress()
         guard !accessRefreshPending else { return }
@@ -159,18 +317,40 @@ final class KeyRemapper {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             accessRefreshPending = false
-            onAccessChanged?()
+            onInputSuspended?(error)
         }
     }
 
     private func cancelPress() {
-        cancelHoldTimer()
-        send(behavior.reset(), flags: [], proxy: nil)
+        if behavior.reset() == .one(.controlUp) {
+            emitFreshControl(down: false, flags: physicalFlags())
+        }
+        releasePressResources()
     }
 
-    private func cancelHoldTimer() {
-        holdTimer?.invalidate()
+    private func releaseTemplates() {
+        escapeDownTemplate?.release()
+        escapeDownTemplate = nil
+        escapeUpTemplate?.release()
+        escapeUpTemplate = nil
+        controlDownTemplate?.release()
+        controlDownTemplate = nil
+        controlUpTemplate?.release()
+        controlUpTemplate = nil
+    }
+
+    // Retire the parked timer and template copies during quiet intervals while retaining the tiny CGEventSource
+    // so the first tap after idle does not pay its ~35-55 us recreation cost.
+    private func releaseIdleResources() {
+        if let holdTimer { CFRunLoopTimerInvalidate(holdTimer) }
         holdTimer = nil
+        releaseTemplates()
+    }
+
+    // Release all press resources on stop, disconnect, sleep, or suspension.
+    private func releasePressResources() {
+        releaseIdleResources()
+        eventSource = nil
     }
 
     private func physicalFlags() -> CGEventFlags {
@@ -196,38 +376,147 @@ final class KeyRemapper {
         return event.flags.rawValue & bit != 0
     }
 
-    private func send(_ actions: KeyActions, flags: @autoclosure () -> CGEventFlags, proxy: CGEventTapProxy?) {
-        func post(_ action: KeyAction, flags: CGEventFlags) {
-            Self.emitEvents(for: action, flags: flags, physicalFlags: physicalFlags, source: eventSource) { event in
-                if let eventCollector {
-                    eventCollector(action, event)
-                } else if let proxy {
-                    event.tapPostEvent(proxy)
-                } else {
-                    event.post(tap: .cgSessionEventTap)
-                }
+    @inline(never)
+    private func ensureEventSource() -> CGEventSource? {
+        if let eventSource { return eventSource }
+        let source = CGEventSource(stateID: .privateState)
+        eventSource = source
+        return source
+    }
+
+    @inline(never)
+    private func makeTemplate(key: Int, down: Bool, type: CGEventType?) -> CGEvent? {
+        guard let event = CGEvent(keyboardEventSource: ensureEventSource(), virtualKey: CGKeyCode(key), keyDown: down)
+        else {
+            return nil
+        }
+        if let type { event.type = type }
+        event.setIntegerValueField(.eventSourceUserData, value: Self.marker)
+        return event
+    }
+
+    @inline(never)
+    private func ensureEscapeTemplates(location: CGPoint) -> (Unmanaged<CGEvent>, Unmanaged<CGEvent>)? {
+        guard let down = makeTemplate(key: kVK_Escape, down: true, type: nil),
+            let up = makeTemplate(key: kVK_Escape, down: false, type: nil)
+        else { return nil }
+        down.location = location
+        up.location = location
+        let downHandle = Unmanaged.passRetained(down)
+        let upHandle = Unmanaged.passRetained(up)
+        escapeDownTemplate = downHandle
+        escapeUpTemplate = upHandle
+        escapeLocation = location
+        return (downHandle, upHandle)
+    }
+
+    @inline(never)
+    private func ensureControlTemplate(down: Bool, location: CGPoint) -> Unmanaged<CGEvent>? {
+        guard let event = makeTemplate(key: kVK_Control, down: down, type: .flagsChanged) else { return nil }
+        event.location = location
+        let handle = Unmanaged.passRetained(event)
+        if down {
+            controlDownTemplate = handle
+            controlDownLocation = location
+        } else {
+            controlUpTemplate = handle
+            controlUpLocation = location
+        }
+        return handle
+    }
+
+    @inline(__always)
+    private func deliver(_ action: KeyAction, event: CGEvent, proxy: CGEventTapProxy?) {
+        if let eventCollector {
+            eventCollector(action, event)
+        } else if let proxy {
+            event.tapPostEvent(proxy)
+        } else {
+            event.post(tap: .cgSessionEventTap)
+        }
+    }
+
+    @inline(never)
+    private func emitEscape(flags: CGEventFlags, location: CGPoint, proxy: CGEventTapProxy?) {
+        let downHandle: Unmanaged<CGEvent>
+        let upHandle: Unmanaged<CGEvent>
+        if let d = escapeDownTemplate, let u = escapeUpTemplate {
+            downHandle = d
+            upHandle = u
+            if escapeLocation != location {
+                d._withUnsafeGuaranteedRef { $0.location = location }
+                u._withUnsafeGuaranteedRef { $0.location = location }
+                escapeLocation = location
             }
+        } else {
+            guard let created = ensureEscapeTemplates(location: location) else { return }
+            downHandle = created.0
+            upHandle = created.1
         }
-        switch actions {
-        case .none:
-            break
-        case .one(let action):
-            post(action, flags: action == .controlUp ? [] : flags())
-        case .controlTap:
-            post(.controlDown, flags: flags())
-            post(.controlUp, flags: [])
+        let downCopy = downHandle._withUnsafeGuaranteedRef { $0.copy() }
+        if let downCopy {
+            downCopy.flags = flags
+            deliver(.escape, event: downCopy, proxy: proxy)
         }
+        let upCopy = upHandle._withUnsafeGuaranteedRef { $0.copy() }
+        if let upCopy {
+            upCopy.flags = flags
+            deliver(.escape, event: upCopy, proxy: proxy)
+        }
+    }
+
+    @inline(never)
+    private func emitControlDown(flags: CGEventFlags, location: CGPoint, proxy: CGEventTapProxy?) {
+        let handle: Unmanaged<CGEvent>
+        if let cached = controlDownTemplate {
+            handle = cached
+            if controlDownLocation != location {
+                cached._withUnsafeGuaranteedRef { $0.location = location }
+                controlDownLocation = location
+            }
+        } else {
+            guard let created = ensureControlTemplate(down: true, location: location) else { return }
+            handle = created
+        }
+        guard let event = handle._withUnsafeGuaranteedRef({ $0.copy() }) else { return }
+        event.flags = flags.union(Self.controlFlags)
+        deliver(.controlDown, event: event, proxy: proxy)
+    }
+
+    @inline(never)
+    private func emitControlUp(location: CGPoint, proxy: CGEventTapProxy?) {
+        let handle: Unmanaged<CGEvent>
+        if let cached = controlUpTemplate {
+            handle = cached
+            if controlUpLocation != location {
+                cached._withUnsafeGuaranteedRef { $0.location = location }
+                controlUpLocation = location
+            }
+        } else {
+            guard let created = ensureControlTemplate(down: false, location: location) else { return }
+            handle = created
+        }
+        guard let event = handle._withUnsafeGuaranteedRef({ $0.copy() }) else { return }
+        event.flags = physicalFlags()
+        deliver(.controlUp, event: event, proxy: proxy)
+    }
+
+    @inline(never)
+    private func emitFreshControl(down: Bool, flags: CGEventFlags) {
+        guard let event = makeTemplate(key: kVK_Control, down: down, type: .flagsChanged) else { return }
+        event.flags = down ? flags.union(Self.controlFlags) : flags
+        deliver(down ? .controlDown : .controlUp, event: event, proxy: nil)
     }
 
     static func emitEvents(
         for action: KeyAction, flags: CGEventFlags, physicalFlags: () -> CGEventFlags, source: CGEventSource?,
         emit: (CGEvent) -> Void
     ) {
-        func emitKey(_ key: Int, down: Bool, type: CGEventType, flags: CGEventFlags) {
+        func emitKey(_ key: Int, down: Bool, type: CGEventType?, flags: CGEventFlags) {
             guard let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(key), keyDown: down) else {
                 return
             }
-            event.type = type
+            if let type { event.type = type }
             event.flags = flags
             event.setIntegerValueField(.eventSourceUserData, value: marker)
             emit(event)
@@ -238,8 +527,8 @@ final class KeyRemapper {
         case .controlUp:
             emitKey(kVK_Control, down: false, type: .flagsChanged, flags: physicalFlags())
         case .escape:
-            emitKey(kVK_Escape, down: true, type: .keyDown, flags: flags)
-            emitKey(kVK_Escape, down: false, type: .keyUp, flags: flags)
+            emitKey(kVK_Escape, down: true, type: nil, flags: flags)
+            emitKey(kVK_Escape, down: false, type: nil, flags: flags)
         }
     }
 }

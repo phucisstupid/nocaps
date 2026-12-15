@@ -4,57 +4,67 @@ import Darwin
 import ServiceManagement
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private static let safetyCheckInterval: CFTimeInterval = 1
+    private static let safetyCheckTolerance: CFTimeInterval = 0.25
+
     private let remapper = KeyRemapper()
-    private let appTitle =
-        "NoCaps \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?")"
+    private let appTitle = "NoCaps \(appVersion())"
+    private var preflightGroup: DispatchGroup?
+    private var preflightTrusted = false
     private var statusItem: NSStatusItem!
-    private let toggle = NSMenuItem(title: "Enable NoCaps", action: #selector(toggleEnabled), keyEquivalent: "")
-    private let launchAtLogin = NSMenuItem(
-        title: "Launch at Login",
-        action: #selector(toggleLaunchAtLogin),
-        keyEquivalent: ""
-    )
-    private let permissions = NSMenuItem(
-        title: "Allow Keyboard Access…",
-        action: #selector(openPermissions),
-        keyEquivalent: ""
-    )
-    private let details = NSMenuItem(title: "Show Error…", action: #selector(showLastError), keyEquivalent: "")
-    private var timer: Timer?
-    private var session = SessionState()
+    private var toggle: NSMenuItem?
+    private var launchAtLogin: NSMenuItem?
+    private var permissions: NSMenuItem?
+    private var details: NSMenuItem?
+    private var timer: CFRunLoopTimer?
     private var trusted = false
     private var secureInput = false
     private var cleanupPending = false
     private var hasKeyboard = false
     private var enabled = true
     private var lastError: String?
+    private var displayedDisabled: Bool?
+    private var displayedToolTipKey: String?
+    private var displayedToolTipIsError = false
 
-    private var pauseReason: String? {
-        if !enabled { return lastError == nil ? "Paused" : "Paused — needs attention" }
-        if !trusted { return "Keyboard access required" }
-        if secureInput { return "Paused during Secure Input" }
-        if !session.isActive { return "Paused while session is inactive" }
-        return nil
+    deinit {
+        if let timer { CFRunLoopTimerInvalidate(timer) }
+    }
+
+    fileprivate func beginAccessPreflight() {
+        let group = DispatchGroup()
+        preflightGroup = group
+        DispatchQueue.global().async(group: group) {
+            self.preflightTrusted = CGPreflightPostEventAccess()
+        }
+    }
+
+    private var isPaused: Bool {
+        !enabled || !trusted || secureInput || !remapper.sessionIsActive
+    }
+
+    private var statusText: String {
+        if !enabled { return lastError == nil ? "paused" : "paused — needs attention" }
+        if !trusted { return "keyboard access required" }
+        if secureInput { return "paused during secure input" }
+        if !remapper.sessionIsActive { return "paused while session is inactive" }
+        return hasKeyboard ? "active" : "waiting for a keyboard"
     }
 
     func applicationDidFinishLaunching(_: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        let icon = Bundle.main.url(forResource: "NoCapsMenu", withExtension: "pdf").flatMap(NSImage.init(contentsOf:))
-        icon?.isTemplate = true
-        icon?.accessibilityDescription = appTitle
+        let icon = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { bounds in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            context.saveGState()
+            drawIcon(in: context, size: bounds.width, monochrome: true)
+            context.restoreGState()
+            return true
+        }
+        icon.isTemplate = true
+        icon.accessibilityDescription = appTitle
         statusItem.button?.image = icon
-        statusItem.button?.toolTip = appTitle
         let menu = NSMenu()
         menu.delegate = self
-        menu.addItem(withTitle: appTitle, action: nil, keyEquivalent: "")
-        menu.addItem(.separator())
-        for item in [toggle, launchAtLogin, permissions, details] {
-            item.target = self
-            menu.addItem(item)
-        }
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit NoCaps", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-            .target = NSApp
         statusItem.menu = menu
         let center = NSWorkspace.shared.notificationCenter
         for name in [
@@ -63,19 +73,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ] {
             center.addObserver(self, selector: #selector(sessionChanged), name: name, object: nil)
         }
-        session.resume()
-        remapper.onAccessChanged = { [weak self] in
-            self?.refresh(checkPermission: true, keyboardsChanged: true)
+        let sessionIsActive = KeyRemapper.isConsoleSession()
+        remapper.onInputSuspended = { [weak self] error in
+            guard let self else { return }
+            if let error {
+                handleError(error)
+                updateStatus()
+            } else {
+                refresh(checkPermission: true, keyboardsChanged: true)
+            }
         }
         remapper.monitorKeyboards { [weak self] in self?.refresh(keyboardsChanged: true) }
 
-        do { try remapper.recoverMapping() } catch {
+        do {
+            try remapper.updateSession(isActive: sessionIsActive)
+            try stopRemapping()
+        } catch {
             enabled = false
             lastError = error.localizedDescription
             cleanupPending = true
         }
-        refresh(requestingAccess: true)
-        updateLoginItem()
+        let preflightedTrust: Bool?
+        if let group = preflightGroup {
+            group.wait()
+            preflightGroup = nil
+            preflightedTrust = preflightTrusted
+        } else {
+            preflightedTrust = nil
+        }
+        refresh(requestingAccess: true, preflightedTrust: preflightedTrust)
     }
 
     private func refresh(checkPermission: Bool = false, keyboardsChanged: Bool = false) {
@@ -84,14 +110,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         secureInput = IsSecureEventInputEnabled()
         do {
-            if cleanupPending { try stopRemapping() }
-            if pauseReason == nil {
+            if cleanupPending || (isPaused && (remapper.isRunning || keyboardsChanged)) {
+                try stopRemapping()
+            }
+            if !isPaused {
                 if !remapper.isRunning || keyboardsChanged {
                     hasKeyboard = try remapper.start() > 0
                 }
                 lastError = nil
-            } else if remapper.isRunning || keyboardsChanged {
-                try stopRemapping()
             }
         } catch {
             handleError(error)
@@ -117,16 +143,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateSafetyTimer() {
-        guard session.isActive, cleanupPending || (enabled && trusted) else {
-            timer?.invalidate()
-            timer = nil
+        // Device notifications restart remapping when the first keyboard arrives.
+        guard remapper.sessionIsActive, cleanupPending || (enabled && trusted && (remapper.isRunning || secureInput))
+        else {
+            if let timer {
+                CFRunLoopTimerInvalidate(timer)
+                self.timer = nil
+            }
             return
         }
         guard timer == nil else { return }
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.pollSafety() }
-        timer.tolerance = 0.1
+        var context = CFRunLoopTimerContext(
+            version: 0,
+            info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: nil,
+            release: nil,
+            copyDescription: nil
+        )
+        guard
+            let timer = CFRunLoopTimerCreate(
+                kCFAllocatorDefault,
+                CFAbsoluteTimeGetCurrent() + Self.safetyCheckInterval,
+                Self.safetyCheckInterval,
+                0,
+                0,
+                { _, info in
+                    guard let info else { return }
+                    Unmanaged<AppDelegate>.fromOpaque(info).takeUnretainedValue().pollSafety()
+                },
+                &context
+            )
+        else { return }
+        CFRunLoopTimerSetTolerance(timer, Self.safetyCheckTolerance)
         self.timer = timer
-        RunLoop.main.add(timer, forMode: .common)
+        CFRunLoopAddTimer(CFRunLoopGetMain(), timer, .commonModes)
     }
 
     private func handleError(_ error: Error) {
@@ -138,29 +188,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func stopRemapping() throws {
         cleanupPending = true
-        try remapper.stop()
-        cleanupPending = false
+        cleanupPending = !(try remapper.stop())
     }
 
     private func updateStatus() {
-        let pauseReason = self.pauseReason
-        let status = pauseReason ?? (hasKeyboard ? "Active" : "Waiting for a keyboard")
-        toggle.state = enabled ? .on : .off
-        permissions.isHidden = trusted
-        details.isHidden = lastError == nil
-        statusItem.button?.appearsDisabled = pauseReason != nil || !hasKeyboard
-        statusItem.button?.toolTip = lastError ?? "\(appTitle) — \(status.lowercased())"
+        if let toggle, let permissions, let details {
+            let toggleState: NSControl.StateValue = enabled ? .on : .off
+            if toggle.state != toggleState { toggle.state = toggleState }
+            if permissions.isHidden != trusted { permissions.isHidden = trusted }
+            let hideDetails = lastError == nil
+            if details.isHidden != hideDetails { details.isHidden = hideDetails }
+        }
+        if let button = statusItem.button {
+            let disabled = isPaused || !hasKeyboard
+            if displayedDisabled != disabled {
+                displayedDisabled = disabled
+                button.appearsDisabled = disabled
+            }
+            let key = lastError ?? statusText
+            let isError = lastError != nil
+            if displayedToolTipKey != key || displayedToolTipIsError != isError {
+                displayedToolTipKey = key
+                displayedToolTipIsError = isError
+                button.toolTip = isError ? key : "\(appTitle) — \(key)"
+            }
+        }
         updateSafetyTimer()
     }
 
     private func updateLoginItem() {
+        guard let launchAtLogin else { return }
         let loginStatus = SMAppService.mainApp.status
         launchAtLogin.state = loginStatus == .enabled ? .on : .off
         launchAtLogin.title =
             loginStatus == .requiresApproval ? "Launch at Login — Allow in Settings…" : "Launch at Login"
     }
 
-    func menuWillOpen(_: NSMenu) {
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        if toggle == nil {
+            let toggle = NSMenuItem(title: "Enable NoCaps", action: #selector(toggleEnabled), keyEquivalent: "")
+            let launchAtLogin = NSMenuItem(
+                title: "Launch at Login",
+                action: #selector(toggleLaunchAtLogin),
+                keyEquivalent: ""
+            )
+            let permissions = NSMenuItem(
+                title: "Allow Keyboard Access…",
+                action: #selector(openPermissions),
+                keyEquivalent: ""
+            )
+            let details = NSMenuItem(title: "Show Error…", action: #selector(showLastError), keyEquivalent: "")
+            menu.addItem(withTitle: appTitle, action: nil, keyEquivalent: "")
+            menu.addItem(.separator())
+            for item in [toggle, launchAtLogin, permissions, details] {
+                item.target = self
+                menu.addItem(item)
+            }
+            menu.addItem(.separator())
+            menu.addItem(withTitle: "Quit NoCaps", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+                .target = NSApp
+            self.toggle = toggle
+            self.launchAtLogin = launchAtLogin
+            self.permissions = permissions
+            self.details = details
+        }
         refresh(checkPermission: true, keyboardsChanged: true)
         updateLoginItem()
     }
@@ -172,8 +263,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         showLastError()
     }
 
-    private func refresh(requestingAccess: Bool) {
-        if requestingAccess { trusted = CGPreflightPostEventAccess() }
+    private func refresh(requestingAccess: Bool, preflightedTrust: Bool? = nil) {
+        if requestingAccess { trusted = preflightedTrust ?? CGPreflightPostEventAccess() }
         if requestingAccess && !trusted {
             openPermissions()
         } else {
@@ -216,11 +307,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateLoginItem()
     }
 
-    @objc private func sessionChanged(_ notification: Notification) {
+    @objc private func sessionChanged(_ notification: NSNotification) {
         let resuming =
             notification.name == NSWorkspace.didWakeNotification
             || notification.name == NSWorkspace.sessionDidBecomeActiveNotification
-        if resuming { session.resume() } else { session.suspend() }
+        do {
+            try remapper.updateSession(isActive: resuming && KeyRemapper.isConsoleSession())
+        } catch { handleError(error) }
         refresh(checkPermission: resuming)
     }
 
@@ -254,15 +347,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
+private func appVersion() -> String {
+    let key = "CFBundleShortVersionString" as CFString
+    guard let bundle = CFBundleGetMainBundle(),
+        let info = CFBundleGetInfoDictionary(bundle),
+        let raw = withExtendedLifetime(
+            key,
+            {
+                CFDictionaryGetValue(info, Unmanaged.passUnretained(key).toOpaque())
+            })
+    else { return "?" }
+    return Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? String ?? "?"
+}
+
+let delegate = AppDelegate()
+delegate.beginAccessPreflight()
 let app = NSApplication.shared
-if let bundleID = Bundle.main.bundleIdentifier,
+let pid = getpid()
+if let bundleID = CFBundleGetMainBundle().flatMap(CFBundleGetIdentifier) as String?,
     NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-        .contains(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier })
+        .contains(where: { $0.processIdentifier != pid })
 {
-    exit(0)
+    _exit(0)
 }
 
 app.setActivationPolicy(.accessory)
-let delegate = AppDelegate()
 app.delegate = delegate
 app.run()

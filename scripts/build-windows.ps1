@@ -12,7 +12,7 @@ try {
     $executable = 'build/NoCaps.exe'
     Copy-Item .build/windows/Release/NoCaps.exe -Destination $executable -Force
     $archive = 'build/NoCaps-Windows-x64.zip'
-    Compress-Archive -Path $executable -DestinationPath $archive -Force
+    Compress-Archive -Path $executable -DestinationPath $archive -CompressionLevel Optimal -Force
     foreach ($file in @($archive, $executable)) {
         $checksum = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()
         "$checksum  $(Split-Path $file -Leaf)" | Set-Content "$file.sha256" -Encoding ascii
