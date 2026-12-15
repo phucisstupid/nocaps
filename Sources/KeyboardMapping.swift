@@ -12,40 +12,15 @@ final class KeyboardMapping {
         let writeMappings: ([Entry]) throws -> Void
     }
 
-    private enum KeyKind {
-        case source, destination, other, invalid
-    }
-
-    // Group Core Foundation constants into one trivial, once-initialized struct to avoid repeated swift_once and ARC traffic.
-    private struct CFConstants {
-        let arrayTypeID: CFTypeID
-        let dictionaryTypeID: CFTypeID
-        let stringTypeID: CFTypeID
-        let numberTypeID: CFTypeID
-        let sourceKeyPtr: UnsafeRawPointer
-        let destinationKeyPtr: UnsafeRawPointer
-
-        init() {
-            arrayTypeID = CFArrayGetTypeID()
-            dictionaryTypeID = CFDictionaryGetTypeID()
-            stringTypeID = CFStringGetTypeID()
-            numberTypeID = CFNumberGetTypeID()
-            let ascii = CFStringBuiltInEncodings.ASCII.rawValue
-            let src = CFStringCreateWithCString(kCFAllocatorDefault, KeyboardMapping.sourceKey, ascii)!
-            let dst = CFStringCreateWithCString(kCFAllocatorDefault, KeyboardMapping.destinationKey, ascii)!
-            // Immortal process-lifetime keys backing the trivial pointers above.
-            sourceKeyPtr = UnsafeRawPointer(Unmanaged.passRetained(src).toOpaque())
-            destinationKeyPtr = UnsafeRawPointer(Unmanaged.passRetained(dst).toOpaque())
-        }
-    }
-
     static let capsUsage: UInt64 = 0x7_0000_0039
     static let reservedUsage: UInt64 = 0x7_0000_006F
     static let sourceKey = "HIDKeyboardModifierMappingSrc"
     static let destinationKey = "HIDKeyboardModifierMappingDst"
     private static let ownedEntry: Entry = [sourceKey: capsUsage, destinationKey: reservedUsage]
     private static let ownedMappings = [ownedEntry]
-    private static let cf = CFConstants()
+    private static let sourceCFKey = sourceKey as CFString
+    private static let destinationCFKey = destinationKey as CFString
+    private static let propertyKey = "UserKeyMapping" as CFString
     private static let unreadable = NoCapsError(
         "The keyboard has an unreadable UserKeyMapping property. NoCaps left it unchanged.")
     private static let capsChanged = NoCapsError(
@@ -60,13 +35,11 @@ final class KeyboardMapping {
     }
 
     private var client: IOHIDEventSystemClient?
-    private var notifications: KeyboardNotifications?
     private var manager: IOHIDManager?
     private var mappingReaders: [() throws -> CFTypeRef?] = []
     private var serviceCheckTimer: CFRunLoopTimer?
     private var keyboardChangePending = false
     var onKeyboardsChanged: ((Bool) -> Void)?
-    private static let propertyKey = "UserKeyMapping" as CFString
     private let journalURL: URL
     private let listKeyboards: (() throws -> [Keyboard])?
 
@@ -86,16 +59,7 @@ final class KeyboardMapping {
     }
 
     func startMonitoring() {
-        guard notifications == nil, manager == nil else { return }
-        let usage: [String: Any] = [kIOHIDDeviceUsagePageKey: 1, kIOHIDDeviceUsageKey: 6]
-        notifications = KeyboardNotifications(usage: usage) { [weak self] in self?.keyboardsChanged() }
-        if let notifications {
-            // Launch already scans connected keyboards. Only the delayed service check is needed.
-            if notifications.hasInitialDevices { scheduleServiceCheck() }
-            return
-        }
-
-        // Keep device monitoring available if either registry notification could not be registered.
+        guard manager == nil else { return }
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOHIDManagerOptions.independentDevices.rawValue)
         self.manager = manager
         let callback: IOHIDDeviceCallback = { context, _, _, _ in
@@ -105,7 +69,8 @@ final class KeyboardMapping {
         let context = Unmanaged.passUnretained(self).toOpaque()
         IOHIDManagerRegisterDeviceMatchingCallback(manager, callback, context)
         IOHIDManagerRegisterDeviceRemovalCallback(manager, callback, context)
-        IOHIDManagerSetDeviceMatching(manager, usage as CFDictionary)
+        IOHIDManagerSetDeviceMatching(
+            manager, [kIOHIDDeviceUsagePageKey: 1, kIOHIDDeviceUsageKey: 6] as CFDictionary)
         IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
     }
 
@@ -166,158 +131,51 @@ final class KeyboardMapping {
         return mappings.filter { !isCapsMapping($0) } + originalCaps
     }
 
-    // Inspect each live property via Core Foundation without bridging or retaining intermediate objects.
-    @inline(never)
     static func verify(property: CFTypeRef?) throws {
         guard let property else { throw capsChanged }
-        let cf = Self.cf
-        guard CFGetTypeID(property) == cf.arrayTypeID else { throw unreadable }
-        let rawArray = Unmanaged.passUnretained(property).toOpaque()
-        try Unmanaged<CFArray>.fromOpaque(rawArray)._withUnsafeGuaranteedRef { entries in
-            let count = CFArrayGetCount(entries)
-            guard count > 0 else { throw capsChanged }
-            var foundCaps = false
-            var lastSource: UnsafeRawPointer?
-            var lastDest: UnsafeRawPointer?
-            var lastOther: UnsafeRawPointer?
+        guard CFGetTypeID(property) == CFArrayGetTypeID() else { throw unreadable }
+        let entries = unsafeBitCast(property, to: CFArray.self)
+        let count = CFArrayGetCount(entries)
+        guard count > 0 else { throw capsChanged }
+        let dictTypeID = CFDictionaryGetTypeID()
+        let stringTypeID = CFStringGetTypeID()
+        let numberTypeID = CFNumberGetTypeID()
+        var foundCaps = false
 
-            for index in 0..<count {
-                guard let rawEntry = CFArrayGetValueAtIndex(entries, index) else { throw unreadable }
-                try Unmanaged<AnyObject>.fromOpaque(rawEntry)._withUnsafeGuaranteedRef { entryRef in
-                    guard CFGetTypeID(entryRef) == cf.dictionaryTypeID else { throw unreadable }
-                    try Unmanaged<CFDictionary>.fromOpaque(rawEntry)._withUnsafeGuaranteedRef { entry in
-                        let entryCount = CFDictionaryGetCount(entry)
-                        guard entryCount >= 2 else { throw unreadable }
-                        if entryCount == 2 {
-                            var keys: (UnsafeRawPointer?, UnsafeRawPointer?) = (nil, nil)
-                            var vals: (UnsafeRawPointer?, UnsafeRawPointer?) = (nil, nil)
-                            withUnsafeMutablePointer(to: &keys) { kp in
-                                withUnsafeMutablePointer(to: &vals) { vp in
-                                    kp.withMemoryRebound(to: UnsafeRawPointer?.self, capacity: 2) { kbuf in
-                                        vp.withMemoryRebound(to: UnsafeRawPointer?.self, capacity: 2) { vbuf in
-                                            CFDictionaryGetKeysAndValues(entry, kbuf, vbuf)
-                                        }
-                                    }
-                                }
-                            }
-                            guard let k0 = keys.0, let k1 = keys.1 else { throw unreadable }
-                            let kind0 = classifyKey(
-                                k0, cf: cf, lastSource: &lastSource, lastDest: &lastDest, lastOther: &lastOther)
-                            let kind1 = classifyKey(
-                                k1, cf: cf, lastSource: &lastSource, lastDest: &lastDest, lastOther: &lastOther)
-                            let srcPtr: UnsafeRawPointer?
-                            let dstPtr: UnsafeRawPointer?
-                            if kind0 == .source && kind1 == .destination {
-                                srcPtr = vals.0
-                                dstPtr = vals.1
-                            } else if kind0 == .destination && kind1 == .source {
-                                srcPtr = vals.1
-                                dstPtr = vals.0
-                            } else {
-                                throw unreadable
-                            }
-                            let source = try usage(srcPtr, numberTypeID: cf.numberTypeID)
-                            let destination = try usage(dstPtr, numberTypeID: cf.numberTypeID)
-                            if source == capsUsage {
-                                guard !foundCaps, destination == reservedUsage else { throw capsChanged }
-                                foundCaps = true
-                            } else if source == reservedUsage || destination == reservedUsage {
-                                throw reservedConflict
-                            }
-                        } else {
-                            try verifyMultiKeyEntry(
-                                entry, count: entryCount, cf: cf,
-                                lastSource: &lastSource, lastDest: &lastDest, lastOther: &lastOther)
-                        }
+        for index in 0..<count {
+            guard let rawEntry = CFArrayGetValueAtIndex(entries, index) else { throw unreadable }
+            let entryRef = Unmanaged<AnyObject>.fromOpaque(rawEntry).takeUnretainedValue()
+            guard CFGetTypeID(entryRef) == dictTypeID else { throw unreadable }
+            let entry = unsafeBitCast(entryRef, to: CFDictionary.self)
+            let entryCount = CFDictionaryGetCount(entry)
+            guard entryCount >= 2 else { throw unreadable }
+            try withUnsafeTemporaryAllocation(of: UnsafeRawPointer?.self, capacity: entryCount * 2) { buffer in
+                let keys = buffer.baseAddress!
+                let values = keys.advanced(by: entryCount)
+                CFDictionaryGetKeysAndValues(entry, keys, values)
+                var source: UInt64?
+                var destination: UInt64?
+                for idx in 0..<entryCount {
+                    guard let keyPtr = keys[idx], let valPtr = values[idx] else { throw unreadable }
+                    let keyRef = Unmanaged<AnyObject>.fromOpaque(keyPtr).takeUnretainedValue()
+                    guard CFGetTypeID(keyRef) == stringTypeID else { throw unreadable }
+                    let value = try usage(valPtr, numberTypeID: numberTypeID)
+                    if CFEqual(keyRef, sourceCFKey) {
+                        source = value
+                    } else if CFEqual(keyRef, destinationCFKey) {
+                        destination = value
                     }
                 }
-            }
-            guard foundCaps else { throw capsChanged }
-        }
-    }
-
-    @inline(never)
-    private static func verifyMultiKeyEntry(
-        _ entry: CFDictionary,
-        count entryCount: Int,
-        cf: CFConstants,
-        lastSource: inout UnsafeRawPointer?,
-        lastDest: inout UnsafeRawPointer?,
-        lastOther: inout UnsafeRawPointer?
-    ) throws {
-        if entryCount <= 4 {
-            var keys: (UnsafeRawPointer?, UnsafeRawPointer?, UnsafeRawPointer?, UnsafeRawPointer?) = (
-                nil, nil, nil, nil
-            )
-            var vals: (UnsafeRawPointer?, UnsafeRawPointer?, UnsafeRawPointer?, UnsafeRawPointer?) = (
-                nil, nil, nil, nil
-            )
-            try withUnsafeMutablePointer(to: &keys) { kp in
-                try withUnsafeMutablePointer(to: &vals) { vp in
-                    try kp.withMemoryRebound(to: UnsafeRawPointer?.self, capacity: 4) { kbuf in
-                        try vp.withMemoryRebound(to: UnsafeRawPointer?.self, capacity: 4) { vbuf in
-                            CFDictionaryGetKeysAndValues(entry, kbuf, vbuf)
-                            try verifyKeyValuePairs(
-                                keys: kbuf, values: vbuf, count: entryCount, cf: cf,
-                                lastSource: &lastSource, lastDest: &lastDest, lastOther: &lastOther)
-                        }
-                    }
+                guard let source, let destination else { throw unreadable }
+                if source == capsUsage {
+                    guard !foundCaps, entryCount == 2, destination == reservedUsage else { throw capsChanged }
+                    foundCaps = true
+                } else if source == reservedUsage || destination == reservedUsage {
+                    throw reservedConflict
                 }
             }
-            return
         }
-        let buffer = UnsafeMutablePointer<UnsafeRawPointer?>.allocate(capacity: entryCount * 2)
-        defer { buffer.deallocate() }
-        let vbuf = buffer.advanced(by: entryCount)
-        CFDictionaryGetKeysAndValues(entry, buffer, vbuf)
-        try verifyKeyValuePairs(
-            keys: buffer, values: vbuf, count: entryCount, cf: cf,
-            lastSource: &lastSource, lastDest: &lastDest, lastOther: &lastOther)
-    }
-
-    @inline(never)
-    private static func verifyKeyValuePairs(
-        keys: UnsafePointer<UnsafeRawPointer?>,
-        values: UnsafePointer<UnsafeRawPointer?>,
-        count entryCount: Int,
-        cf: CFConstants,
-        lastSource: inout UnsafeRawPointer?,
-        lastDest: inout UnsafeRawPointer?,
-        lastOther: inout UnsafeRawPointer?
-    ) throws {
-        var source: UInt64?
-        var destination: UInt64?
-        var hasBadExtra = false
-        for idx in 0..<entryCount {
-            guard let keyPtr = keys[idx], let valPtr = values[idx] else {
-                hasBadExtra = true
-                continue
-            }
-            switch classifyKey(
-                keyPtr, cf: cf, lastSource: &lastSource, lastDest: &lastDest, lastOther: &lastOther)
-            {
-            case .source:
-                source = try usage(valPtr, numberTypeID: cf.numberTypeID)
-            case .destination:
-                destination = try usage(valPtr, numberTypeID: cf.numberTypeID)
-            case .other:
-                if !hasBadExtra {
-                    do {
-                        _ = try usage(valPtr, numberTypeID: cf.numberTypeID)
-                    } catch {
-                        hasBadExtra = true
-                    }
-                }
-            case .invalid:
-                hasBadExtra = true
-            }
-        }
-        guard let source, let destination, !hasBadExtra else { throw unreadable }
-        if source == capsUsage {
-            throw capsChanged
-        } else if source == reservedUsage || destination == reservedUsage {
-            throw reservedConflict
-        }
+        guard foundCaps else { throw capsChanged }
     }
 
     func verify() throws {
@@ -340,8 +198,7 @@ final class KeyboardMapping {
                 try keyboard.writeMappings(updated)
             }
         }
-        // IDs and write closures are only needed while installing or restoring the mapping.
-        mappingReaders = keyboards.map { $0.readProperty }
+        mappingReaders = keyboards.map(\.readProperty)
         if keyboards.isEmpty { client = nil }
         return keyboards.count
     }
@@ -369,9 +226,7 @@ final class KeyboardMapping {
                 firstError = firstError ?? error
             }
         }
-        if let firstError {
-            throw firstError
-        }
+        if let firstError { throw firstError }
     }
 
     private static func isCapsMapping(_ entry: Entry) -> Bool {
@@ -400,16 +255,13 @@ final class KeyboardMapping {
             throw NoCapsError(
                 "macOS did not provide access to keyboard services. Check NoCaps' permissions and reopen it.")
         }
-        let numberTypeID = Self.cf.numberTypeID
+        let numberTypeID = CFNumberGetTypeID()
         let count = CFArrayGetCount(services)
         var result: [Keyboard] = []
         for index in 0..<count {
             guard let raw = CFArrayGetValueAtIndex(services, index) else { continue }
-            let conforms = Unmanaged<IOHIDServiceClient>.fromOpaque(raw)._withUnsafeGuaranteedRef { service in
-                IOHIDServiceClientConformsTo(service, 1, 6) != 0
-            }
-            guard conforms else { continue }
             let service = Unmanaged<IOHIDServiceClient>.fromOpaque(raw).takeUnretainedValue()
+            guard IOHIDServiceClientConformsTo(service, 1, 6) != 0 else { continue }
             guard let id = IOHIDServiceClientGetRegistryID(service) as? NSNumber,
                 CFGetTypeID(id) == numberTypeID
             else {
@@ -425,161 +277,59 @@ final class KeyboardMapping {
         return result
     }
 
-    // Packed little-endian bytes of "HIDKeyboardModifierMappingSrc"/"Dst" (29 bytes).
-    @inline(__always)
-    private static func matchesMappingPrefix(_ cStr: UnsafePointer<CChar>) -> Bool {
-        let p = UnsafeRawPointer(cStr)
-        return UInt64(littleEndian: p.loadUnaligned(fromByteOffset: 0, as: UInt64.self)) == 0x6F62_7965_4B44_4948
-            && UInt64(littleEndian: p.loadUnaligned(fromByteOffset: 8, as: UInt64.self)) == 0x6669_646F_4D64_7261
-            && UInt64(littleEndian: p.loadUnaligned(fromByteOffset: 16, as: UInt64.self)) == 0x6970_7061_4D72_6569
-    }
-
-    @inline(__always)
-    private static func classifyKey(
-        _ keyPtr: UnsafeRawPointer,
-        cf: CFConstants,
-        lastSource: inout UnsafeRawPointer?,
-        lastDest: inout UnsafeRawPointer?,
-        lastOther: inout UnsafeRawPointer?
-    ) -> KeyKind {
-        if keyPtr == lastSource { return .source }
-        if keyPtr == lastDest { return .destination }
-        if keyPtr == lastOther { return .other }
-        return classifyKeySlow(keyPtr, cf: cf, lastSource: &lastSource, lastDest: &lastDest, lastOther: &lastOther)
-    }
-
-    @inline(never)
-    private static func classifyKeySlow(
-        _ keyPtr: UnsafeRawPointer,
-        cf: CFConstants,
-        lastSource: inout UnsafeRawPointer?,
-        lastDest: inout UnsafeRawPointer?,
-        lastOther: inout UnsafeRawPointer?
-    ) -> KeyKind {
-        Unmanaged<AnyObject>.fromOpaque(keyPtr)._withUnsafeGuaranteedRef { keyRef in
-            guard CFGetTypeID(keyRef) == cf.stringTypeID else { return .invalid }
-            return Unmanaged<CFString>.fromOpaque(keyPtr)._withUnsafeGuaranteedRef { str in
-                if let cStr = CFStringGetCStringPtr(str, 0x0600) {
-                    if cStr[0] != 0x48 {
-                        lastOther = keyPtr
-                        return .other
-                    }
-                    if CFStringGetLength(str) == 29 {
-                        let tail = UInt64(
-                            littleEndian: UnsafeRawPointer(cStr).loadUnaligned(fromByteOffset: 21, as: UInt64.self))
-                        if tail == 0x6372_5367_6E69_7070 && matchesMappingPrefix(cStr) {
-                            lastSource = keyPtr
-                            return .source
-                        }
-                        if tail == 0x7473_4467_6E69_7070 && matchesMappingPrefix(cStr) {
-                            lastDest = keyPtr
-                            return .destination
-                        }
-                    }
-                    lastOther = keyPtr
-                    return .other
-                }
-                let matchedSource = Unmanaged<AnyObject>.fromOpaque(cf.sourceKeyPtr)._withUnsafeGuaranteedRef {
-                    CFEqual(keyRef, $0)
-                }
-                if matchedSource {
-                    lastSource = keyPtr
-                    return .source
-                }
-                let matchedDest = Unmanaged<AnyObject>.fromOpaque(cf.destinationKeyPtr)._withUnsafeGuaranteedRef {
-                    CFEqual(keyRef, $0)
-                }
-                if matchedDest {
-                    lastDest = keyPtr
-                    return .destination
-                }
-                lastOther = keyPtr
-                return .other
-            }
+    private static func usage(_ raw: UnsafeRawPointer, numberTypeID: CFTypeID) throws -> UInt64 {
+        let ref = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue()
+        guard CFGetTypeID(ref) == numberTypeID else { throw unreadable }
+        let number = unsafeBitCast(ref, to: CFNumber.self)
+        guard !CFNumberIsFloatType(number) else { throw unreadable }
+        var signed: Int64 = 0
+        if CFNumberGetValue(number, .sInt64Type, &signed), signed >= 0 {
+            return UInt64(bitPattern: signed)
         }
+        guard let value = UInt64(exactly: unsafeBitCast(ref, to: NSNumber.self)) else { throw unreadable }
+        return value
     }
 
-    @inline(__always)
-    private static func usage(_ raw: UnsafeRawPointer?, numberTypeID: CFTypeID) throws -> UInt64 {
-        guard let raw else { throw unreadable }
-        return try Unmanaged<AnyObject>.fromOpaque(raw)._withUnsafeGuaranteedRef { ref in
-            guard CFGetTypeID(ref) == numberTypeID else { throw unreadable }
-            return try Unmanaged<CFNumber>.fromOpaque(raw)._withUnsafeGuaranteedRef { number in
-                guard !CFNumberIsFloatType(number) else { throw unreadable }
-                var signed: Int64 = 0
-                if CFNumberGetValue(number, .sInt64Type, &signed), signed >= 0 {
-                    return UInt64(bitPattern: signed)
-                }
-                return try usageLargeUnsigned(raw)
-            }
-        }
-    }
-
-    @inline(never)
-    private static func usageLargeUnsigned(_ raw: UnsafeRawPointer) throws -> UInt64 {
-        try Unmanaged<NSNumber>.fromOpaque(raw)._withUnsafeGuaranteedRef { nsNumber in
-            guard let value = UInt64(exactly: nsNumber) else { throw unreadable }
-            return value
-        }
-    }
-
-    @inline(never)
-    private static func decodeUsage(_ raw: UnsafeRawPointer?, numberTypeID: CFTypeID) throws -> UInt64 {
-        try usage(raw, numberTypeID: numberTypeID)
-    }
-
-    @inline(never)
     static func decodeMappings(_ property: CFTypeRef?) throws -> [Entry] {
         guard let property else { return [] }
-        let cf = Self.cf
-        guard CFGetTypeID(property) == cf.arrayTypeID else { throw unreadable }
-        let rawArray = Unmanaged.passUnretained(property).toOpaque()
-        return try Unmanaged<CFArray>.fromOpaque(rawArray)._withUnsafeGuaranteedRef { entries in
-            let count = CFArrayGetCount(entries)
-            if count == 0 { return [] }
-            var result: [Entry] = []
-            result.reserveCapacity(count)
+        guard CFGetTypeID(property) == CFArrayGetTypeID() else { throw unreadable }
+        let entries = unsafeBitCast(property, to: CFArray.self)
+        let count = CFArrayGetCount(entries)
+        if count == 0 { return [] }
+        let dictTypeID = CFDictionaryGetTypeID()
+        let stringTypeID = CFStringGetTypeID()
+        let numberTypeID = CFNumberGetTypeID()
+        var result: [Entry] = []
+        result.reserveCapacity(count)
 
-            for index in 0..<count {
-                guard let rawEntry = CFArrayGetValueAtIndex(entries, index) else { throw unreadable }
-                let entry: Entry? = try Unmanaged<AnyObject>.fromOpaque(rawEntry)._withUnsafeGuaranteedRef { entryRef in
-                    guard CFGetTypeID(entryRef) == cf.dictionaryTypeID else { throw unreadable }
-                    return try Unmanaged<CFDictionary>.fromOpaque(rawEntry)._withUnsafeGuaranteedRef { dict in
-                        let entryCount = CFDictionaryGetCount(dict)
-                        guard entryCount >= 2 else { throw unreadable }
-                        let buffer = UnsafeMutablePointer<UnsafeRawPointer?>.allocate(capacity: entryCount * 2)
-                        defer { buffer.deallocate() }
-                        let values = buffer.advanced(by: entryCount)
-                        CFDictionaryGetKeysAndValues(dict, buffer, values)
-
-                        var parsed = Entry(minimumCapacity: entryCount)
-                        for idx in 0..<entryCount {
-                            guard let keyPtr = buffer[idx], let valPtr = values[idx] else { throw unreadable }
-                            let isString = Unmanaged<AnyObject>.fromOpaque(keyPtr)._withUnsafeGuaranteedRef {
-                                CFGetTypeID($0) == cf.stringTypeID
-                            }
-                            guard isString else { throw unreadable }
-                            let key = Unmanaged<CFString>.fromOpaque(keyPtr).takeUnretainedValue() as String
-                            parsed[key] = try decodeUsage(valPtr, numberTypeID: cf.numberTypeID)
-                        }
-                        guard let sourceVal = parsed[sourceKey], let destVal = parsed[destinationKey] else {
-                            throw NoCapsError(
-                                "The keyboard has an invalid UserKeyMapping property. NoCaps left it unchanged.")
-                        }
-                        if count == 1 && entryCount == 2 && sourceVal == capsUsage && destVal == reservedUsage {
-                            return nil
-                        }
-                        return parsed
-                    }
+        for index in 0..<count {
+            guard let rawEntry = CFArrayGetValueAtIndex(entries, index) else { throw unreadable }
+            let entryRef = Unmanaged<AnyObject>.fromOpaque(rawEntry).takeUnretainedValue()
+            guard CFGetTypeID(entryRef) == dictTypeID else { throw unreadable }
+            let dict = unsafeBitCast(entryRef, to: CFDictionary.self)
+            let entryCount = CFDictionaryGetCount(dict)
+            guard entryCount >= 2 else { throw unreadable }
+            let parsed = try withUnsafeTemporaryAllocation(of: UnsafeRawPointer?.self, capacity: entryCount * 2) {
+                buffer -> Entry in
+                let keys = buffer.baseAddress!
+                let values = keys.advanced(by: entryCount)
+                CFDictionaryGetKeysAndValues(dict, keys, values)
+                var entry = Entry(minimumCapacity: entryCount)
+                for idx in 0..<entryCount {
+                    guard let keyPtr = keys[idx], let valPtr = values[idx] else { throw unreadable }
+                    let keyRef = Unmanaged<AnyObject>.fromOpaque(keyPtr).takeUnretainedValue()
+                    guard CFGetTypeID(keyRef) == stringTypeID else { throw unreadable }
+                    entry[unsafeBitCast(keyRef, to: CFString.self) as String] = try usage(
+                        valPtr, numberTypeID: numberTypeID)
                 }
-                if let entry {
-                    result.append(entry)
-                } else {
-                    return ownedMappings
+                guard entry[sourceKey] != nil, entry[destinationKey] != nil else {
+                    throw NoCapsError("The keyboard has an invalid UserKeyMapping property. NoCaps left it unchanged.")
                 }
+                return entry
             }
-            return result
+            result.append(parsed)
         }
+        return result
     }
 
     private static func setMappings(_ mappings: [Entry], for service: IOHIDServiceClient) throws {
@@ -617,9 +367,7 @@ final class KeyboardMapping {
     private func saveJournal(_ journal: Journal) throws {
         let files = FileManager.default
         if journal.originalCaps.isEmpty {
-            if files.fileExists(atPath: journalURL.path) {
-                try files.removeItem(at: journalURL)
-            }
+            if files.fileExists(atPath: journalURL.path) { try files.removeItem(at: journalURL) }
             return
         }
         try files.createDirectory(at: journalURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -628,7 +376,6 @@ final class KeyboardMapping {
         try data.write(to: journalURL, options: .atomic)
     }
 
-    @inline(never)
     private func currentBootSession() throws -> String {
         if let cached = Self.cachedBootSession { return cached }
         let unavailable = NoCapsError(
@@ -642,58 +389,5 @@ final class KeyboardMapping {
         let session = String(cString: bytes)
         Self.cachedBootSession = session
         return session
-    }
-}
-
-// Observe arrivals and removals without retaining an IOHIDDevice for every keyboard.
-private final class KeyboardNotifications {
-    private let port: IONotificationPortRef
-    private var terminatedIterator: io_iterator_t = 0
-    private var matchedIterator: io_iterator_t = 0
-    private let changed: () -> Void
-    private(set) var hasInitialDevices = false
-
-    init?(usage: [String: Any], changed: @escaping () -> Void) {
-        guard let port = IONotificationPortCreate(kIOMainPortDefault) else { return nil }
-        self.port = port
-        self.changed = changed
-        guard let source = IONotificationPortGetRunLoopSource(port)?.takeUnretainedValue() else { return nil }
-        var matching = usage
-        matching[kIOProviderClassKey] = kIOHIDDeviceKey
-        let callback: IOServiceMatchingCallback = { context, iterator in
-            guard let context, KeyboardNotifications.drain(iterator) else { return }
-            Unmanaged<KeyboardNotifications>.fromOpaque(context).takeUnretainedValue().changed()
-        }
-        let context = Unmanaged.passUnretained(self).toOpaque()
-        guard
-            IOServiceAddMatchingNotification(
-                port, kIOTerminatedNotification, matching as CFDictionary, callback, context, &terminatedIterator
-            ) == KERN_SUCCESS
-        else { return nil }
-        if Self.drain(terminatedIterator) { hasInitialDevices = true }
-        guard
-            IOServiceAddMatchingNotification(
-                port, kIOFirstMatchNotification, matching as CFDictionary, callback, context, &matchedIterator
-            ) == KERN_SUCCESS
-        else { return nil }
-        if Self.drain(matchedIterator) { hasInitialDevices = true }
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-    }
-
-    // Draining the iterator arms it for the next notification, including at registration.
-    private static func drain(_ iterator: io_iterator_t) -> Bool {
-        var found = false
-        while true {
-            let device = IOIteratorNext(iterator)
-            guard device != 0 else { return found }
-            IOObjectRelease(device)
-            found = true
-        }
-    }
-
-    deinit {
-        if terminatedIterator != 0 { IOObjectRelease(terminatedIterator) }
-        if matchedIterator != 0 { IOObjectRelease(matchedIterator) }
-        IONotificationPortDestroy(port)
     }
 }
