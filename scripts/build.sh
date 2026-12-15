@@ -70,8 +70,6 @@ done
     fi
     .build/RenderIcons "$staging_dir/NoCaps.iconset"
     iconutil -c icns "$staging_dir/NoCaps.iconset" -o "$app_bundle/Contents/Resources/NoCaps.icns"
-    cp "$staging_dir/NoCaps.iconset/icon_512x512@2x.png" "$staging_dir/NoCaps.png"
-    xcrun python3 scripts/compress-icon.py "$app_bundle/Contents/Resources/NoCaps.icns" "$staging_dir/NoCaps.png"
 ) &
 build_pids+=("$!")
 build_status=0
@@ -93,7 +91,6 @@ if [[ "$nocaps_identity" != "-" ]]; then
     codesign --verify --strict --all-architectures \
         -R="identifier \"app.nocaps.NoCaps\" and certificate leaf = H\"$nocaps_identity\"" "$app_bundle"
 fi
-cp "$staging_dir/NoCaps.png" build/NoCaps.png
 (cd "$staging_dir" && zip -ry -9 -X -q NoCaps.zip NoCaps.app)
 mv -f "$staging_dir/NoCaps.zip" build/NoCaps.zip
 mkdir -p "$staging_dir/verify-zip"

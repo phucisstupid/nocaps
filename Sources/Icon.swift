@@ -10,46 +10,29 @@ func drawIcon(in context: CGContext, size: CGFloat, monochrome: Bool) {
 }
 
 private func makeSquirclePath(in rect: CGRect, radiusFactor: CGFloat) -> CGPath {
-    let x = rect.minX
-    let y = rect.minY
-    let w = rect.width
-    let h = rect.height
+    let (x, y, w, h) = (rect.minX, rect.minY, rect.width, rect.height)
     let r = min(w, h) * radiusFactor
-    let k = r * 1.28
-    let c = r * 0.42
+    let (k, c) = (r * 1.28, r * 0.42)
     let path = CGMutablePath()
     path.move(to: CGPoint(x: x + k, y: y))
     path.addLine(to: CGPoint(x: x + w - k, y: y))
     path.addCurve(
-        to: CGPoint(x: x + w, y: y + k),
-        control1: CGPoint(x: x + w - c, y: y),
-        control2: CGPoint(x: x + w, y: y + c)
-    )
+        to: CGPoint(x: x + w, y: y + k), control1: CGPoint(x: x + w - c, y: y), control2: CGPoint(x: x + w, y: y + c))
     path.addLine(to: CGPoint(x: x + w, y: y + h - k))
     path.addCurve(
-        to: CGPoint(x: x + w - k, y: y + h),
-        control1: CGPoint(x: x + w, y: y + h - c),
-        control2: CGPoint(x: x + w - c, y: y + h)
-    )
+        to: CGPoint(x: x + w - k, y: y + h), control1: CGPoint(x: x + w, y: y + h - c),
+        control2: CGPoint(x: x + w - c, y: y + h))
     path.addLine(to: CGPoint(x: x + k, y: y + h))
     path.addCurve(
-        to: CGPoint(x: x, y: y + h - k),
-        control1: CGPoint(x: x + c, y: y + h),
-        control2: CGPoint(x: x, y: y + h - c)
-    )
+        to: CGPoint(x: x, y: y + h - k), control1: CGPoint(x: x + c, y: y + h), control2: CGPoint(x: x, y: y + h - c))
     path.addLine(to: CGPoint(x: x, y: y + k))
-    path.addCurve(
-        to: CGPoint(x: x + k, y: y),
-        control1: CGPoint(x: x, y: y + c),
-        control2: CGPoint(x: x + c, y: y)
-    )
+    path.addCurve(to: CGPoint(x: x + k, y: y), control1: CGPoint(x: x, y: y + c), control2: CGPoint(x: x + c, y: y))
     path.closeSubpath()
     return path
 }
 
 private func drawMonochromeIcon(in context: CGContext) {
-    let cap = makeSquirclePath(in: CGRect(x: 9, y: 9, width: 82, height: 82), radiusFactor: 0.23)
-    context.addPath(cap)
+    context.addPath(makeSquirclePath(in: CGRect(x: 9, y: 9, width: 82, height: 82), radiusFactor: 0.23))
     context.setStrokeColor(gray: 0, alpha: 1)
     context.setLineWidth(7.2)
     context.strokePath()
@@ -63,137 +46,90 @@ private func drawMonochromeIcon(in context: CGContext) {
     context.strokePath()
 }
 
-private func makeGradient(
-    space: CGColorSpace,
-    colors: [(CGFloat, CGFloat, CGFloat, CGFloat)],
-    locations: [CGFloat]
-) -> CGGradient {
-    let cgColors =
-        colors.compactMap {
-            CGColor(colorSpace: space, components: [$0.0, $0.1, $0.2, $0.3])
-        } as CFArray
-    return CGGradient(colorsSpace: space, colors: cgColors, locations: locations)!
-}
-
-private func drawEscapeGlyph(
-    in context: CGContext, center: CGPoint, radius: CGFloat, lineWidth: CGFloat, color: CGColor
+private func fillGradient(
+    in context: CGContext, path: CGPath, space: CGColorSpace,
+    colors: [(CGFloat, CGFloat, CGFloat, CGFloat)], top: CGFloat, bottom: CGFloat
 ) {
     context.saveGState()
-    context.setStrokeColor(color)
-    context.setLineWidth(lineWidth)
-    context.setLineCap(.round)
-    context.setLineJoin(.round)
-
-    let startAngle: CGFloat = 172 * .pi / 180
-    let endAngle: CGFloat = 98 * .pi / 180
-    context.addArc(center: center, radius: radius, startAngle: startAngle, endAngle: endAngle, clockwise: false)
-    context.strokePath()
-
-    // Upper-left diagonal unit vector (135 deg in CoreGraphics +y-up coordinates).
-    let diag: CGFloat = 0.7071067811865475
-    let tail = CGPoint(x: center.x - diag * radius * 1.28, y: center.y + diag * radius * 1.28)
-    let tip = CGPoint(x: center.x - diag * radius * 0.08, y: center.y + diag * radius * 0.08)
-    context.move(to: tail)
-    context.addLine(to: tip)
-    context.strokePath()
-
-    let headLength = radius * 0.56
-    context.move(to: CGPoint(x: tip.x - headLength, y: tip.y))
-    context.addLine(to: tip)
-    context.addLine(to: CGPoint(x: tip.x, y: tip.y + headLength))
-    context.strokePath()
+    context.addPath(path)
+    context.clip()
+    let cgColors = colors.compactMap { CGColor(colorSpace: space, components: [$0.0, $0.1, $0.2, $0.3]) } as CFArray
+    let gradient = CGGradient(colorsSpace: space, colors: cgColors, locations: [0.0, 0.55, 1.0])!
+    context.drawLinearGradient(gradient, start: CGPoint(x: 50, y: top), end: CGPoint(x: 50, y: bottom), options: [])
     context.restoreGState()
 }
 
 private func drawColorIcon(in context: CGContext, unit: CGFloat) {
-    let colorSpace = CGColorSpaceCreateDeviceRGB()
-    let outerRect = CGRect(x: 8.5, y: 8.5, width: 83, height: 83)
-    let outerPath = makeSquirclePath(in: outerRect, radiusFactor: 0.228)
+    let space = CGColorSpaceCreateDeviceRGB()
+    let outerPath = makeSquirclePath(in: CGRect(x: 8.5, y: 8.5, width: 83, height: 83), radiusFactor: 0.228)
+    let facePath = makeSquirclePath(in: CGRect(x: 16.5, y: 20.5, width: 67, height: 63.5), radiusFactor: 0.215)
 
-    // Outer ambient drop shadow (scaled proportionally to target pixel resolution).
-    context.saveGState()
-    context.setShadow(
-        offset: CGSize(width: 0, height: -0.9 * unit),
-        blur: 2.1 * unit,
-        color: CGColor(gray: 0, alpha: 0.40)
-    )
-    context.addPath(outerPath)
-    context.setFillColor(CGColor(red: 0.08, green: 0.09, blue: 0.11, alpha: 1))
-    context.fillPath()
-    context.restoreGState()
-
-    // Sculpted dark anodized keycap body.
-    context.saveGState()
-    context.addPath(outerPath)
-    context.clip()
-    let bodyGradient = makeGradient(
-        space: colorSpace,
-        colors: [(0.23, 0.25, 0.29, 1), (0.12, 0.135, 0.165, 1), (0.065, 0.072, 0.09, 1)],
-        locations: [0.0, 0.55, 1.0]
-    )
-    context.drawLinearGradient(bodyGradient, start: CGPoint(x: 50, y: 91.5), end: CGPoint(x: 50, y: 8.5), options: [])
-    context.restoreGState()
-
-    // Raised inner keycap top deck.
-    let faceRect = CGRect(x: 16.5, y: 20.5, width: 67, height: 63.5)
-    let facePath = makeSquirclePath(in: faceRect, radiusFactor: 0.215)
-    context.saveGState()
-    context.setShadow(
-        offset: CGSize(width: 0, height: -0.8 * unit),
-        blur: 1.2 * unit,
-        color: CGColor(gray: 0, alpha: 0.55)
-    )
-    context.addPath(facePath)
-    context.setFillColor(CGColor(red: 0.16, green: 0.18, blue: 0.21, alpha: 1))
-    context.fillPath()
-    context.restoreGState()
-
-    context.saveGState()
-    context.addPath(facePath)
-    context.clip()
-    let faceGradient = makeGradient(
-        space: colorSpace,
-        colors: [(0.25, 0.275, 0.32, 1), (0.175, 0.195, 0.23, 1), (0.135, 0.15, 0.18, 1)],
-        locations: [0.0, 0.55, 1.0]
-    )
-    context.drawLinearGradient(faceGradient, start: CGPoint(x: 50, y: 84), end: CGPoint(x: 50, y: 20.5), options: [])
-    context.restoreGState()
-
-    // Specular edge highlights on inner deck and outer shell.
-    context.addPath(facePath)
-    context.setStrokeColor(CGColor(red: 0.78, green: 0.83, blue: 0.90, alpha: 0.22))
-    context.setLineWidth(1.1)
-    context.strokePath()
-
-    context.addPath(outerPath)
-    context.setStrokeColor(CGColor(red: 0.65, green: 0.70, blue: 0.78, alpha: 0.28))
-    context.setLineWidth(1.1)
-    context.strokePath()
-
-    // Escape glyph (⎋) in the upper-left corner at 64 px and above where it stays crisp.
-    let showEscape = unit >= 0.48
-    if showEscape {
-        drawEscapeGlyph(
-            in: context,
-            center: CGPoint(x: 32.0, y: 69.0),
-            radius: 5.8,
-            lineWidth: 2.0,
-            color: CGColor(red: 0.60, green: 0.68, blue: 0.78, alpha: 0.92)
-        )
+    for (path, offsetY, blur, alpha, fill) in [
+        (outerPath, -0.9, 2.1, 0.40, CGColor(red: 0.08, green: 0.09, blue: 0.11, alpha: 1)),
+        (facePath, -0.8, 1.2, 0.55, CGColor(red: 0.16, green: 0.18, blue: 0.21, alpha: 1)),
+    ] as [(CGPath, CGFloat, CGFloat, CGFloat, CGColor)] {
+        context.saveGState()
+        context.setShadow(
+            offset: CGSize(width: 0, height: offsetY * unit), blur: blur * unit, color: CGColor(gray: 0, alpha: alpha))
+        context.addPath(path)
+        context.setFillColor(fill)
+        context.fillPath()
+        context.restoreGState()
+        if path === outerPath {
+            fillGradient(
+                in: context, path: outerPath, space: space,
+                colors: [(0.23, 0.25, 0.29, 1), (0.12, 0.135, 0.165, 1), (0.065, 0.072, 0.09, 1)],
+                top: 91.5, bottom: 8.5)
+        } else {
+            fillGradient(
+                in: context, path: facePath, space: space,
+                colors: [(0.25, 0.275, 0.32, 1), (0.175, 0.195, 0.23, 1), (0.135, 0.15, 0.18, 1)],
+                top: 84, bottom: 20.5)
+        }
     }
 
-    // Bold luminous Control chevron (⌃), optically centered when the small-size escape glyph is omitted.
+    for (path, color) in [
+        (facePath, CGColor(red: 0.78, green: 0.83, blue: 0.90, alpha: 0.22)),
+        (outerPath, CGColor(red: 0.65, green: 0.70, blue: 0.78, alpha: 0.28)),
+    ] {
+        context.addPath(path)
+        context.setStrokeColor(color)
+        context.setLineWidth(1.1)
+        context.strokePath()
+    }
+
+    let showEscape = unit >= 0.48
+    if showEscape {
+        context.saveGState()
+        let center = CGPoint(x: 32.0, y: 69.0)
+        let r: CGFloat = 5.8
+        let diag: CGFloat = 0.7071067811865475
+        let tip = CGPoint(x: center.x - diag * r * 0.08, y: center.y + diag * r * 0.08)
+        let head = r * 0.56
+        context.setStrokeColor(CGColor(red: 0.60, green: 0.68, blue: 0.78, alpha: 0.92))
+        context.setLineWidth(2.0)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        context.addArc(
+            center: center, radius: r, startAngle: 172 * .pi / 180, endAngle: 98 * .pi / 180, clockwise: false)
+        context.strokePath()
+        context.move(to: CGPoint(x: center.x - diag * r * 1.28, y: center.y + diag * r * 1.28))
+        context.addLine(to: tip)
+        context.strokePath()
+        context.move(to: CGPoint(x: tip.x - head, y: tip.y))
+        context.addLine(to: tip)
+        context.addLine(to: CGPoint(x: tip.x, y: tip.y + head))
+        context.strokePath()
+        context.restoreGState()
+    }
+
     context.saveGState()
     context.setShadow(
-        offset: CGSize(width: 0, height: -0.45 * unit),
-        blur: 0.8 * unit,
-        color: CGColor(gray: 0, alpha: 0.50)
-    )
-    let chevronBaseY: CGFloat = showEscape ? 40.5 : 43.0
-    let chevronPeakY: CGFloat = showEscape ? 56.5 : 59.5
-    context.move(to: CGPoint(x: 34.5, y: chevronBaseY))
-    context.addLine(to: CGPoint(x: 50, y: chevronPeakY))
-    context.addLine(to: CGPoint(x: 65.5, y: chevronBaseY))
+        offset: CGSize(width: 0, height: -0.45 * unit), blur: 0.8 * unit, color: CGColor(gray: 0, alpha: 0.50))
+    let (baseY, peakY): (CGFloat, CGFloat) = showEscape ? (40.5, 56.5) : (43.0, 59.5)
+    context.move(to: CGPoint(x: 34.5, y: baseY))
+    context.addLine(to: CGPoint(x: 50, y: peakY))
+    context.addLine(to: CGPoint(x: 65.5, y: baseY))
     context.setStrokeColor(CGColor(red: 0.96, green: 0.97, blue: 0.99, alpha: 1))
     context.setLineWidth(showEscape ? 8.2 : 9.4)
     context.setLineCap(.round)

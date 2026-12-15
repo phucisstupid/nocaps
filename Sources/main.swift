@@ -26,27 +26,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var enabled = true
     private var lastError: String?
     private var displayedDisabled: Bool?
-    private var displayedToolTipKey: String?
-    private var displayedToolTipIsError = false
+    private var displayedToolTip: String?
 
     deinit {
-        if let thread = preflightThread {
-            pthread_join(thread, nil)
-            preflightThread = nil
-        }
+        if let thread = preflightThread { pthread_join(thread, nil) }
         if let timer { CFRunLoopTimerInvalidate(timer) }
     }
 
     fileprivate func beginAccessPreflight() {
         var thread: pthread_t?
-        let status = pthread_create(
-            &thread, nil,
-            { _ in
-                CGPreflightPostEventAccess() ? UnsafeMutableRawPointer(bitPattern: 1) : nil
-            },
-            nil
-        )
-        if status == 0 {
+        if pthread_create(
+            &thread, nil, { _ in CGPreflightPostEventAccess() ? UnsafeMutableRawPointer(bitPattern: 1) : nil }, nil)
+            == 0
+        {
             preflightThread = thread
         }
     }
@@ -78,6 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
+
         let center = NSWorkspace.shared.notificationCenter
         for name in [
             NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification,
@@ -87,9 +80,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         center.addObserver(
             self, selector: #selector(applicationActivated),
-            name: NSWorkspace.didActivateApplicationNotification, object: nil
-        )
-        let sessionIsActive = KeyRemapper.isConsoleSession()
+            name: NSWorkspace.didActivateApplicationNotification, object: nil)
+
         remapper.onInputSuspended = { [weak self] error in
             guard let self else { return }
             if let error {
@@ -103,29 +95,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         remapper.monitorKeyboards { [weak self] in self?.refresh(keyboardsChanged: true) }
 
         do {
-            try remapper.updateSession(isActive: sessionIsActive)
+            try remapper.updateSession(isActive: KeyRemapper.isConsoleSession())
             try stopRemapping()
         } catch {
             enabled = false
             lastError = error.localizedDescription
             cleanupPending = true
         }
-        let preflightedTrust: Bool?
+        var preflightedTrust: Bool?
         if let thread = preflightThread {
             var result: UnsafeMutableRawPointer?
             pthread_join(thread, &result)
             preflightThread = nil
             preflightedTrust = result != nil
-        } else {
-            preflightedTrust = nil
         }
         refresh(requestingAccess: true, preflightedTrust: preflightedTrust)
     }
 
     private func refresh(checkPermission: Bool = false, keyboardsChanged: Bool = false) {
-        if checkPermission {
-            trusted = CGPreflightPostEventAccess()
-        }
+        if checkPermission { trusted = CGPreflightPostEventAccess() }
         secureInput = IsSecureEventInputEnabled()
         do {
             if cleanupPending || (isPaused && (remapper.isRunning || keyboardsChanged)) {
@@ -164,57 +152,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateSafetyTimer() {
-        // Device notifications restart remapping when the first keyboard arrives.
         guard remapper.sessionIsActive, cleanupPending || (enabled && trusted && (remapper.isRunning || secureInput))
         else {
-            if let timer {
-                CFRunLoopTimerInvalidate(timer)
-                self.timer = nil
-                timerInterval = 0
-            }
+            if let timer { CFRunLoopTimerInvalidate(timer) }
+            timer = nil
+            timerInterval = 0
             return
         }
         let interval =
             (!cleanupPending && !secureInput && remapper.isRunning && remapper.isIdle)
             ? Self.idleSafetyCheckInterval : Self.safetyCheckInterval
         if timer != nil, timerInterval == interval { return }
-        if let timer {
-            CFRunLoopTimerInvalidate(timer)
-            self.timer = nil
-        }
+        if let timer { CFRunLoopTimerInvalidate(timer) }
+        timer = nil
         var context = CFRunLoopTimerContext(
-            version: 0,
-            info: Unmanaged.passUnretained(self).toOpaque(),
-            retain: nil,
-            release: nil,
-            copyDescription: nil
-        )
+            version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: nil, release: nil, copyDescription: nil)
         guard
-            let timer = CFRunLoopTimerCreate(
-                kCFAllocatorDefault,
-                CFAbsoluteTimeGetCurrent() + interval,
-                interval,
-                0,
-                0,
+            let next = CFRunLoopTimerCreate(
+                kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + interval, interval, 0, 0,
                 { _, info in
                     guard let info else { return }
                     Unmanaged<AppDelegate>.fromOpaque(info).takeUnretainedValue().pollSafety()
-                },
-                &context
-            )
+                }, &context)
         else { return }
-        let tolerance =
-            interval > Self.safetyCheckInterval ? Self.idleSafetyCheckTolerance : Self.safetyCheckTolerance
-        CFRunLoopTimerSetTolerance(timer, tolerance)
-        self.timer = timer
+        CFRunLoopTimerSetTolerance(
+            next, interval > Self.safetyCheckInterval ? Self.idleSafetyCheckTolerance : Self.safetyCheckTolerance)
+        timer = next
         timerInterval = interval
-        CFRunLoopAddTimer(CFRunLoopGetMain(), timer, .commonModes)
+        CFRunLoopAddTimer(CFRunLoopGetMain(), next, .commonModes)
     }
 
     private func handleError(_ error: Error) {
         enabled = false
         lastError = error.localizedDescription
-        // A partial install must be restored before removing the event listener.
         try? stopRemapping()
     }
 
@@ -225,11 +196,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateStatus() {
         if let toggle, let permissions, let details {
-            let toggleState: NSControl.StateValue = enabled ? .on : .off
-            if toggle.state != toggleState { toggle.state = toggleState }
-            if permissions.isHidden != trusted { permissions.isHidden = trusted }
-            let hideDetails = lastError == nil
-            if details.isHidden != hideDetails { details.isHidden = hideDetails }
+            toggle.state = enabled ? .on : .off
+            permissions.isHidden = trusted
+            details.isHidden = lastError == nil
         }
         if let button = statusItem.button {
             let disabled = isPaused || !hasKeyboard
@@ -237,12 +206,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 displayedDisabled = disabled
                 button.appearsDisabled = disabled
             }
-            let key = lastError ?? statusText
-            let isError = lastError != nil
-            if displayedToolTipKey != key || displayedToolTipIsError != isError {
-                displayedToolTipKey = key
-                displayedToolTipIsError = isError
-                button.toolTip = isError ? key : "\(appTitle) — \(key)"
+            let tip = lastError ?? "\(appTitle) — \(statusText)"
+            if displayedToolTip != tip {
+                displayedToolTip = tip
+                button.toolTip = tip
             }
         }
         updateSafetyTimer()
@@ -250,39 +217,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateLoginItem() {
         guard let launchAtLogin else { return }
-        let loginStatus = SMAppService.mainApp.status
-        launchAtLogin.state = loginStatus == .enabled ? .on : .off
-        launchAtLogin.title =
-            loginStatus == .requiresApproval ? "Launch at Login — Allow in Settings…" : "Launch at Login"
+        let status = SMAppService.mainApp.status
+        launchAtLogin.state = status == .enabled ? .on : .off
+        launchAtLogin.title = status == .requiresApproval ? "Launch at Login — Allow in Settings…" : "Launch at Login"
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         if toggle == nil {
-            let toggle = NSMenuItem(title: "Enable NoCaps", action: #selector(toggleEnabled), keyEquivalent: "")
-            let launchAtLogin = NSMenuItem(
-                title: "Launch at Login",
-                action: #selector(toggleLaunchAtLogin),
-                keyEquivalent: ""
-            )
-            let permissions = NSMenuItem(
-                title: "Allow Keyboard Access…",
-                action: #selector(openPermissions),
-                keyEquivalent: ""
-            )
-            let details = NSMenuItem(title: "Show Error…", action: #selector(showLastError), keyEquivalent: "")
+            let items = [
+                NSMenuItem(title: "Enable NoCaps", action: #selector(toggleEnabled), keyEquivalent: ""),
+                NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: ""),
+                NSMenuItem(title: "Allow Keyboard Access…", action: #selector(openPermissions), keyEquivalent: ""),
+                NSMenuItem(title: "Show Error…", action: #selector(showLastError), keyEquivalent: ""),
+            ]
             menu.addItem(withTitle: appTitle, action: nil, keyEquivalent: "")
             menu.addItem(.separator())
-            for item in [toggle, launchAtLogin, permissions, details] {
+            for item in items {
                 item.target = self
                 menu.addItem(item)
             }
             menu.addItem(.separator())
             menu.addItem(withTitle: "Quit NoCaps", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
                 .target = NSApp
-            self.toggle = toggle
-            self.launchAtLogin = launchAtLogin
-            self.permissions = permissions
-            self.details = details
+            (toggle, launchAtLogin, permissions, details) = (items[0], items[1], items[2], items[3])
         }
         refresh(checkPermission: true, keyboardsChanged: true)
         updateLoginItem()
@@ -297,11 +254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refresh(requestingAccess: Bool, preflightedTrust: Bool? = nil) {
         if requestingAccess { trusted = preflightedTrust ?? CGPreflightPostEventAccess() }
-        if requestingAccess && !trusted {
-            openPermissions()
-        } else {
-            refresh()
-        }
+        if requestingAccess && !trusted { openPermissions() } else { refresh() }
     }
 
     @objc private func openPermissions() {
@@ -319,15 +272,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let service = SMAppService.mainApp
         do {
             switch service.status {
-            case .enabled:
-                try service.unregister()
-            case .requiresApproval:
-                SMAppService.openSystemSettingsLoginItems()
+            case .enabled: try service.unregister()
+            case .requiresApproval: SMAppService.openSystemSettingsLoginItems()
             default:
                 try service.register()
-                if service.status == .requiresApproval {
-                    SMAppService.openSystemSettingsLoginItems()
-                }
+                if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
             }
         } catch {
             if service.status == .requiresApproval {
@@ -342,9 +291,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func applicationActivated(_: NSNotification) {
         guard remapper.sessionIsActive, remapper.isRunning || secureInput else { return }
         let nextSecureInput = IsSecureEventInputEnabled()
-        if secureInput != nextSecureInput {
-            refresh(checkPermission: !nextSecureInput)
-        }
+        if secureInput != nextSecureInput { refresh(checkPermission: !nextSecureInput) }
     }
 
     @objc private func sessionChanged(_ notification: NSNotification) {
@@ -358,9 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func showLastError() {
-        if let lastError {
-            showError(lastError)
-        }
+        if let lastError { showError(lastError) }
     }
 
     func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
@@ -391,11 +336,7 @@ private func appVersion() -> String {
     let key = "CFBundleShortVersionString" as CFString
     guard let bundle = CFBundleGetMainBundle(),
         let info = CFBundleGetInfoDictionary(bundle),
-        let raw = withExtendedLifetime(
-            key,
-            {
-                CFDictionaryGetValue(info, Unmanaged.passUnretained(key).toOpaque())
-            })
+        let raw = withExtendedLifetime(key, { CFDictionaryGetValue(info, Unmanaged.passUnretained(key).toOpaque()) })
     else { return "?" }
     return Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? String ?? "?"
 }
@@ -405,12 +346,12 @@ delegate.beginAccessPreflight()
 let app = NSApplication.shared
 let pid = getpid()
 if let bundleID = CFBundleGetMainBundle().flatMap(CFBundleGetIdentifier) as String?,
-    NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-        .contains(where: { $0.processIdentifier != pid })
+    NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).contains(where: {
+        $0.processIdentifier != pid
+    })
 {
     _exit(0)
 }
-
 app.setActivationPolicy(.accessory)
 app.delegate = delegate
 app.run()

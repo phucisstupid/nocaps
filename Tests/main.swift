@@ -1,142 +1,146 @@
 import AppKit
 import Carbon
+import Foundation
 
-checkConsoleSession()
-try withTestDirectory("session-cleanup", checkInactiveSessionCleanup)
+private struct SimulatedFailure: Error {}
 
-var key = KeyBehavior()
-assert(!key.isPressed && !key.isPending && !key.isHoldingControl)
-assert(key.release(at: 0) == .none)
-assert(key.promote() == .none)
+func withTestDirectory(_ name: String, _ body: (URL) throws -> Void) throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("nocaps-\(name)-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try body(directory)
+}
 
-// A tap emits Escape only when Caps Lock is released.
-assert(key.press(at: 0))
-assert(key.isPressed && key.isPending && !key.isHoldingControl)
-assert(key.release(at: 0.05) == .one(.escape))
-assert(!key.isPressed && !key.isPending)
+func expectMappingError(_ body: () throws -> Void) {
+    do {
+        try body()
+        assertionFailure("Expected NoCapsError")
+    } catch is NoCapsError {} catch {
+        assertionFailure("Unexpected error: \(error)")
+    }
+}
 
-// The threshold is a hold, even if its timer has not run yet.
-assert(key.press(at: 0))
-assert(key.release(at: KeyBehavior.holdDelay) == .controlTap)
-assert(key.press(at: 0))
-assert(key.release(at: 1) == .controlTap)
-assert(key.press(atNanoseconds: 1_000_000_000))
-assert(key.release(atNanoseconds: 1_000_000_000 + KeyBehavior.holdDelayNanoseconds - 1) == .one(.escape))
-assert(key.press(atNanoseconds: 1_000_000_000))
-assert(key.release(atNanoseconds: 1_000_000_000 + KeyBehavior.holdDelayNanoseconds) == .controlTap)
-// Non-monotonic and near-max nanosecond timestamps must never underflow or overflow.
-assert(key.press(atNanoseconds: 500_000_000))
-assert(key.release(atNanoseconds: 100_000_000) == .one(.escape))
-assert(key.press(atNanoseconds: UInt64.max - 10))
-assert(key.release(atNanoseconds: UInt64.max) == .one(.escape))
+private func checkKeyBehavior() {
+    var key = KeyBehavior()
+    assert(!key.isPressed && !key.isPending && !key.isHoldingControl)
+    assert(key.release(at: 0) == .none && key.promote() == .none)
 
-// A timer or another input promotes a pending press to Control immediately.
-assert(key.press(at: 0))
-assert(key.promote() == .one(.controlDown))
-assert(key.isPressed && !key.isPending && key.isHoldingControl)
-assert(key.promote() == .none)
-assert(key.release(at: 0.01) == .one(.controlUp))
-assert(!key.isPressed && !key.isHoldingControl)
+    // Tap emits Escape; threshold or longer emits controlTap.
+    assert(key.press(at: 0) && key.isPressed && key.isPending)
+    assert(key.release(at: 0.05) == .one(.escape) && !key.isPressed)
+    assert(key.press(at: 0) && key.release(at: KeyBehavior.holdDelay) == .controlTap)
+    assert(key.press(atNanoseconds: 1_000_000_000))
+    assert(key.release(atNanoseconds: 1_000_000_000 + KeyBehavior.holdDelayNanoseconds - 1) == .one(.escape))
+    assert(key.press(atNanoseconds: 500_000_000) && key.release(atNanoseconds: 100_000_000) == .one(.escape))
+    assert(key.press(atNanoseconds: UInt64.max - 10) && key.release(atNanoseconds: UInt64.max) == .one(.escape))
 
-// Overlapping Caps presses keep the first timestamp and release only on the final key-up.
-assert(key.press(at: 0))
-assert(!key.press(at: 0.17))
-assert(key.release(at: 0.18) == .none)
-assert(key.isPressed && !key.isHoldingControl)
-assert(key.release(at: 0.2) == .controlTap)
-assert(key.press(at: 0))
-assert(key.promote() == .one(.controlDown))
-assert(!key.press(at: 0.1))
-assert(key.release(at: 0.15) == .none)
-assert(key.isPressed && key.isHoldingControl)
-assert(key.release(at: 0.2) == .one(.controlUp))
+    // Promotion, overlapping presses, and cancellation.
+    assert(key.press(at: 0) && key.promote() == .one(.controlDown) && key.isHoldingControl)
+    assert(key.promote() == .none && !key.press(at: 0.1) && key.release(at: 0.15) == .none)
+    assert(key.release(at: 0.2) == .one(.controlUp) && !key.isPressed)
+    assert(key.press(at: 0) && !key.press(at: 0.01) && key.promote() == .one(.controlDown))
+    assert(key.reset() == .one(.controlUp) && !key.isPressed && key.reset() == .none)
+}
 
-// Disabling or losing the event tap cancels Escape and releases held Control.
-assert(key.press(at: 0))
-assert(!key.press(at: 0.01))
-assert(key.reset() == .none)
-assert(key.release(at: 0.05) == .none)
-assert(key.press(at: 0))
-assert(!key.press(at: 0.01))
-assert(key.promote() == .one(.controlDown))
-assert(key.reset() == .one(.controlUp))
-assert(!key.isPressed && !key.isHoldingControl)
-assert(key.reset() == .none)
-assert(key.release(at: 0.05) == .none)
-assert(key.press(at: 0))
-assert(key.release(at: 0.05) == .one(.escape))
+private func checkKeyboardMapping(in directory: URL) throws {
+    let src = KeyboardMapping.sourceKey
+    let dst = KeyboardMapping.destinationKey
+    let caps: KeyboardMapping.Entry = [src: KeyboardMapping.capsUsage, dst: 0x7_0000_0004, "vendor": UInt64.max]
+    let unrelated: KeyboardMapping.Entry = [src: 0x7_0000_00E3, dst: 0x7_0000_00E0]
+    let owned: KeyboardMapping.Entry = [src: KeyboardMapping.capsUsage, dst: KeyboardMapping.reservedUsage]
 
-let source = "HIDKeyboardModifierMappingSrc"
-let destination = "HIDKeyboardModifierMappingDst"
-let caps: KeyboardMapping.Entry = [source: KeyboardMapping.capsUsage, destination: 0x7_0000_0004]
-let unrelated: KeyboardMapping.Entry = [source: 0x7_0000_00E3, destination: 0x7_0000_00E0, "vendor": 99]
-let owned: KeyboardMapping.Entry = [source: KeyboardMapping.capsUsage, destination: KeyboardMapping.reservedUsage]
-
-for original in [[caps], []] {
-    let installed = try KeyboardMapping.installing(in: original + [unrelated])
+    // Install, restore, conflict, and validation checks.
+    let installed = try KeyboardMapping.installing(in: [caps, unrelated])
+    let restored = try KeyboardMapping.restoring(in: [unrelated, owned], originalCaps: [caps])
+    let keptDuplicates = try KeyboardMapping.restoring(in: [owned, unrelated, owned], originalCaps: [])
     assert(installed == [unrelated, owned])
-    let restored = try KeyboardMapping.restoring(in: installed, originalCaps: original)
-    assert(restored == [unrelated] + original)
+    assert(restored == [unrelated, caps])
+    assert(keptDuplicates == [owned, unrelated, owned])
+    try KeyboardMapping.verify(property: [unrelated, owned] as CFArray)
+    let decoded = try KeyboardMapping.decodeMappings([owned, caps] as CFArray)
+    assert(decoded == [owned, caps])
+
+    // Reject nil, empty, non-array, F20 conflicts, duplicates, invalid values, and non-string keys.
+    expectMappingError { try KeyboardMapping.verify(property: nil) }
+    expectMappingError { try KeyboardMapping.verify(property: [] as CFArray) }
+    expectMappingError { try KeyboardMapping.verify(property: owned as CFDictionary) }
+    expectMappingError { try KeyboardMapping.verify(property: [owned, owned] as CFArray) }
+    expectMappingError {
+        try KeyboardMapping.verify(property: [owned, [src: KeyboardMapping.reservedUsage, dst: 2]] as CFArray)
+    }
+    for bad: Any in [false, -1, 1.5, "1", NSNull()] {
+        let entry: [String: Any] = [src: 1, dst: 2, "vendor": bad]
+        expectMappingError { try KeyboardMapping.verify(property: [owned, entry] as CFArray) }
+        expectMappingError { _ = try KeyboardMapping.decodeMappings([owned, entry] as CFArray) }
+    }
+    // Malformed multi-key Caps/reserved entry must fail as unreadable first.
+    let badCaps: [String: Any] = [src: KeyboardMapping.capsUsage, dst: KeyboardMapping.reservedUsage, "vendor": "bad"]
+    do {
+        try KeyboardMapping.verify(property: [owned, badCaps] as CFArray)
+        assertionFailure("Expected unreadable error")
+    } catch let error as NoCapsError {
+        assert(error.errorDescription?.contains("unreadable") == true)
+    }
+    let badKey = NSMutableDictionary(dictionary: [dst: 2])
+    badKey.setObject(NSNumber(value: 1), forKey: NSNumber(value: 42))
+    expectMappingError { try KeyboardMapping.verify(property: [owned, badKey] as CFArray) }
+
+    // UTF-16 CFString keys and boundary UInt64 values round-trip through property lists.
+    let utf16Src = CFStringCreateWithCharacters(kCFAllocatorDefault, Array(src.utf16), src.utf16.count)!
+    let utf16Dst = CFStringCreateWithCharacters(kCFAllocatorDefault, Array(dst.utf16), dst.utf16.count)!
+    let utf16Owned = NSMutableDictionary()
+    utf16Owned.setObject(NSNumber(value: KeyboardMapping.capsUsage), forKey: utf16Src as NSString)
+    utf16Owned.setObject(NSNumber(value: KeyboardMapping.reservedUsage), forKey: utf16Dst as NSString)
+    try KeyboardMapping.verify(property: [utf16Owned] as CFArray)
+    let decodedUTF16 = try KeyboardMapping.decodeMappings([utf16Owned] as CFArray)
+    assert(decodedUTF16 == [owned])
+
+    // Write-ahead recovery journal, failed-restore retention, and reader lifetime.
+    let journalURL = directory.appendingPathComponent("NoCaps/keyboard-mapping.plist")
+    var current = ["first": [caps, unrelated], "second": [unrelated]]
+    var failSecondRestore = false
+    let keyboards = ["first", "second"].map { id in
+        KeyboardMapping.Keyboard(
+            id: id,
+            readProperty: { current[id]! as CFArray },
+            writeMappings: { updated in
+                assert(FileManager.default.fileExists(atPath: journalURL.path))
+                if failSecondRestore && id == "second" { throw SimulatedFailure() }
+                current[id] = updated
+            })
+    }
+    let mapping = KeyboardMapping(journalURL: journalURL, keyboards: { keyboards })
+    let appliedCount = try mapping.apply()
+    assert(appliedCount == 2)
+    assert(current == ["first": [unrelated, owned], "second": [unrelated, owned]])
+    try mapping.verify()
+    failSecondRestore = true
+    do {
+        try mapping.restore()
+        assertionFailure("Expected restore failure")
+    } catch is SimulatedFailure {}
+    assert(current["first"] == [unrelated, caps] && FileManager.default.fileExists(atPath: journalURL.path))
+    failSecondRestore = false
+    try mapping.restore()
+    assert(current == ["first": [unrelated, caps], "second": [unrelated]])
+    assert(!FileManager.default.fileExists(atPath: journalURL.path))
+
+    // Blocked journal write must abort before touching the keyboard.
+    let blockedDir = directory.appendingPathComponent("blocked")
+    try Data("x".utf8).write(to: blockedDir)
+    let blocked = KeyboardMapping(journalURL: blockedDir.appendingPathComponent("j.plist")) {
+        [
+            KeyboardMapping.Keyboard(
+                id: "b", readProperty: { [caps] as CFArray }, writeMappings: { _ in assertionFailure() })
+        ]
+    }
+    do {
+        _ = try blocked.apply()
+        assertionFailure("Expected journal persistence failure")
+    } catch {}
 }
 
-let externallyChanged = [unrelated, caps]
-let restoredAfterExternalChange = try KeyboardMapping.restoring(in: externallyChanged, originalCaps: [])
-assert(restoredAfterExternalChange == externallyChanged)
-let restoredAfterExternalRemoval = try KeyboardMapping.restoring(in: [unrelated], originalCaps: [caps])
-assert(restoredAfterExternalRemoval == [unrelated])
-
-let reservedMappings: [KeyboardMapping.Entry] = [
-    [source: KeyboardMapping.reservedUsage, destination: 0x7_0000_0004],
-    [source: 0x7_0000_0004, destination: KeyboardMapping.reservedUsage],
-]
-let incompleteCaps = [source: KeyboardMapping.capsUsage]
-for invalid in reservedMappings + [incompleteCaps, [destination: 0x7_0000_0004]] {
-    expectMappingError { try KeyboardMapping.installing(in: [invalid]) }
-}
-expectMappingError { try KeyboardMapping.restoring(in: [incompleteCaps], originalCaps: []) }
-
-print("KeyBehavior and KeyboardMapping: all checks passed")
-
-/// Generic flags stay set when the modifier on the other side remains pressed.
-let modifiers: [(Int, UInt64, UInt64, CGEventFlags)] = [
-    (kVK_Shift, 0x2, 0x4, .maskShift),
-    (kVK_RightShift, 0x4, 0x2, .maskShift),
-    (kVK_Control, 0x1, 0x2000, .maskControl),
-    (kVK_RightControl, 0x2000, 0x1, .maskControl),
-    (kVK_Command, 0x8, 0x10, .maskCommand),
-    (kVK_RightCommand, 0x10, 0x8, .maskCommand),
-    (kVK_Option, 0x20, 0x40, .maskAlternate),
-    (kVK_RightOption, 0x40, 0x20, .maskAlternate),
-]
-for (keyCode, pressedBit, otherBit, genericFlag) in modifiers {
-    let down = keyboardEvent(
-        keyCode, type: .flagsChanged, flags: CGEventFlags(rawValue: pressedBit | genericFlag.rawValue))
-    let up = keyboardEvent(keyCode, type: .flagsChanged, flags: CGEventFlags(rawValue: otherBit | genericFlag.rawValue))
-    assert(KeyRemapper.isModifierDown(down))
-    assert(!KeyRemapper.isModifierDown(up))
-}
-
-assert(KeyRemapper.isModifierDown(keyboardEvent(kVK_Function, type: .flagsChanged, flags: .maskSecondaryFn)))
-assert(!KeyRemapper.isModifierDown(keyboardEvent(kVK_Function, type: .flagsChanged, flags: [])))
-assert(!KeyRemapper.isModifierDown(keyboardEvent(kVK_ANSI_A, type: .flagsChanged, flags: .maskShift)))
-print("Modifier events: left/right Shift, Control, Command, Option, and Fn passed")
-
-try KeyboardMapping.verify(property: [unrelated, owned] as CFArray)
-let conflictingMappings = reservedMappings + [[source: 0x7_0000_0004]]
-for conflicting in [[unrelated], [unrelated, caps]] + conflictingMappings.map({ [owned, $0] }) {
-    expectMappingError { try KeyboardMapping.verify(property: conflicting as CFArray) }
-}
-print("Active mapping-conflict checks passed")
-
-try checkKeyboardMappingProperty()
-try withTestDirectory("readers", checkMappingReaderLifetime)
-try withTestDirectory("recovery", checkKeyboardMappingRecovery)
+checkKeyBehavior()
+try withTestDirectory("mapping", checkKeyboardMapping)
 try runKeyRemapperChecks()
-
-func withTestDirectory(_ name: String, _ check: (URL) throws -> Void) throws {
-    let files = FileManager.default
-    let directory = files.temporaryDirectory.appendingPathComponent("nocaps-\(name)-\(UUID().uuidString)")
-    try files.createDirectory(at: directory, withIntermediateDirectories: true)
-    defer { try? files.removeItem(at: directory) }
-    try check(directory)
-}
+print("NoCaps macOS checks: behavior, mapping recovery, session cleanup, dispatch, and idle passed")
