@@ -3,8 +3,14 @@ import CoreGraphics
 import Foundation
 
 final class KeyRemapper {
+    private enum InputState: UInt8 {
+        case stopped = 0
+        case active = 1
+        case idle = 2
+    }
+
     // Keep hot event-tap state together on the first cache line.
-    private var acceptingInput: Bool
+    private var inputState: InputState
     private var sawInput = true
     private var behavior: KeyBehavior
     private let mapping: KeyboardMapping
@@ -31,13 +37,14 @@ final class KeyRemapper {
     private var skippedMappingChecks = 0
     private static let idleMappingInterval = 10
     var onInputSuspended: ((Error?) -> Void)?
+    var onWakeFromIdle: (() -> Void)?
 
     init(
         mapping: KeyboardMapping = KeyboardMapping(), behavior: KeyBehavior = KeyBehavior(),
         eventCollector: ((KeyAction, CGEvent) -> Void)? = nil, acceptingInput: Bool = false,
         secureInputEnabled: @escaping () -> Bool = { IsSecureEventInputEnabled() }
     ) {
-        self.acceptingInput = acceptingInput
+        self.inputState = acceptingInput ? .active : .stopped
         self.behavior = behavior
         self.mapping = mapping
         self.eventCollector = eventCollector
@@ -52,6 +59,10 @@ final class KeyRemapper {
 
     var isRunning: Bool {
         eventTap != nil
+    }
+
+    var isIdle: Bool {
+        inputState == .idle
     }
 
     static func isConsoleSession(_ session: CFDictionary? = CGSessionCopyCurrentDictionary()) -> Bool {
@@ -82,16 +93,24 @@ final class KeyRemapper {
         mapping.startMonitoring()
     }
 
-    func verifyMapping() throws {
-        if acceptingInput, let eventTap, !CGEvent.tapIsEnabled(tap: eventTap) {
+    func verifyMapping(afterIdleInterval: Bool = false) throws {
+        if inputState != .stopped, let eventTap, !CGEvent.tapIsEnabled(tap: eventTap) {
             suspendInput()
             return
         }
-        // Keep the one-second tap and Secure Input checks. Only the per-device IOKit reads can wait.
+        // Keep active checks at 1 s. After 10 quiet seconds, enter idle mode so polling backs off to 10 s.
         if !sawInput && !behavior.isPressed {
-            skippedMappingChecks += 1
-            guard skippedMappingChecks >= Self.idleMappingInterval else { return }
-            releaseIdleResources()
+            if afterIdleInterval {
+                releaseIdleResources()
+                if inputState == .active { inputState = .idle }
+            } else {
+                skippedMappingChecks += 1
+                guard skippedMappingChecks >= Self.idleMappingInterval else { return }
+                releaseIdleResources()
+                if inputState == .active { inputState = .idle }
+            }
+        } else if inputState == .idle {
+            inputState = .active
         }
         try mapping.verify()
         skippedMappingChecks = 0
@@ -134,12 +153,12 @@ final class KeyRemapper {
         sawInput = true
         skippedMappingChecks = 0
         guard count > 0 else {
-            acceptingInput = false
+            inputState = .stopped
             cancelPress()
             removeEventTap()
             return 0
         }
-        acceptingInput = true
+        inputState = .active
         if let eventTap {
             CGEvent.tapEnable(tap: eventTap, enable: true)
         }
@@ -148,7 +167,7 @@ final class KeyRemapper {
 
     @discardableResult
     func stop() throws -> Bool {
-        acceptingInput = false
+        inputState = .stopped
         cancelPress()
         guard sessionIsActive else { return false }
         // Restore before invalidating the port and its attached run loop source.
@@ -168,7 +187,9 @@ final class KeyRemapper {
             suspendInput()
             return forwarded
         }
-        guard acceptingInput else { return forwarded }
+        if inputState != .active {
+            return handleNonActive(proxy: proxy, type: type, event: event)
+        }
         sawInput = true
         // F20 is reserved for the Caps Lock mapping while enabled.
         if type == .keyDown || type == .keyUp {
@@ -183,7 +204,16 @@ final class KeyRemapper {
         return handleHeldFlags(proxy: proxy, event: event)
     }
 
-    // Keep Caps Lock press/release, timer, and synthetic event work off the ordinary typing path.
+    // Keep idle wake-up, Caps Lock press/release, timer, and synthetic event work off the ordinary typing path.
+    @inline(never)
+    private func handleNonActive(proxy: CGEventTapProxy?, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        guard inputState == .idle else { return Unmanaged.passUnretained(event) }
+        inputState = .active
+        if skippedMappingChecks == 0 { skippedMappingChecks = 1 }
+        onWakeFromIdle?()
+        return handle(proxy: proxy, type: type, event: event)
+    }
+
     @inline(never)
     private func handleCaps(proxy: CGEventTapProxy?, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         let forwarded = Unmanaged.passUnretained(event)
@@ -292,7 +322,7 @@ final class KeyRemapper {
 
     private func handleHoldTimeout() {
         holdTimer = nil
-        guard acceptingInput, behavior.isPending, allowsInput() else { return }
+        guard inputState != .stopped, behavior.isPending, allowsInput() else { return }
         _ = behavior.promote()
         emitFreshControl(down: true, flags: physicalFlags())
     }
@@ -310,18 +340,22 @@ final class KeyRemapper {
 
     @inline(never)
     private func suspendInput(_ error: Error? = nil) {
-        acceptingInput = false
+        inputState = .stopped
         cancelPress()
         guard !accessRefreshPending else { return }
         accessRefreshPending = true
-        DispatchQueue.main.async { [weak self] in
+        let mainRunLoop = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
             guard let self else { return }
             accessRefreshPending = false
             onInputSuspended?(error)
         }
+        CFRunLoopWakeUp(mainRunLoop)
     }
 
     private func cancelPress() {
+        if inputState == .idle { inputState = .active }
+        skippedMappingChecks = 0
         if behavior.reset() == .one(.controlUp) {
             emitFreshControl(down: false, flags: physicalFlags())
         }
@@ -436,6 +470,27 @@ final class KeyRemapper {
         }
     }
 
+    @inline(__always)
+    private func deliverTemplate(
+        _ handle: Unmanaged<CGEvent>, action: KeyAction, flags: CGEventFlags, proxy: CGEventTapProxy?
+    ) {
+        if let eventCollector {
+            guard let copy = handle._withUnsafeGuaranteedRef({ $0.copy() }) else { return }
+            copy.flags = flags
+            eventCollector(action, copy)
+            return
+        }
+        // CoreGraphics posts serialize synchronously without retaining or mutating the caller's CGEvent.
+        handle._withUnsafeGuaranteedRef { event in
+            event.flags = flags
+            if let proxy {
+                event.tapPostEvent(proxy)
+            } else {
+                event.post(tap: .cgSessionEventTap)
+            }
+        }
+    }
+
     @inline(never)
     private func emitEscape(flags: CGEventFlags, location: CGPoint, proxy: CGEventTapProxy?) {
         let downHandle: Unmanaged<CGEvent>
@@ -453,16 +508,8 @@ final class KeyRemapper {
             downHandle = created.0
             upHandle = created.1
         }
-        let downCopy = downHandle._withUnsafeGuaranteedRef { $0.copy() }
-        if let downCopy {
-            downCopy.flags = flags
-            deliver(.escape, event: downCopy, proxy: proxy)
-        }
-        let upCopy = upHandle._withUnsafeGuaranteedRef { $0.copy() }
-        if let upCopy {
-            upCopy.flags = flags
-            deliver(.escape, event: upCopy, proxy: proxy)
-        }
+        deliverTemplate(downHandle, action: .escape, flags: flags, proxy: proxy)
+        deliverTemplate(upHandle, action: .escape, flags: flags, proxy: proxy)
     }
 
     @inline(never)
@@ -478,9 +525,7 @@ final class KeyRemapper {
             guard let created = ensureControlTemplate(down: true, location: location) else { return }
             handle = created
         }
-        guard let event = handle._withUnsafeGuaranteedRef({ $0.copy() }) else { return }
-        event.flags = flags.union(Self.controlFlags)
-        deliver(.controlDown, event: event, proxy: proxy)
+        deliverTemplate(handle, action: .controlDown, flags: flags.union(Self.controlFlags), proxy: proxy)
     }
 
     @inline(never)
@@ -496,9 +541,7 @@ final class KeyRemapper {
             guard let created = ensureControlTemplate(down: false, location: location) else { return }
             handle = created
         }
-        guard let event = handle._withUnsafeGuaranteedRef({ $0.copy() }) else { return }
-        event.flags = physicalFlags()
-        deliver(.controlUp, event: event, proxy: proxy)
+        deliverTemplate(handle, action: .controlUp, flags: physicalFlags(), proxy: proxy)
     }
 
     @inline(never)

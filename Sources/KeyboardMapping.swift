@@ -63,8 +63,8 @@ final class KeyboardMapping {
     private var notifications: KeyboardNotifications?
     private var manager: IOHIDManager?
     private var mappingReaders: [() throws -> CFTypeRef?] = []
+    private var serviceCheckTimer: CFRunLoopTimer?
     private var keyboardChangePending = false
-    private var keyboardChangeGeneration = 0
     var onKeyboardsChanged: ((Bool) -> Void)?
     private static let propertyKey = "UserKeyMapping" as CFString
     private let journalURL: URL
@@ -79,6 +79,7 @@ final class KeyboardMapping {
     }
 
     deinit {
+        if let serviceCheckTimer { CFRunLoopTimerInvalidate(serviceCheckTimer) }
         if let manager {
             IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         }
@@ -110,24 +111,44 @@ final class KeyboardMapping {
 
     private func keyboardsChanged() {
         mappingReaders = []
-        keyboardChangeGeneration += 1
+        if let serviceCheckTimer {
+            CFRunLoopTimerInvalidate(serviceCheckTimer)
+            self.serviceCheckTimer = nil
+        }
         guard !keyboardChangePending else { return }
         keyboardChangePending = true
-        DispatchQueue.main.async { [weak self] in
+        let mainRunLoop = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
             guard let self else { return }
             keyboardChangePending = false
             onKeyboardsChanged?(true)
             scheduleServiceCheck()
         }
+        CFRunLoopWakeUp(mainRunLoop)
     }
 
     // A device can appear before its keyboard mapping service is ready.
     private func scheduleServiceCheck() {
-        let generation = keyboardChangeGeneration
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            guard let self, keyboardChangeGeneration == generation else { return }
-            onKeyboardsChanged?(false)
+        let fireDate = CFAbsoluteTimeGetCurrent() + 1
+        if let serviceCheckTimer {
+            CFRunLoopTimerSetNextFireDate(serviceCheckTimer, fireDate)
+            return
         }
+        var context = CFRunLoopTimerContext(
+            version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: nil, release: nil, copyDescription: nil)
+        guard
+            let timer = CFRunLoopTimerCreate(
+                kCFAllocatorDefault, fireDate, 0, 0, 0,
+                { _, info in
+                    guard let info else { return }
+                    let mapping = Unmanaged<KeyboardMapping>.fromOpaque(info).takeUnretainedValue()
+                    mapping.serviceCheckTimer = nil
+                    mapping.onKeyboardsChanged?(false)
+                }, &context)
+        else { return }
+        serviceCheckTimer = timer
+        CFRunLoopAddTimer(CFRunLoopGetMain(), timer, .commonModes)
     }
 
     static func installing(in mappings: [Entry]) throws -> [Entry] {

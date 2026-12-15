@@ -1,5 +1,3 @@
-import Foundation
-
 enum KeyAction: Equatable {
     case controlDown, controlUp, escape
 }
@@ -11,7 +9,7 @@ enum KeyActions: Equatable {
 }
 
 struct KeyBehavior {
-    static let holdDelay: TimeInterval = 0.18
+    static let holdDelay: Double = 0.18
     static let holdDelayNanoseconds: UInt64 = 180_000_000
 
     private var pressedCount: Int32 = 0
@@ -31,7 +29,7 @@ struct KeyBehavior {
     }
 
     @discardableResult
-    mutating func press(at time: TimeInterval) -> Bool {
+    mutating func press(at time: Double) -> Bool {
         press(atNanoseconds: Self.nanoseconds(for: time))
     }
 
@@ -50,7 +48,7 @@ struct KeyBehavior {
         return .one(.controlDown)
     }
 
-    mutating func release(at time: TimeInterval) -> KeyActions {
+    mutating func release(at time: Double) -> KeyActions {
         release(atNanoseconds: Self.nanoseconds(for: time))
     }
 
@@ -70,7 +68,7 @@ struct KeyBehavior {
         return actions
     }
 
-    private static func nanoseconds(for time: TimeInterval) -> UInt64 {
+    private static func nanoseconds(for time: Double) -> UInt64 {
         guard time.isFinite, time > 0 else { return 0 }
         let scaled = (time * 1_000_000_000).rounded()
         guard scaled < Double(UInt64.max) else { return UInt64.max }

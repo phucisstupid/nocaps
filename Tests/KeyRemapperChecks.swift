@@ -89,41 +89,57 @@ private func checkIdleMappingChecks(in directory: URL) throws {
     }
 
     reads = 0
+    var idleWakes = 0
+    remapper.onWakeFromIdle = { idleWakes += 1 }
+    assert(!remapper.isIdle)
     try tick(60)
-    assert(reads == 6)
-    assert(!dispatch(kVK_ANSI_A, .keyDown) && reads == 6)
-    try tick()
-    assert(reads == 7)
+    assert(reads == 6 && remapper.isIdle && idleWakes == 0)
+    // Backing off to 10-second idle ticks verifies once per wake and keeps idle mode until input arrives.
+    try remapper.verifyMapping(afterIdleInterval: true)
+    assert(reads == 7 && remapper.isIdle && idleWakes == 0)
+    // Pressing an ordinary key wakes the safety timer once while keeping synchronous Caps verification armed.
+    assert(!dispatch(kVK_ANSI_A, .keyDown) && reads == 7 && !remapper.isIdle && idleWakes == 1)
+    assert(!dispatch(kVK_ANSI_A, .keyUp) && reads == 7 && idleWakes == 1)
+    assert(dispatch(kVK_F20, .keyDown) && reads == 8 && !remapper.isIdle && idleWakes == 1)
+    assert(dispatch(kVK_F20, .keyUp) && actions == [.escape, .escape])
+    actions = []
+    try remapper.verifyMapping(afterIdleInterval: true)
+    assert(reads == 9 && !remapper.isIdle)
 
     // The first Caps press after an idle gap checks the property before consuming the key.
     try tick(2)
-    assert(reads == 7)
-    assert(dispatch(kVK_F20, .keyDown) && reads == 8)
+    assert(reads == 9 && !remapper.isIdle)
+    assert(dispatch(kVK_F20, .keyDown) && reads == 10)
     assert(!dispatch(kVK_ANSI_A, .keyDown) && actions == [.controlDown])
     try tick(3)
-    assert(reads == 11)
-    assert(dispatch(kVK_F20, .keyUp) && actions == [.controlDown, .controlUp])
-    // An idle interval retires the timer and event source. The next tap must still work.
-    try tick(11)
     assert(reads == 13)
+    assert(dispatch(kVK_F20, .keyUp) && actions == [.controlDown, .controlUp])
+    // An idle interval retires the timer and enters idle mode. The next tap must still work and check synchronously.
+    try tick(11)
+    assert(reads == 15 && remapper.isIdle)
     actions = []
-    assert(dispatch(kVK_F20, .keyDown))
+    assert(dispatch(kVK_F20, .keyDown) && reads == 16 && !remapper.isIdle && idleWakes == 2)
     assert(dispatch(kVK_F20, .keyUp) && actions == [.escape, .escape])
     // A real hold after idle must also fire and promote cleanly once the timer is recreated.
     try tick(11)
+    assert(remapper.isIdle)
     actions = []
-    assert(dispatch(kVK_F20, .keyDown))
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: KeyBehavior.holdDelay + 0.05))
+    assert(dispatch(kVK_F20, .keyDown) && !remapper.isIdle && idleWakes == 3)
+    waitOnMainRunLoop { actions == [.controlDown] }
     assert(actions == [.controlDown])
     assert(dispatch(kVK_F20, .keyUp) && actions == [.controlDown, .controlUp])
     try tick(2)
-    assert(reads == 16)
+    assert(reads == 20)
 
-    // A competing edit during idle must pass F20 through and suspend without any synthetic events.
+    // A competing edit during idle (even right after a 10s idle wake and ordinary typing) must pass F20 through and suspend.
+    try tick(10)
+    assert(remapper.isIdle)
+    let readsBeforeConflict = reads
     current = []
-    assert(!dispatch(kVK_F20, .keyDown) && reads == 17)
-    assert(!dispatch(kVK_F20, .keyUp) && reads == 17)
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+    assert(!dispatch(kVK_ANSI_A, .keyDown) && reads == readsBeforeConflict && !remapper.isIdle && idleWakes == 4)
+    assert(!dispatch(kVK_F20, .keyDown) && reads == readsBeforeConflict + 1)
+    assert(!dispatch(kVK_F20, .keyUp) && reads == readsBeforeConflict + 1)
+    waitOnMainRunLoop { failures == 1 }
     assert(failures == 1 && actions == [.controlDown, .controlUp])
     try remapper.stop()
     assert(current.isEmpty)
@@ -255,7 +271,7 @@ private func checkEventDispatch(in directory: URL) throws {
     assert(dispatch(kVK_F20, .keyDown, at: 4) == nil)
     assert(dispatch(kVK_F20, .keyDown, at: 4.01) == nil)
     assert(dispatch(kVK_F20, .keyUp, at: 4.02) == nil)
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: KeyBehavior.holdDelay + 0.05))
+    waitOnMainRunLoop { actions == [.controlDown] }
     assert(actions == [.controlDown])
     assert(dispatch(kVK_F20, .keyUp, at: 4.3) == nil)
     assert(actions == [.controlDown, .controlUp])
@@ -263,7 +279,7 @@ private func checkEventDispatch(in directory: URL) throws {
     // A one-shot that actually fired must be replaced on the next hold.
     actions.removeAll()
     assert(dispatch(kVK_F20, .keyDown, at: 4.4) == nil)
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: KeyBehavior.holdDelay + 0.05))
+    waitOnMainRunLoop { actions == [.controlDown] }
     assert(actions == [.controlDown])
     assert(dispatch(kVK_F20, .keyUp, at: 4.7) == nil)
     assert(actions == [.controlDown, .controlUp])
@@ -343,7 +359,7 @@ private func checkEventDispatch(in directory: URL) throws {
     let down = keyboardEvent(kVK_F20, type: .keyDown)
     assert(pending.handle(proxy: nil, type: .keyDown, event: down) == nil)
     secureInput = true
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: KeyBehavior.holdDelay + 0.05))
+    waitOnMainRunLoop { refreshes == 1 }
     assert(actions.isEmpty && refreshes == 1)
     secureInput = false
     let up = keyboardEvent(kVK_F20, type: .keyUp)
@@ -439,10 +455,17 @@ private func checkControlCleanup(in directory: URL) throws {
         assert(returned?.takeUnretainedValue() === event)
         assert(actions == [.controlUp])
         _ = remapper.handle(proxy: nil, type: type, event: event)
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        waitOnMainRunLoop { refreshes == 1 }
         assert(refreshes == 1)
         try remapper.stop()
         assert(actions == [.controlUp])
     }
     print("Control cleanup: stop before restore, failed restore, and both tap-disabled paths passed")
+}
+
+private func waitOnMainRunLoop(timeout: TimeInterval = 2, until condition: () -> Bool) {
+    let deadline = Date(timeIntervalSinceNow: timeout)
+    while !condition(), Date() < deadline {
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.005))
+    }
 }

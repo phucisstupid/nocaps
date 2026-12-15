@@ -4,8 +4,6 @@
 #include <dbt.h>
 
 #include <cstddef>
-#include <cstring>
-#include <cwchar>
 
 #include "ControlState.h"
 #include "KeyBehavior.h"
@@ -110,6 +108,23 @@ private:
 
 void refresh();
 
+inline bool bytesEqual(const void* a, const void* b, std::size_t count) noexcept {
+    const auto* lhs = static_cast<const unsigned char*>(a);
+    const auto* rhs = static_cast<const unsigned char*>(b);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (lhs[i] != rhs[i]) return false;
+    }
+    return true;
+}
+
+inline bool wideStringsEqual(const wchar_t* a, const wchar_t* b) noexcept {
+    while (*a && *a == *b) {
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
 void CALLBACK desktopSwitched(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
     postMessage(window, refreshMessage, 0, 0);
 }
@@ -153,7 +168,7 @@ bool inputDesktopIsActive() {
         threadDesktopNameBytes = bytes;
     }
     return inputNameBytes == threadDesktopNameBytes
-        && std::memcmp(inputName, threadDesktopName, inputNameBytes) == 0;
+        && bytesEqual(inputName, threadDesktopName, inputNameBytes);
 }
 
 inline INPUT keyInput(WORD key, bool up) noexcept {
@@ -319,7 +334,7 @@ bool launchesAtLogin() {
     DWORD bytes = sizeof(value);
     const LSTATUS result = RegGetValueW(HKEY_CURRENT_USER, loginKey, L"NoCaps", RRF_RT_REG_SZ,
                                         nullptr, value, &bytes);
-    if (result == ERROR_SUCCESS) return std::wcscmp(value, launchCommand) == 0;
+    if (result == ERROR_SUCCESS) return wideStringsEqual(value, launchCommand);
     if (result != ERROR_MORE_DATA || bytes < expectedBytes
         || bytes > (modulePathCapacity + 3) * static_cast<DWORD>(sizeof(wchar_t))) {
         return false;
@@ -331,7 +346,7 @@ bool launchesAtLogin() {
     bytes = capacity;
     return RegGetValueW(HKEY_CURRENT_USER, loginKey, L"NoCaps", RRF_RT_REG_SZ,
                         nullptr, longValue.get(), &bytes) == ERROR_SUCCESS
-        && std::wcscmp(longValue.get(), launchCommand) == 0;
+        && wideStringsEqual(longValue.get(), launchCommand);
 }
 
 void toggleLogin() {
@@ -370,7 +385,7 @@ void formatTrayTip(wchar_t (&destination)[Capacity], const wchar_t* status) noex
 void updateTray() {
     const wchar_t* status = lastError ? L"Needs attention"
         : !enabled ? L"Paused" : acceptingInput ? L"Active" : L"Waiting for your desktop";
-    if (lastTrayStatus == status || (lastTrayStatus && std::wcscmp(lastTrayStatus, status) == 0)) return;
+    if (lastTrayStatus == status || (lastTrayStatus && wideStringsEqual(lastTrayStatus, status))) return;
     auto tray = trayIcon(window);
     const bool adding = !lastTrayStatus;
     tray.uFlags = adding ? (NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP) : (NIF_TIP | NIF_SHOWTIP);
@@ -636,6 +651,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     CloseHandle(singleton);
     return result;
 }
+
+#if defined(_MSC_VER) && !defined(NOCAPS_CHECKS) && defined(NOCAPS_NO_CRT)
+extern "C" void __cdecl __security_init_cookie(void);
+
+namespace {
+NOCAPS_NOINLINE UINT runNoCapsProcess() {
+    return static_cast<UINT>(wWinMain(GetModuleHandleW(nullptr), nullptr, nullptr, SW_SHOWDEFAULT));
+}
+} // namespace
+
+extern "C" void WINAPI NoCapsEntry(void) {
+    __security_init_cookie();
+    ExitProcess(runNoCapsProcess());
+}
+#endif
 
 #ifdef NOCAPS_CHECKS
 #include "RemapperChecks.h"

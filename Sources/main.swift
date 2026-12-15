@@ -6,10 +6,12 @@ import ServiceManagement
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let safetyCheckInterval: CFTimeInterval = 1
     private static let safetyCheckTolerance: CFTimeInterval = 0.25
+    private static let idleSafetyCheckInterval: CFTimeInterval = 10
+    private static let idleSafetyCheckTolerance: CFTimeInterval = 1
 
     private let remapper = KeyRemapper()
     private let appTitle = "NoCaps \(appVersion())"
-    private var preflightGroup: DispatchGroup?
+    private var preflightThread: pthread_t?
     private var preflightTrusted = false
     private var statusItem: NSStatusItem!
     private var toggle: NSMenuItem?
@@ -17,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var permissions: NSMenuItem?
     private var details: NSMenuItem?
     private var timer: CFRunLoopTimer?
+    private var timerInterval: CFTimeInterval = 0
     private var trusted = false
     private var secureInput = false
     private var cleanupPending = false
@@ -28,14 +31,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var displayedToolTipIsError = false
 
     deinit {
+        if let thread = preflightThread {
+            pthread_join(thread, nil)
+            preflightThread = nil
+        }
         if let timer { CFRunLoopTimerInvalidate(timer) }
     }
 
     fileprivate func beginAccessPreflight() {
-        let group = DispatchGroup()
-        preflightGroup = group
-        DispatchQueue.global().async(group: group) {
-            self.preflightTrusted = CGPreflightPostEventAccess()
+        var thread: pthread_t?
+        let status = pthread_create(
+            &thread, nil,
+            { raw in
+                Unmanaged<AppDelegate>.fromOpaque(raw).takeUnretainedValue().preflightTrusted =
+                    CGPreflightPostEventAccess()
+                return nil
+            },
+            Unmanaged.passUnretained(self).toOpaque()
+        )
+        if status == 0 {
+            preflightThread = thread
         }
     }
 
@@ -73,6 +88,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ] {
             center.addObserver(self, selector: #selector(sessionChanged), name: name, object: nil)
         }
+        center.addObserver(
+            self, selector: #selector(applicationActivated),
+            name: NSWorkspace.didActivateApplicationNotification, object: nil
+        )
         let sessionIsActive = KeyRemapper.isConsoleSession()
         remapper.onInputSuspended = { [weak self] error in
             guard let self else { return }
@@ -83,6 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 refresh(checkPermission: true, keyboardsChanged: true)
             }
         }
+        remapper.onWakeFromIdle = { [weak self] in self?.updateSafetyTimer() }
         remapper.monitorKeyboards { [weak self] in self?.refresh(keyboardsChanged: true) }
 
         do {
@@ -94,9 +114,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             cleanupPending = true
         }
         let preflightedTrust: Bool?
-        if let group = preflightGroup {
-            group.wait()
-            preflightGroup = nil
+        if let thread = preflightThread {
+            pthread_join(thread, nil)
+            preflightThread = nil
             preflightedTrust = preflightTrusted
         } else {
             preflightedTrust = nil
@@ -136,7 +156,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         guard remapper.isRunning else { return }
-        do { try remapper.verifyMapping() } catch {
+        do {
+            try remapper.verifyMapping(afterIdleInterval: timerInterval > Self.safetyCheckInterval)
+            updateSafetyTimer()
+        } catch {
             handleError(error)
             updateStatus()
         }
@@ -149,10 +172,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let timer {
                 CFRunLoopTimerInvalidate(timer)
                 self.timer = nil
+                timerInterval = 0
             }
             return
         }
-        guard timer == nil else { return }
+        let interval =
+            (!cleanupPending && !secureInput && remapper.isRunning && remapper.isIdle)
+            ? Self.idleSafetyCheckInterval : Self.safetyCheckInterval
+        if timer != nil, timerInterval == interval { return }
+        if let timer {
+            CFRunLoopTimerInvalidate(timer)
+            self.timer = nil
+        }
         var context = CFRunLoopTimerContext(
             version: 0,
             info: Unmanaged.passUnretained(self).toOpaque(),
@@ -163,8 +194,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard
             let timer = CFRunLoopTimerCreate(
                 kCFAllocatorDefault,
-                CFAbsoluteTimeGetCurrent() + Self.safetyCheckInterval,
-                Self.safetyCheckInterval,
+                CFAbsoluteTimeGetCurrent() + interval,
+                interval,
                 0,
                 0,
                 { _, info in
@@ -174,8 +205,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 &context
             )
         else { return }
-        CFRunLoopTimerSetTolerance(timer, Self.safetyCheckTolerance)
+        let tolerance =
+            interval > Self.safetyCheckInterval ? Self.idleSafetyCheckTolerance : Self.safetyCheckTolerance
+        CFRunLoopTimerSetTolerance(timer, tolerance)
         self.timer = timer
+        timerInterval = interval
         CFRunLoopAddTimer(CFRunLoopGetMain(), timer, .commonModes)
     }
 
@@ -305,6 +339,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         updateLoginItem()
+    }
+
+    @objc private func applicationActivated(_: NSNotification) {
+        guard remapper.sessionIsActive, remapper.isRunning || secureInput else { return }
+        let nextSecureInput = IsSecureEventInputEnabled()
+        if secureInput != nextSecureInput {
+            refresh(checkPermission: !nextSecureInput)
+        }
     }
 
     @objc private func sessionChanged(_ notification: NSNotification) {
