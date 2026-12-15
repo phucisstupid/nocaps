@@ -111,10 +111,9 @@ jobs:
           cd build
           sha256sum --check NoCaps.zip.sha256 NoCaps-Windows-x64.zip.sha256 NoCaps.exe.sha256
           cat > release-notes.md <<'NOTES'
-          - Redesign the app and menu bar icon across macOS and Windows.
-          - Speed up macOS keyboard event handling and mapping checks while reducing idle timer wakeups and linked libraries.
-          - Keep keyboard mappings untouched during inactive macOS user sessions and detect Secure Input immediately on app switches.
-          - Reduce Windows idle timer usage, split the keyboard hook fast path, and shrink the standalone Windows executable.
+          - Upgrade the app icon to a Smoked Amber Liquid Glass design on macOS and Windows.
+          - Construct both Escape key-down and key-up events before posting either on macOS.
+          - Simplify the macOS keyboard mapping, event handling, and build pipeline while keeping all safety and recovery behavior unchanged.
           NOTES
           gh release create "$RELEASE_TAG" NoCaps.zip NoCaps.zip.sha256 \
             NoCaps-Windows-x64.zip NoCaps-Windows-x64.zip.sha256 \
