@@ -2,39 +2,41 @@
 
 #include <cstdint>
 
-enum class KeyAction { none, controlDown, controlUp, controlTap, escape };
+enum class KeyAction : std::uint8_t { none, controlDown, controlUp, controlTap, escape };
 
 class KeyBehavior {
 public:
     static constexpr std::uint64_t holdDelay = 180;
 
-    bool isPressed() const { return state_ != State::idle; }
-    bool isHoldingControl() const { return state_ == State::holding; }
+    constexpr bool isPressed() const noexcept { return state_ != State::idle; }
+    constexpr bool isPending() const noexcept { return state_ == State::pending; }
+    constexpr bool isHoldingControl() const noexcept { return state_ == State::holding; }
 
-    void press(std::uint64_t time) {
+    constexpr void press(std::uint64_t time) noexcept {
         if (isPressed()) return;
         state_ = State::pending;
         pressedAt_ = time;
     }
 
-    KeyAction promote() {
+    constexpr KeyAction promote() noexcept {
         if (state_ != State::pending) return KeyAction::none;
         state_ = State::holding;
         return KeyAction::controlDown;
     }
 
-    KeyAction release(std::uint64_t time) {
+    constexpr KeyAction release(std::uint64_t time) noexcept {
         const auto previous = state_;
-        reset();
-        if (previous == State::holding) return KeyAction::controlUp;
-        if (previous == State::idle) return KeyAction::none;
-        return time - pressedAt_ < holdDelay ? KeyAction::escape : KeyAction::controlTap;
+        state_ = State::idle;
+        if (previous == State::pending) {
+            return time - pressedAt_ < holdDelay ? KeyAction::escape : KeyAction::controlTap;
+        }
+        return previous == State::holding ? KeyAction::controlUp : KeyAction::none;
     }
 
-    void reset() { state_ = State::idle; }
+    constexpr void reset() noexcept { state_ = State::idle; }
 
 private:
-    enum class State { idle, pending, holding };
+    enum class State : std::uint8_t { idle, pending, holding };
     State state_ = State::idle;
     std::uint64_t pressedAt_ = 0;
 };

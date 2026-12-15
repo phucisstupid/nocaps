@@ -13,9 +13,9 @@ libraries. Keep both versions dependency-free.
 
 - `Sources/main.swift`: menu, permissions, login item, and app lifecycle.
 - `Sources/KeyBehavior.swift`: tap/hold state and timing.
-- `Sources/KeyRemapper.swift`: event tap and synthetic key events.
+- `Sources/KeyRemapper.swift`: event tap, synthetic key events, and active user session.
 - `Sources/KeyboardMapping.swift`: per-keyboard mapping and crash recovery.
-- `Sources/SessionState.swift`: active user session state across launch and wake.
+- `Sources/Icon.swift`: shared vector app and menu bar icon drawing.
 - `Tests/`: assert-based behavior, event, session, and mapping recovery checks.
 - `Info.plist`: app identity, minimum macOS, and release version.
 - `Windows/`: native C++17 Windows notification-area app, portable behavior

@@ -1,52 +1,70 @@
 import AppKit
 import Carbon
 
-checkSessionState()
+checkConsoleSession()
+try withTestDirectory("session-cleanup", checkInactiveSessionCleanup)
 
 var key = KeyBehavior()
-assert(!key.isPressed && !key.isHoldingControl)
+assert(!key.isPressed && !key.isPending && !key.isHoldingControl)
 assert(key.release(at: 0) == .none)
 assert(key.promote() == .none)
 
 // A tap emits Escape only when Caps Lock is released.
 assert(key.press(at: 0))
-assert(key.isPressed && !key.isHoldingControl)
+assert(key.isPressed && key.isPending && !key.isHoldingControl)
 assert(key.release(at: 0.05) == .one(.escape))
-assert(!key.isPressed)
+assert(!key.isPressed && !key.isPending)
 
 // The threshold is a hold, even if its timer has not run yet.
 assert(key.press(at: 0))
 assert(key.release(at: KeyBehavior.holdDelay) == .controlTap)
 assert(key.press(at: 0))
 assert(key.release(at: 1) == .controlTap)
+assert(key.press(atNanoseconds: 1_000_000_000))
+assert(key.release(atNanoseconds: 1_000_000_000 + KeyBehavior.holdDelayNanoseconds - 1) == .one(.escape))
+assert(key.press(atNanoseconds: 1_000_000_000))
+assert(key.release(atNanoseconds: 1_000_000_000 + KeyBehavior.holdDelayNanoseconds) == .controlTap)
+// Non-monotonic and near-max nanosecond timestamps must never underflow or overflow.
+assert(key.press(atNanoseconds: 500_000_000))
+assert(key.release(atNanoseconds: 100_000_000) == .one(.escape))
+assert(key.press(atNanoseconds: UInt64.max - 10))
+assert(key.release(atNanoseconds: UInt64.max) == .one(.escape))
 
 // A timer or another input promotes a pending press to Control immediately.
 assert(key.press(at: 0))
 assert(key.promote() == .one(.controlDown))
-assert(key.isPressed && key.isHoldingControl)
+assert(key.isPressed && !key.isPending && key.isHoldingControl)
 assert(key.promote() == .none)
 assert(key.release(at: 0.01) == .one(.controlUp))
 assert(!key.isPressed && !key.isHoldingControl)
 
-// Repeated presses cannot change the initial timestamp or release held Control.
+// Overlapping Caps presses keep the first timestamp and release only on the final key-up.
 assert(key.press(at: 0))
 assert(!key.press(at: 0.17))
+assert(key.release(at: 0.18) == .none)
+assert(key.isPressed && !key.isHoldingControl)
 assert(key.release(at: 0.2) == .controlTap)
 assert(key.press(at: 0))
 assert(key.promote() == .one(.controlDown))
 assert(!key.press(at: 0.1))
+assert(key.release(at: 0.15) == .none)
+assert(key.isPressed && key.isHoldingControl)
 assert(key.release(at: 0.2) == .one(.controlUp))
 
 // Disabling or losing the event tap cancels Escape and releases held Control.
 assert(key.press(at: 0))
+assert(!key.press(at: 0.01))
 assert(key.reset() == .none)
 assert(key.release(at: 0.05) == .none)
 assert(key.press(at: 0))
+assert(!key.press(at: 0.01))
 assert(key.promote() == .one(.controlDown))
 assert(key.reset() == .one(.controlUp))
 assert(!key.isPressed && !key.isHoldingControl)
 assert(key.reset() == .none)
 assert(key.release(at: 0.05) == .none)
+assert(key.press(at: 0))
+assert(key.release(at: 0.05) == .one(.escape))
 
 let source = "HIDKeyboardModifierMappingSrc"
 let destination = "HIDKeyboardModifierMappingDst"
@@ -79,15 +97,6 @@ expectMappingError { try KeyboardMapping.restoring(in: [incompleteCaps], origina
 
 print("KeyBehavior and KeyboardMapping: all checks passed")
 
-func modifierEvent(_ keyCode: Int, flags: CGEventFlags) -> CGEvent {
-    guard let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(keyCode), keyDown: true) else {
-        fatalError("Could not create an in-memory keyboard event")
-    }
-    event.type = .flagsChanged
-    event.flags = flags
-    return event
-}
-
 /// Generic flags stay set when the modifier on the other side remains pressed.
 let modifiers: [(Int, UInt64, UInt64, CGEventFlags)] = [
     (kVK_Shift, 0x2, 0x4, .maskShift),
@@ -100,44 +109,27 @@ let modifiers: [(Int, UInt64, UInt64, CGEventFlags)] = [
     (kVK_RightOption, 0x40, 0x20, .maskAlternate),
 ]
 for (keyCode, pressedBit, otherBit, genericFlag) in modifiers {
-    let down = modifierEvent(keyCode, flags: CGEventFlags(rawValue: pressedBit | genericFlag.rawValue))
-    let up = modifierEvent(keyCode, flags: CGEventFlags(rawValue: otherBit | genericFlag.rawValue))
+    let down = keyboardEvent(
+        keyCode, type: .flagsChanged, flags: CGEventFlags(rawValue: pressedBit | genericFlag.rawValue))
+    let up = keyboardEvent(keyCode, type: .flagsChanged, flags: CGEventFlags(rawValue: otherBit | genericFlag.rawValue))
     assert(KeyRemapper.isModifierDown(down))
     assert(!KeyRemapper.isModifierDown(up))
-
-    var pendingCaps = KeyBehavior()
-    pendingCaps.press(at: 0)
-    if KeyRemapper.isModifierDown(up) {
-        _ = pendingCaps.promote()
-    }
-    assert(!pendingCaps.isHoldingControl)
-    assert(pendingCaps.release(at: 0.05) == .one(.escape))
 }
 
-assert(KeyRemapper.isModifierDown(modifierEvent(kVK_Function, flags: .maskSecondaryFn)))
-assert(!KeyRemapper.isModifierDown(modifierEvent(kVK_Function, flags: [])))
-assert(!KeyRemapper.isModifierDown(modifierEvent(kVK_ANSI_A, flags: .maskShift)))
-print("Modifier events: left/right Shift, Control, Command, Option, Fn, and modifier-release Caps taps passed")
+assert(KeyRemapper.isModifierDown(keyboardEvent(kVK_Function, type: .flagsChanged, flags: .maskSecondaryFn)))
+assert(!KeyRemapper.isModifierDown(keyboardEvent(kVK_Function, type: .flagsChanged, flags: [])))
+assert(!KeyRemapper.isModifierDown(keyboardEvent(kVK_ANSI_A, type: .flagsChanged, flags: .maskShift)))
+print("Modifier events: left/right Shift, Control, Command, Option, and Fn passed")
 
-let ordinaryKey = modifierEvent(kVK_ANSI_A, flags: [])
-let capsKey = modifierEvent(kVK_F20, flags: [])
-assert(!KeyRemapper.handling(type: .keyDown, event: ordinaryKey, capsPressed: false).needed)
-assert(!KeyRemapper.handling(type: .keyUp, event: ordinaryKey, capsPressed: false).needed)
-assert(!KeyRemapper.handling(type: .flagsChanged, event: capsKey, capsPressed: false).needed)
-assert(KeyRemapper.handling(type: .keyDown, event: capsKey, capsPressed: false).needed)
-assert(KeyRemapper.handling(type: .keyUp, event: capsKey, capsPressed: false).needed)
-assert(KeyRemapper.handling(type: .keyDown, event: ordinaryKey, capsPressed: true).needed)
-assert(KeyRemapper.handling(type: .keyUp, event: ordinaryKey, capsPressed: true).needed)
-assert(KeyRemapper.handling(type: .flagsChanged, event: ordinaryKey, capsPressed: true).needed)
-
-try KeyboardMapping.verify(in: [unrelated, owned])
+try KeyboardMapping.verify(property: [unrelated, owned] as CFArray)
 let conflictingMappings = reservedMappings + [[source: 0x7_0000_0004]]
 for conflicting in [[unrelated], [unrelated, caps]] + conflictingMappings.map({ [owned, $0] }) {
-    expectMappingError { try KeyboardMapping.verify(in: conflicting) }
+    expectMappingError { try KeyboardMapping.verify(property: conflicting as CFArray) }
 }
-print("Idle keyboard filtering and active mapping-conflict checks passed")
+print("Active mapping-conflict checks passed")
 
 try checkKeyboardMappingProperty()
+try withTestDirectory("readers", checkMappingReaderLifetime)
 try withTestDirectory("recovery", checkKeyboardMappingRecovery)
 try runKeyRemapperChecks()
 

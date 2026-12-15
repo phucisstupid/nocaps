@@ -5,17 +5,17 @@ public:
     bool physicalLeftDown = false;
     bool syntheticLeftDown = false;
 
-    bool press() {
+    constexpr bool press() noexcept {
         if (physicalLeftDown || syntheticLeftDown) return false;
         syntheticLeftDown = true;
         return true;
     }
 
-    bool needsRelease() const { return syntheticLeftDown && !physicalLeftDown; }
+    constexpr bool needsRelease() const noexcept { return syntheticLeftDown && !physicalLeftDown; }
 
-    void released() { syntheticLeftDown = false; }
+    constexpr void released() noexcept { syntheticLeftDown = false; }
 
-    bool physicalEvent(bool down, bool capsHolding) {
+    constexpr bool physicalEvent(bool down, bool capsHolding) noexcept {
         physicalLeftDown = down;
         if (down || !capsHolding) return false;
         // Suppress physical key-up until Caps releases its share of Control.
