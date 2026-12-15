@@ -6,13 +6,12 @@ import ServiceManagement
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let safetyCheckInterval: CFTimeInterval = 1
     private static let safetyCheckTolerance: CFTimeInterval = 0.25
-    private static let idleSafetyCheckInterval: CFTimeInterval = 10
-    private static let idleSafetyCheckTolerance: CFTimeInterval = 1
+    private static let idleSafetyCheckInterval: CFTimeInterval = 5
+    private static let idleSafetyCheckTolerance: CFTimeInterval = 0.5
 
     private let remapper = KeyRemapper()
     private let appTitle = "NoCaps \(appVersion())"
     private var preflightThread: pthread_t?
-    private var preflightTrusted = false
     private var statusItem: NSStatusItem!
     private var toggle: NSMenuItem?
     private var launchAtLogin: NSMenuItem?
@@ -42,12 +41,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var thread: pthread_t?
         let status = pthread_create(
             &thread, nil,
-            { raw in
-                Unmanaged<AppDelegate>.fromOpaque(raw).takeUnretainedValue().preflightTrusted =
-                    CGPreflightPostEventAccess()
-                return nil
+            { _ in
+                CGPreflightPostEventAccess() ? UnsafeMutableRawPointer(bitPattern: 1) : nil
             },
-            Unmanaged.passUnretained(self).toOpaque()
+            nil
         )
         if status == 0 {
             preflightThread = thread
@@ -115,9 +112,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let preflightedTrust: Bool?
         if let thread = preflightThread {
-            pthread_join(thread, nil)
+            var result: UnsafeMutableRawPointer?
+            pthread_join(thread, &result)
             preflightThread = nil
-            preflightedTrust = preflightTrusted
+            preflightedTrust = result != nil
         } else {
             preflightedTrust = nil
         }

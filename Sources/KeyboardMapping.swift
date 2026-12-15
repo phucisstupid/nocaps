@@ -312,13 +312,12 @@ final class KeyboardMapping {
                 hasBadExtra = true
             }
         }
-        guard let source, let destination else { throw unreadable }
+        guard let source, let destination, !hasBadExtra else { throw unreadable }
         if source == capsUsage {
             throw capsChanged
         } else if source == reservedUsage || destination == reservedUsage {
             throw reservedConflict
         }
-        if hasBadExtra { throw unreadable }
     }
 
     func verify() throws {

@@ -239,6 +239,136 @@ def pack_indices(idx_rows, bit_depth):
     return packed
 
 
+def decode_rgba(png):
+    if not png.startswith(PNG_SIGNATURE):
+        raise ValueError("Invalid PNG signature")
+    offset = len(PNG_SIGNATURE)
+    image_data = bytearray()
+    ihdr = None
+    plte = None
+    trns = None
+    saw_iend = False
+    while offset < len(png):
+        length, kind = struct.unpack_from(">I4s", png, offset)
+        end = offset + 12 + length
+        if end > len(png):
+            raise ValueError("Truncated PNG chunk")
+        payload = png[offset + 8 : end - 4]
+        expected_crc = struct.unpack_from(">I", png, end - 4)[0]
+        actual_crc = zlib.crc32(payload, zlib.crc32(kind)) & 0xFFFFFFFF
+        if actual_crc != expected_crc:
+            raise ValueError(f"CRC mismatch in PNG chunk {kind!r}")
+        if kind == b"IHDR":
+            ihdr = struct.unpack(">IIBBBBB", payload)
+        elif kind == b"PLTE":
+            plte = payload
+        elif kind == b"tRNS":
+            trns = payload
+        elif kind == b"IDAT":
+            image_data.extend(payload)
+        elif kind == b"IEND":
+            saw_iend = True
+            offset = end
+            break
+        offset = end
+    if ihdr is None or not image_data or not saw_iend or offset != len(png):
+        raise ValueError("Incomplete PNG structure")
+
+    width, height, bit_depth, color_type, compression, filter_method, interlace = ihdr
+    if compression != 0 or filter_method != 0 or interlace != 0:
+        raise ValueError("Unsupported PNG header parameters")
+    if color_type == 3:
+        if bit_depth not in (1, 2, 4, 8) or plte is None or len(plte) % 3 != 0:
+            raise ValueError("Invalid indexed PNG palette")
+        stride = (width * bit_depth + 7) // 8
+        bpp = 1
+    elif color_type in (2, 6):
+        if bit_depth != 8:
+            raise ValueError("Unsupported truecolor bit depth")
+        bpp = 4 if color_type == 6 else 3
+        stride = width * bpp
+    else:
+        raise ValueError(f"Unsupported PNG color type {color_type}")
+
+    raw = zlib.decompress(image_data)
+    if len(raw) != height * (stride + 1):
+        raise ValueError("Unexpected decompressed PNG size")
+
+    prev = bytes(stride)
+    rows = []
+    pos = 0
+    for _ in range(height):
+        filter_type = raw[pos]
+        pos += 1
+        chunk = raw[pos : pos + stride]
+        pos += stride
+        if filter_type == 0:
+            row = chunk
+        elif filter_type == 1:
+            buf = bytearray(chunk)
+            for i in range(bpp, stride):
+                buf[i] = (buf[i] + buf[i - bpp]) & 0xFF
+            row = bytes(buf)
+        elif filter_type == 2:
+            row = bytes_add(chunk, prev)
+        elif filter_type == 3:
+            buf = bytearray(chunk)
+            for i in range(stride):
+                a = buf[i - bpp] if i >= bpp else 0
+                buf[i] = (buf[i] + ((a + prev[i]) >> 1)) & 0xFF
+            row = bytes(buf)
+        elif filter_type == 4:
+            buf = bytearray(chunk)
+            for i in range(stride):
+                a = buf[i - bpp] if i >= bpp else 0
+                c = prev[i - bpp] if i >= bpp else 0
+                buf[i] = (buf[i] + paeth(a, prev[i], c)) & 0xFF
+            row = bytes(buf)
+        else:
+            raise ValueError(f"Unsupported PNG filter {filter_type}")
+        rows.append(row)
+        prev = row
+
+    if color_type == 6:
+        return width, height, b"".join(rows)
+    if color_type == 2:
+        out = bytearray(width * height * 4)
+        out[3::4] = b"\xff" * (width * height)
+        flat = b"".join(rows)
+        out[0::4] = flat[0::3]
+        out[1::4] = flat[1::3]
+        out[2::4] = flat[2::3]
+        return width, height, bytes(out)
+
+    palette_rgba = [
+        plte[i : i + 3] + bytes((trns[i // 3] if trns is not None and i // 3 < len(trns) else 255,))
+        for i in range(0, len(plte), 3)
+    ]
+    out = bytearray()
+    if bit_depth == 8:
+        for row in rows:
+            for idx in row[:width]:
+                out.extend(palette_rgba[idx])
+    else:
+        mask = (1 << bit_depth) - 1
+        for row in rows:
+            emitted = 0
+            for byte in row:
+                for shift in range(8 - bit_depth, -1, -bit_depth):
+                    if emitted == width:
+                        break
+                    out.extend(palette_rgba[(byte >> shift) & mask])
+                    emitted += 1
+    return width, height, bytes(out)
+
+
+def verify_lossless_png(original_png, compressed_png):
+    if compressed_png == original_png:
+        return
+    if decode_rgba(compressed_png) != decode_rgba(original_png):
+        raise ValueError("Compressed PNG did not match original RGBA pixels")
+
+
 def compress_png(png, optimize_for_zip=False):
     decoded = decode_png(png)
     if decoded is None:
@@ -334,6 +464,7 @@ def compress_png(png, optimize_for_zip=False):
         best = min(valid, key=lambda c: (len(zlib.compress(c, 9)), len(c)))
     else:
         best = min(candidates, key=len)
+    verify_lossless_png(png, best)
     return best
 
 

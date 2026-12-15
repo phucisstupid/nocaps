@@ -4,9 +4,13 @@
 #include <dbt.h>
 
 #include <cstddef>
+#include <type_traits>
 
 #include "ControlState.h"
 #include "KeyBehavior.h"
+
+static_assert(std::is_trivially_destructible_v<KeyBehavior>, "KeyBehavior must stay trivially destructible");
+static_assert(std::is_trivially_destructible_v<ControlState>, "ControlState must stay trivially destructible");
 
 #if defined(_MSC_VER)
 #define NOCAPS_NOINLINE __declspec(noinline)
@@ -95,7 +99,13 @@ public:
     HeapBuffer& operator=(const HeapBuffer&) = delete;
 
     void reset(wchar_t* next = nullptr) noexcept {
-        if (data_) HeapFree(GetProcessHeap(), 0, data_);
+        if (data_) {
+            if (launchCommand == data_) {
+                launchCommand = shortLaunchCommand;
+                launchCommandLength = 0;
+            }
+            HeapFree(GetProcessHeap(), 0, data_);
+        }
         data_ = next;
     }
 
@@ -653,6 +663,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 }
 
 #if defined(_MSC_VER) && !defined(NOCAPS_CHECKS) && defined(NOCAPS_NO_CRT)
+// Release builds link with /NODEFAULTLIB /ENTRY:NoCapsEntry, so CRT global constructors
+// (.CRT$XCU) and atexit handlers do not run. Keep all globals constant-initialized and
+// trivially destructible.
 extern "C" void __cdecl __security_init_cookie(void);
 
 namespace {

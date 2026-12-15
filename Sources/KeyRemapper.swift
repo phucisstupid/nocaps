@@ -98,7 +98,7 @@ final class KeyRemapper {
             suspendInput()
             return
         }
-        // Keep active checks at 1 s. After 10 quiet seconds, enter idle mode so polling backs off to 10 s.
+        // Keep active checks at 1 s. After 10 quiet seconds, enter idle mode so polling backs off to the idle interval.
         if !sawInput && !behavior.isPressed {
             if afterIdleInterval {
                 releaseIdleResources()
@@ -474,21 +474,9 @@ final class KeyRemapper {
     private func deliverTemplate(
         _ handle: Unmanaged<CGEvent>, action: KeyAction, flags: CGEventFlags, proxy: CGEventTapProxy?
     ) {
-        if let eventCollector {
-            guard let copy = handle._withUnsafeGuaranteedRef({ $0.copy() }) else { return }
-            copy.flags = flags
-            eventCollector(action, copy)
-            return
-        }
-        // CoreGraphics posts serialize synchronously without retaining or mutating the caller's CGEvent.
-        handle._withUnsafeGuaranteedRef { event in
-            event.flags = flags
-            if let proxy {
-                event.tapPostEvent(proxy)
-            } else {
-                event.post(tap: .cgSessionEventTap)
-            }
-        }
+        guard let copy = handle._withUnsafeGuaranteedRef({ $0.copy() }) else { return }
+        copy.flags = flags
+        deliver(action, event: copy, proxy: proxy)
     }
 
     @inline(never)

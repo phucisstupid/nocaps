@@ -119,6 +119,17 @@ func checkKeyboardMappingProperty() throws {
     expectMappingError { try KeyboardMapping.verify(property: [owned, NSNull()] as CFArray) }
     let modifiedCaps = owned.merging(["vendor": 7]) { $1 }
     expectMappingError { try KeyboardMapping.verify(property: [modifiedCaps, custom] as CFArray) }
+    for badMultiKey in [
+        [source: KeyboardMapping.capsUsage, destination: KeyboardMapping.reservedUsage, "vendor": "bad"],
+        [source: KeyboardMapping.reservedUsage, destination: 2, "vendor": "bad"],
+    ] as [[String: Any]] {
+        do {
+            try KeyboardMapping.verify(property: [owned, badMultiKey] as CFArray)
+            assertionFailure("Expected unreadable error for malformed multi-key entry")
+        } catch let error as NoCapsError {
+            assert(error.errorDescription?.contains("unreadable") == true)
+        }
+    }
     expectMappingError { try KeyboardMapping.decodeMappings([owned, [source: 1]] as CFArray) }
     expectMappingError { try KeyboardMapping.decodeMappings(owned as CFDictionary) }
     expectMappingError { try KeyboardMapping.verify(property: [owned, custom, owned] as CFArray) }

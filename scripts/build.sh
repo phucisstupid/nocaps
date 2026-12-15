@@ -96,6 +96,14 @@ fi
 cp "$staging_dir/NoCaps.png" build/NoCaps.png
 (cd "$staging_dir" && zip -ry -9 -X -q NoCaps.zip NoCaps.app)
 mv -f "$staging_dir/NoCaps.zip" build/NoCaps.zip
+mkdir -p "$staging_dir/verify-zip"
+ditto -x -k build/NoCaps.zip "$staging_dir/verify-zip"
+codesign --verify --strict --all-architectures "$staging_dir/verify-zip/NoCaps.app"
+if [[ "$nocaps_identity" != "-" ]]; then
+    codesign --verify --strict --all-architectures \
+        -R="identifier \"app.nocaps.NoCaps\" and certificate leaf = H\"$nocaps_identity\"" \
+        "$staging_dir/verify-zip/NoCaps.app"
+fi
 (cd build && shasum -a 256 NoCaps.zip > NoCaps.zip.sha256)
 printf '%s\n' "$app_bundle" > .build/app-path
 printf 'Built %s\nArchive: %s/build/NoCaps.zip\n' "$app_bundle" "$PWD"
