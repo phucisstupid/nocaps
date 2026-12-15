@@ -21,7 +21,7 @@ ULONGLONG fakeTicks = 1000;
 int openDesktopCalls = 0, closeDesktopCalls = 0, threadDesktopQueries = 0;
 bool openDesktopSucceeds = true;
 std::wstring fakeInputDesktop = L"Default", fakeThreadDesktop = L"Default";
-struct TrayCall { DWORD message; UINT flags; std::wstring tip; };
+struct TrayCall { DWORD message; UINT flags; UINT version; std::wstring tip; };
 std::vector<TrayCall> trayCalls;
 bool traySucceeds = true;
 int hookInstalls = 0, hookUninstalls = 0, nextHookCalls = 0;
@@ -66,7 +66,7 @@ BOOL WINAPI mockGetUserObjectInfo(HANDLE obj, int index, PVOID info, DWORD lengt
 }
 BOOL WINAPI mockCloseDesktop(HDESK d) { assert(d == fakeInputDesk()); ++closeDesktopCalls; return TRUE; }
 BOOL WINAPI mockShellNotify(DWORD msg, PNOTIFYICONDATAW d) {
-    trayCalls.push_back({msg, d->uFlags, d->szTip});
+    trayCalls.push_back({msg, d->uFlags, d->uVersion, d->szTip});
     return traySucceeds ? TRUE : FALSE;
 }
 HHOOK WINAPI mockSetHook(int, HOOKPROC, HINSTANCE, DWORD) { ++hookInstalls; return fakeKeyHook(); }
@@ -159,8 +159,10 @@ int main() {
     assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
     expectKey(capturedInputs[0][0], VK_LCONTROL, false);
     assert(capturedInputs[0][1].ki.wScan == 0x4D
-           && capturedInputs[0][1].ki.dwFlags == (KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY));
+           && capturedInputs[0][1].ki.dwFlags == (KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY)
+           && capturedInputs[0][1].ki.dwExtraInfo == marker);
     assert(interceptKey(caps, false) && !safetyTimerRunning);
+    assert(capturedInputs.size() == 2 && capturedInputs[1].size() == 1);
     expectKey(capturedInputs[1][0], VK_LCONTROL, true);
 
     // 4. Partial SendInput failure pauses safely and keeps retry state until release succeeds.
@@ -169,7 +171,9 @@ int main() {
     acceptedCount = 1;
     fakeTicks = 1020;
     assert(interceptKey(caps, false) && escapeReleasePending && !enabled && safetyTimerRunning);
-    assert(releaseKeys() && !escapeReleasePending);
+    assert(capturedInputs.size() == 1 && releaseKeys() && !escapeReleasePending);
+    assert(capturedInputs.size() == 2 && capturedInputs[1].size() == 1);
+    expectKey(capturedInputs[1][0], VK_ESCAPE, true);
 
     // 5. Power/session no-op filtering and tray state transitions.
     resetCheck();
@@ -184,7 +188,8 @@ int main() {
     lastTrayStatus = nullptr;
     updateTray();
     updateTray();
-    assert(trayCalls.size() == 2 && trayCalls[0].message == NIM_ADD);
+    assert(trayCalls.size() == 2 && trayCalls[0].message == NIM_ADD
+           && trayCalls[1].message == NIM_SETVERSION && trayCalls[1].version == NOTIFYICON_VERSION_4);
     enabled = false;
     updateTray();
     assert(trayCalls.size() == 3 && trayCalls[2].message == NIM_MODIFY);

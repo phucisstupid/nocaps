@@ -74,7 +74,13 @@ private func checkInactiveSessionCleanup(in directory: URL) throws {
     var held = KeyBehavior()
     held.press(at: 0)
     _ = held.promote()
-    let remapper = KeyRemapper(mapping: mapping, behavior: held, eventCollector: { a, _ in actions.append(a) })
+    var delivered: [CGEvent] = []
+    let remapper = KeyRemapper(
+        mapping: mapping, behavior: held,
+        eventCollector: {
+            actions.append($0)
+            delivered.append($1)
+        })
     try remapper.updateSession(isActive: true)
     _ = try mapping.apply()
 
@@ -84,7 +90,8 @@ private func checkInactiveSessionCleanup(in directory: URL) throws {
         try remapper.updateSession(isActive: false)
         assertionFailure("Expected restore failure")
     } catch is SimulatedRestoreFailure {}
-    assert(actions == [.controlUp] && !remapper.sessionIsActive)
+    assert(actions == [.controlUp] && delivered.count == 1 && !remapper.sessionIsActive)
+    assertControlEvents(delivered)
     let readsAfterSuspend = reads
     current = [owned]
     let stoppedWhileInactive = try remapper.stop()
@@ -124,8 +131,12 @@ private func checkEventDispatch(in directory: URL) throws {
     // Fast chord promotes Control before the key and sets Control flags.
     assert(dispatch(kVK_F20, .keyDown, at: 1) == nil)
     let chord = dispatch(kVK_ANSI_A, .keyDown, at: 1.01, flags: .maskShift)!
-    assert(actions == [.controlDown] && chord.flags == [.maskShift, .maskControl, CGEventFlags(rawValue: 1)])
-    assert(dispatch(kVK_F20, .keyUp, at: 1.03) == nil && actions == [.controlDown, .controlUp])
+    assert(
+        actions == [.controlDown] && delivered.count == 1
+            && chord.flags == [.maskShift, .maskControl, CGEventFlags(rawValue: 1)])
+    assertControlEvents(delivered)
+    assert(dispatch(kVK_F20, .keyUp, at: 1.03) == nil && actions == [.controlDown, .controlUp] && delivered.count == 2)
+    assertControlEvents(delivered)
 
     // Tap emits Escape with triggering cursor location; autorepeat does not promote.
     actions.removeAll()
@@ -138,15 +149,21 @@ private func checkEventDispatch(in directory: URL) throws {
     assert(dispatch(kVK_F20, .keyDown, at: 2.01, autorepeat: true) == nil)
     assert(remapper.handle(proxy: nil, type: .keyUp, event: up) == nil)
     assert(
-        actions == [.escape, .escape]
-            && delivered.allSatisfy { $0.location == CGPoint(x: 111, y: 222) && $0.flags == .maskShift })
+        actions == [.escape, .escape] && delivered.map(\.type) == [.keyDown, .keyUp]
+            && delivered.allSatisfy {
+                $0.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_Escape)
+                    && $0.location == CGPoint(x: 111, y: 222) && $0.flags == .maskShift
+            })
 
     // Hold timer promotes after holdDelay, and Secure Input during pending hold suspends cleanly.
     actions.removeAll()
+    delivered.removeAll()
     assert(dispatch(kVK_F20, .keyDown, at: 3) == nil)
     waitOnMainRunLoop { actions == [.controlDown] }
-    assert(actions == [.controlDown])
-    assert(dispatch(kVK_F20, .keyUp, at: 3.3) == nil && actions == [.controlDown, .controlUp])
+    assert(actions == [.controlDown] && delivered.count == 1)
+    assertControlEvents(delivered)
+    assert(dispatch(kVK_F20, .keyUp, at: 3.3) == nil && actions == [.controlDown, .controlUp] && delivered.count == 2)
+    assertControlEvents(delivered)
 
     actions.removeAll()
     assert(dispatch(kVK_F20, .keyDown, at: 4) == nil)
@@ -199,8 +216,14 @@ private func checkIdleAndTapDisabled(in directory: URL) throws {
     held.press(at: 0)
     _ = held.promote()
     var tapRefreshes = 0
+    var tapDelivered: [CGEvent] = []
     actions.removeAll()
-    let tapRemapper = KeyRemapper(mapping: mapping, behavior: held, eventCollector: { a, _ in actions.append(a) })
+    let tapRemapper = KeyRemapper(
+        mapping: mapping, behavior: held,
+        eventCollector: {
+            actions.append($0)
+            tapDelivered.append($1)
+        })
     try tapRemapper.updateSession(isActive: true)
     tapRemapper.onInputSuspended = { error in
         assert(error == nil)
@@ -208,7 +231,15 @@ private func checkIdleAndTapDisabled(in directory: URL) throws {
     }
     let ev = keyboardEvent(kVK_F20, type: .keyDown)
     assert(tapRemapper.handle(proxy: nil, type: .tapDisabledByTimeout, event: ev)?.takeUnretainedValue() === ev)
-    assert(actions == [.controlUp])
+    assert(actions == [.controlUp] && tapDelivered.count == 1)
+    assertControlEvents(tapDelivered)
     waitOnMainRunLoop { tapRefreshes == 1 }
     assert(tapRefreshes == 1)
+}
+
+private func assertControlEvents(_ events: [CGEvent]) {
+    assert(
+        events.allSatisfy {
+            $0.type == .flagsChanged && $0.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_Control)
+        })
 }

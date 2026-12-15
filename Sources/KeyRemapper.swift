@@ -344,14 +344,17 @@ final class KeyRemapper {
     private func emit(_ action: KeyAction, flags: CGEventFlags, location: CGPoint?, proxy: CGEventTapProxy?) {
         let source = eventSource ?? CGEventSource(stateID: .privateState)
         eventSource = source
-        func post(_ key: Int, down: Bool, type: CGEventType?, eventFlags: CGEventFlags) {
+        func make(_ key: Int, down: Bool, type: CGEventType?, eventFlags: CGEventFlags) -> CGEvent? {
             guard let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(key), keyDown: down) else {
-                return
+                return nil
             }
             if let type { event.type = type }
             if let location { event.location = location }
             event.flags = eventFlags
             event.setIntegerValueField(.eventSourceUserData, value: Self.marker)
+            return event
+        }
+        func deliver(_ event: CGEvent) {
             if let eventCollector {
                 eventCollector(action, event)
             } else if let proxy {
@@ -362,12 +365,21 @@ final class KeyRemapper {
         }
         switch action {
         case .controlDown:
-            post(kVK_Control, down: true, type: .flagsChanged, eventFlags: flags.union(Self.controlFlags))
+            if let event = make(
+                kVK_Control, down: true, type: .flagsChanged, eventFlags: flags.union(Self.controlFlags))
+            {
+                deliver(event)
+            }
         case .controlUp:
-            post(kVK_Control, down: false, type: .flagsChanged, eventFlags: physicalFlags())
+            if let event = make(kVK_Control, down: false, type: .flagsChanged, eventFlags: physicalFlags()) {
+                deliver(event)
+            }
         case .escape:
-            post(kVK_Escape, down: true, type: nil, eventFlags: flags)
-            post(kVK_Escape, down: false, type: nil, eventFlags: flags)
+            guard let down = make(kVK_Escape, down: true, type: nil, eventFlags: flags),
+                let up = make(kVK_Escape, down: false, type: nil, eventFlags: flags)
+            else { return }
+            deliver(down)
+            deliver(up)
         }
     }
 }

@@ -29,6 +29,11 @@ int main() {
     assert(control.physicalEvent(false, true) && control.needsRelease());
     control.released();
     assert(!control.needsRelease());
+    ControlState physicalOnly;
+    assert(!physicalOnly.physicalEvent(true, false) && physicalOnly.physicalLeftDown);
+    assert(!physicalOnly.press() && !physicalOnly.needsRelease());
+    physicalOnly.released();
+    assert(physicalOnly.physicalLeftDown && !physicalOnly.syntheticLeftDown);
 
     KeyBehavior key;
     assert(key.release(0) == KeyAction::none && key.promote() == KeyAction::none);

@@ -16,9 +16,9 @@ Release builds are not notarized, so macOS may ask for approval on first launch.
 
 ## Windows
 
-Download [NoCaps.exe](https://github.com/phucisstupid/nocaps/releases/latest/download/NoCaps.exe) (or [NoCaps-Windows-x64.zip](https://github.com/phucisstupid/nocaps/releases/latest/download/NoCaps-Windows-x64.zip)) into a permanent folder and run it — no installer or runtime required (unsigned).
+Download [NoCaps.exe](https://github.com/phucisstupid/nocaps/releases/latest/download/NoCaps.exe) (or extract `NoCaps.exe` from [NoCaps-Windows-x64.zip](https://github.com/phucisstupid/nocaps/releases/latest/download/NoCaps-Windows-x64.zip)) to a permanent folder before enabling **Launch at Login**, turn Caps Lock off, and run it — no installer or runtime required (unsigned).
 
-Right-click the tray icon to pause, enable **Launch at Login**, or quit. NoCaps uses a user-mode keyboard hook without modifying system scancode mappings, pauses on lock/sleep/secure desktops, and cannot remap elevated apps, UAC, or raw-input games.
+Right-click the tray icon to pause, enable **Launch at Login**, or quit. NoCaps uses a user-mode keyboard hook without modifying system scancode mappings, pauses on lock/sleep/secure desktops, and cannot remap elevated apps, UAC, or raw-input games. After a crash, tap and release Left Control before reopening NoCaps if Control stays held.
 
 ## Build
 
