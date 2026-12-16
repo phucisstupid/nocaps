@@ -67,6 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
         terminatingBySignal = true
         cancelSignalHandlers()
         _ = lifecycle.handleSignalTerminate()
+        _ = joinAccessPreflight()
         if NSApp.modalWindow != nil {
             NSApp.abortModal()
             exit(0)
@@ -167,6 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
     var isRemapperKeyPressed: Bool { remapper.isKeyPressed }
 
     func isConsoleSession() -> Bool { KeyRemapper.isConsoleSession() }
+    func isScreenLocked() -> Bool { KeyRemapper.isScreenLocked() }
     func isSecureInputEnabled() -> Bool { IsSecureEventInputEnabled() }
     func checkAccessStatus() -> KeyboardAccess.AccessStatus { KeyboardAccess.checkStatus() }
     func hasAllApplicationsTrust() -> Bool { KeyboardAccess.hasAllApplicationsTrust() }

@@ -4,6 +4,23 @@ import Foundation
 
 private struct SimulatedFailure: Error {}
 
+func check(
+    _ condition: @autoclosure () -> Bool,
+    _ message: @autoclosure () -> String = "",
+    file: StaticString = #file,
+    line: UInt = #line
+) {
+    precondition(condition(), message(), file: file, line: line)
+}
+
+func failCheck(
+    _ message: @autoclosure () -> String = "",
+    file: StaticString = #file,
+    line: UInt = #line
+) -> Never {
+    preconditionFailure(message(), file: file, line: line)
+}
+
 func withTestDirectory(_ name: String, _ body: (URL) throws -> Void) throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("nocaps-\(name)-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -14,34 +31,34 @@ func withTestDirectory(_ name: String, _ body: (URL) throws -> Void) throws {
 func expectMappingError(_ body: () throws -> Void) {
     do {
         try body()
-        assertionFailure("Expected NoCapsError")
+        failCheck("Expected NoCapsError")
     } catch is NoCapsError {} catch {
-        assertionFailure("Unexpected error: \(error)")
+        failCheck("Unexpected error: \(error)")
     }
 }
 
 private func checkKeyBehavior() {
     var key = KeyBehavior()
-    assert(!key.isPressed && !key.isPending && !key.isHoldingControl)
-    assert(key.release(at: 0) == .none && key.promote() == .none)
+    check(!key.isPressed && !key.isPending && !key.isHoldingControl)
+    check(key.release(at: 0) == .none && key.promote() == .none)
 
     // Tap emits Escape; threshold or longer emits controlTap.
-    assert(key.press(at: 0) && key.isPressed && key.isPending)
-    assert(key.release(at: 0.05) == .one(.escape) && !key.isPressed)
-    assert(key.press(at: 0) && key.release(at: KeyBehavior.holdDelay) == .controlTap)
-    assert(key.press(atNanoseconds: 1_000_000_000))
-    assert(key.release(atNanoseconds: 1_000_000_000 + KeyBehavior.holdDelayNanoseconds - 1) == .one(.escape))
-    assert(key.press(atNanoseconds: 500_000_000) && key.release(atNanoseconds: 100_000_000) == .one(.escape))
-    assert(key.press(atNanoseconds: UInt64.max - 10) && key.release(atNanoseconds: UInt64.max) == .one(.escape))
-    assert(key.press(at: -1) && key.release(at: .nan) == .one(.escape))
-    assert(key.press(at: 0) && key.release(at: .infinity) == .one(.escape))
+    check(key.press(at: 0) && key.isPressed && key.isPending)
+    check(key.release(at: 0.05) == .one(.escape) && !key.isPressed)
+    check(key.press(at: 0) && key.release(at: KeyBehavior.holdDelay) == .controlTap)
+    check(key.press(atNanoseconds: 1_000_000_000))
+    check(key.release(atNanoseconds: 1_000_000_000 + KeyBehavior.holdDelayNanoseconds - 1) == .one(.escape))
+    check(key.press(atNanoseconds: 500_000_000) && key.release(atNanoseconds: 100_000_000) == .one(.escape))
+    check(key.press(atNanoseconds: UInt64.max - 10) && key.release(atNanoseconds: UInt64.max) == .one(.escape))
+    check(key.press(at: -1) && key.release(at: .nan) == .one(.escape))
+    check(key.press(at: 0) && key.release(at: .infinity) == .one(.escape))
 
     // Promotion, overlapping presses, and cancellation.
-    assert(key.press(at: 0) && key.promote() == .one(.controlDown) && key.isHoldingControl)
-    assert(key.promote() == .none && !key.press(at: 0.1) && key.release(at: 0.15) == .none)
-    assert(key.release(at: 0.2) == .one(.controlUp) && !key.isPressed)
-    assert(key.press(at: 0) && !key.press(at: 0.01) && key.promote() == .one(.controlDown))
-    assert(key.reset() == .one(.controlUp) && !key.isPressed && key.reset() == .none)
+    check(key.press(at: 0) && key.promote() == .one(.controlDown) && key.isHoldingControl)
+    check(key.promote() == .none && !key.press(at: 0.1) && key.release(at: 0.15) == .none)
+    check(key.release(at: 0.2) == .one(.controlUp) && !key.isPressed)
+    check(key.press(at: 0) && !key.press(at: 0.01) && key.promote() == .one(.controlDown))
+    check(key.reset() == .one(.controlUp) && !key.isPressed && key.reset() == .none)
 }
 
 private func checkKeyboardMapping(in directory: URL) throws {
@@ -55,20 +72,20 @@ private func checkKeyboardMapping(in directory: URL) throws {
     let installed = try KeyboardMapping.installing(in: [caps, unrelated])
     let restored = try KeyboardMapping.restoring(in: [unrelated, owned], originalCaps: [caps])
     let keptDuplicates = try KeyboardMapping.restoring(in: [owned, unrelated, owned], originalCaps: [])
-    assert(installed == [unrelated, owned])
-    assert(restored == [unrelated, caps])
-    assert(keptDuplicates == [owned, unrelated, owned])
+    check(installed == [unrelated, owned])
+    check(restored == [unrelated, caps])
+    check(keptDuplicates == [owned, unrelated, owned])
     try KeyboardMapping.verify(property: [unrelated, owned] as CFArray)
     let decoded = try KeyboardMapping.decodeMappings([owned, caps] as CFArray)
-    assert(decoded == [owned, caps])
+    check(decoded == [owned, caps])
 
     // Reject nil, empty, non-array, F20 conflicts, duplicates, invalid values, and non-string keys.
     do {
         try KeyboardMapping.verify(property: nil)
-        assertionFailure("Expected capsChanged error")
+        failCheck("Expected capsChanged error")
     } catch let error as NoCapsError {
         let message = error.errorDescription ?? ""
-        assert(message.contains("paused automatically") && !message.contains("Disable NoCaps"))
+        check(message.contains("paused automatically") && !message.contains("Disable NoCaps"))
     }
     expectMappingError { try KeyboardMapping.verify(property: [] as CFArray) }
     expectMappingError { try KeyboardMapping.verify(property: owned as CFDictionary) }
@@ -85,9 +102,9 @@ private func checkKeyboardMapping(in directory: URL) throws {
     let badCaps: [String: Any] = [src: KeyboardMapping.capsUsage, dst: KeyboardMapping.reservedUsage, "vendor": "bad"]
     do {
         try KeyboardMapping.verify(property: [owned, badCaps] as CFArray)
-        assertionFailure("Expected unreadable error")
+        failCheck("Expected unreadable error")
     } catch let error as NoCapsError {
-        assert(error.errorDescription?.contains("unreadable") == true)
+        check(error.errorDescription?.contains("unreadable") == true)
     }
     let badKey = NSMutableDictionary(dictionary: [dst: 2])
     badKey.setObject(NSNumber(value: 1), forKey: NSNumber(value: 42))
@@ -101,7 +118,7 @@ private func checkKeyboardMapping(in directory: URL) throws {
     utf16Owned.setObject(NSNumber(value: KeyboardMapping.reservedUsage), forKey: utf16Dst as NSString)
     try KeyboardMapping.verify(property: [utf16Owned] as CFArray)
     let decodedUTF16 = try KeyboardMapping.decodeMappings([utf16Owned] as CFArray)
-    assert(decodedUTF16 == [owned])
+    check(decodedUTF16 == [owned])
 
     // Write-ahead recovery journal: batched multi-keyboard fsync, pre-validation, failed-restore retention, and recovery.
     func fileInode(_ path: String) -> UInt64? {
@@ -121,7 +138,7 @@ private func checkKeyboardMapping(in directory: URL) throws {
             readProperty: { current[id]! as CFArray },
             writeMappings: { updated in
                 let ino = fileInode(journalURL.path)
-                assert(ino != nil)
+                check(ino != nil)
                 if updated.contains(where: { $0[dst] == KeyboardMapping.reservedUsage }) {
                     applyJournalInodes.append(ino!)
                 } else {
@@ -134,10 +151,10 @@ private func checkKeyboardMapping(in directory: URL) throws {
     }
     let mapping = KeyboardMapping(journalURL: journalURL, keyboards: { keyboards })
     let appliedCount = try mapping.apply()
-    assert(appliedCount == 3)
+    check(appliedCount == 3)
     // All three keyboards share a single batched write-ahead journal write before any HID mutation.
-    assert(applyJournalInodes.count == 3 && Set(applyJournalInodes).count == 1)
-    assert(
+    check(applyJournalInodes.count == 3 && Set(applyJournalInodes).count == 1)
+    check(
         current == [
             "first": [unrelated, owned], "second": [unrelated, owned], "third": [unrelated, owned],
         ])
@@ -148,14 +165,14 @@ private func checkKeyboardMapping(in directory: URL) throws {
     failSecondRestore = true
     do {
         try mapping.restore()
-        assertionFailure("Expected restore failure")
+        failCheck("Expected restore failure")
     } catch is SimulatedFailure {}
-    assert(
+    check(
         current["first"] == [unrelated, caps] && current["second"] == [unrelated, owned]
             && current["third"] == [unrelated])
-    assert(restoreJournalInodes == [inodeBeforeRestore, inodeBeforeRestore, inodeBeforeRestore])
+    check(restoreJournalInodes == [inodeBeforeRestore, inodeBeforeRestore, inodeBeforeRestore])
     let inodeAfterPartialRestore = fileInode(journalURL.path)
-    assert(inodeAfterPartialRestore != nil && inodeAfterPartialRestore != inodeBeforeRestore)
+    check(inodeAfterPartialRestore != nil && inodeAfterPartialRestore != inodeBeforeRestore)
 
     // Retry restores only the remaining keyboard using a fresh instance (verifying UInt64.max plist round-trip too).
     failSecondRestore = false
@@ -163,19 +180,19 @@ private func checkKeyboardMapping(in directory: URL) throws {
     restoreJournalInodes.removeAll()
     let freshRecovery = KeyboardMapping(journalURL: journalURL, keyboards: { keyboards })
     try freshRecovery.restore()
-    assert(restoreWriteIDs == ["second"] && restoreJournalInodes == [inodeAfterPartialRestore!])
-    assert(current == ["first": [unrelated, caps], "second": [unrelated], "third": [unrelated]])
-    assert(!FileManager.default.fileExists(atPath: journalURL.path))
+    check(restoreWriteIDs == ["second"] && restoreJournalInodes == [inodeAfterPartialRestore!])
+    check(current == ["first": [unrelated, caps], "second": [unrelated], "third": [unrelated]])
+    check(!FileManager.default.fileExists(atPath: journalURL.path))
 
     // UInt64.max original caps entry round-trips cleanly across a fresh process/instance recovery.
     current = ["first": [caps, unrelated]]
     let roundTripApply = KeyboardMapping(journalURL: journalURL, keyboards: { [keyboards[0]] })
     let roundTripCount = try roundTripApply.apply()
-    assert(roundTripCount == 1)
-    assert(current["first"] == [unrelated, owned])
+    check(roundTripCount == 1)
+    check(current["first"] == [unrelated, owned])
     let roundTripRestore = KeyboardMapping(journalURL: journalURL, keyboards: { [keyboards[0]] })
     try roundTripRestore.restore()
-    assert(current["first"] == [unrelated, caps] && !FileManager.default.fileExists(atPath: journalURL.path))
+    check(current["first"] == [unrelated, caps] && !FileManager.default.fileExists(atPath: journalURL.path))
 
     // Pre-validation rejects F20 conflicts across keyboards before writing journal or mutating earlier keyboards.
     var mutatedEarlier = false
@@ -186,11 +203,11 @@ private func checkKeyboardMapping(in directory: URL) throws {
         KeyboardMapping.Keyboard(
             id: "conflict",
             readProperty: { [[src: KeyboardMapping.reservedUsage, dst: 2]] as CFArray },
-            writeMappings: { _ in assertionFailure("Must not write conflicting keyboard") }),
+            writeMappings: { _ in failCheck("Must not write conflicting keyboard") }),
     ]
     let prevalidate = KeyboardMapping(journalURL: journalURL, keyboards: { conflictKeyboards })
     expectMappingError { _ = try prevalidate.apply() }
-    assert(!mutatedEarlier && !FileManager.default.fileExists(atPath: journalURL.path))
+    check(!mutatedEarlier && !FileManager.default.fileExists(atPath: journalURL.path))
 
     // Disconnected keyboard stays in journal on restore without redundant rewrites, and restores on reconnect.
     var detachedCurrent: [String: [KeyboardMapping.Entry]] = ["attached": [caps], "detached": [unrelated]]
@@ -204,17 +221,95 @@ private func checkKeyboardMapping(in directory: URL) throws {
         }
     }
     let dynamicCount = try dynamicMapping.apply()
-    assert(dynamicCount == 2)
+    check(dynamicCount == 2)
     attachedIDs = ["attached"]
     try dynamicMapping.restore()
-    assert(detachedCurrent["attached"] == [caps] && detachedCurrent["detached"] == [unrelated, owned])
+    check(detachedCurrent["attached"] == [caps] && detachedCurrent["detached"] == [unrelated, owned])
     let retainedInode = fileInode(journalURL.path)
-    assert(retainedInode != nil)
+    check(retainedInode != nil)
     try dynamicMapping.restore()
-    assert(fileInode(journalURL.path) == retainedInode)
+    check(fileInode(journalURL.path) == retainedInode)
     attachedIDs = ["attached", "detached"]
     try dynamicMapping.restore()
-    assert(detachedCurrent["detached"] == [unrelated] && !FileManager.default.fileExists(atPath: journalURL.path))
+    check(detachedCurrent["detached"] == [unrelated] && !FileManager.default.fileExists(atPath: journalURL.path))
+
+    // Vanished keyboard returning nil during verify() is dropped cleanly and schedules a refresh instead of throwing.
+    var verifyProps: [String: CFTypeRef?] = ["builtin": [unrelated] as CFArray, "external": [caps] as CFArray]
+    var liveVerifyIDs = ["builtin", "external"]
+    var listCalls = 0
+    var externalReads = 0
+    var topologyCallbacks: [Bool] = []
+    var failLiveQuery = false
+    let disconnectMapping = KeyboardMapping(journalURL: journalURL) {
+        listCalls += 1
+        if failLiveQuery { throw SimulatedFailure() }
+        return liveVerifyIDs.map { id in
+            KeyboardMapping.Keyboard(
+                id: id,
+                readProperty: {
+                    if id == "external" { externalReads += 1 }
+                    return verifyProps[id] ?? nil
+                },
+                writeMappings: { verifyProps[id] = $0 as CFArray })
+        }
+    }
+    disconnectMapping.onKeyboardsChanged = { topologyCallbacks.append($0) }
+    let initialApplied = try disconnectMapping.apply()
+    check(initialApplied == 2)
+    listCalls = 0
+    externalReads = 0
+    // External keyboard disconnects before IOHIDManager drains: its stale client returns nil and disappears from live list.
+    liveVerifyIDs = ["builtin"]
+    verifyProps["external"] = nil
+    try disconnectMapping.verify()
+    check(listCalls == 1 && externalReads == 1)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    check(topologyCallbacks == [false])
+    // Subsequent verify() no longer queries the dropped keyboard and still verifies the remaining attached keyboard.
+    try disconnectMapping.verify()
+    check(listCalls == 1 && externalReads == 1)
+    // Tampering with the still-attached keyboard (cleared to nil or empty) still throws capsChanged.
+    verifyProps["builtin"] = nil
+    do {
+        try disconnectMapping.verify()
+        failCheck("Expected capsChanged for still-attached keyboard returning nil")
+    } catch let error as NoCapsError {
+        check(error.errorDescription?.contains("Another app changed Caps Lock") == true)
+    }
+    verifyProps["builtin"] = [] as CFArray
+    expectMappingError { try disconnectMapping.verify() }
+    // Re-apply with both keyboards, then disconnect one while simultaneously tampering with the attached one.
+    verifyProps = ["builtin": [unrelated] as CFArray, "external": [caps] as CFArray]
+    liveVerifyIDs = ["builtin", "external"]
+    try disconnectMapping.restore()
+    let reapplied = try disconnectMapping.apply()
+    check(reapplied == 2)
+    topologyCallbacks.removeAll()
+    liveVerifyIDs = ["builtin"]
+    verifyProps["external"] = nil
+    verifyProps["builtin"] = [] as CFArray
+    expectMappingError { try disconnectMapping.verify() }
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    check(topologyCallbacks.isEmpty)
+    // Live-keyboard query failure during verify() propagates instead of falsely treating the keyboard as vanished.
+    verifyProps["builtin"] = [unrelated, owned] as CFArray
+    failLiveQuery = true
+    verifyProps["builtin"] = nil
+    do {
+        try disconnectMapping.verify()
+        failCheck("Expected live query failure")
+    } catch is SimulatedFailure {}
+    failLiveQuery = false
+    // Disconnecting the final remaining keyboard drops cleanly and requests press cancellation (topologyChanged == true).
+    liveVerifyIDs = []
+    verifyProps["builtin"] = nil
+    try disconnectMapping.verify()
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    check(topologyCallbacks == [true])
+    liveVerifyIDs = ["builtin", "external"]
+    verifyProps = ["builtin": [unrelated, owned] as CFArray, "external": [owned] as CFArray]
+    try disconnectMapping.restore()
+    check(!FileManager.default.fileExists(atPath: journalURL.path))
 
     // Stale boot-session journals are ignored and removed on restore.
     let staleFields: [String: Any] = [
@@ -225,12 +320,12 @@ private func checkKeyboardMapping(in directory: URL) throws {
     current["first"] = [unrelated, owned]
     let staleRecovery = KeyboardMapping(journalPath: journalURL.path, keyboards: { keyboards })
     try staleRecovery.restore()
-    assert(current["first"] == [unrelated, owned])
-    assert(!FileManager.default.fileExists(atPath: journalURL.path))
+    check(current["first"] == [unrelated, owned])
+    check(!FileManager.default.fileExists(atPath: journalURL.path))
 
     // Non-regular FIFO journals fail immediately without blocking on open().
     let fifoPath = directory.appendingPathComponent("journal.fifo").path
-    assert(mkfifo(fifoPath, 0o600) == 0)
+    check(mkfifo(fifoPath, 0o600) == 0)
     let fifoMapping = KeyboardMapping(journalPath: fifoPath, keyboards: { keyboards })
     expectMappingError { _ = try fifoMapping.apply() }
     expectMappingError { try fifoMapping.restore() }
@@ -242,7 +337,7 @@ private func checkKeyboardMapping(in directory: URL) throws {
         expectMappingError { _ = try corruptMapping.apply() }
         expectMappingError { try corruptMapping.restore() }
         let retained = try Data(contentsOf: journalURL)
-        assert(retained == corrupt)
+        check(retained == corrupt)
     }
     try FileManager.default.removeItem(at: journalURL)
 
@@ -252,12 +347,12 @@ private func checkKeyboardMapping(in directory: URL) throws {
     let blocked = KeyboardMapping(journalURL: blockedDir.appendingPathComponent("j.plist")) {
         [
             KeyboardMapping.Keyboard(
-                id: "b", readProperty: { [caps] as CFArray }, writeMappings: { _ in assertionFailure() })
+                id: "b", readProperty: { [caps] as CFArray }, writeMappings: { _ in failCheck() })
         ]
     }
     do {
         _ = try blocked.apply()
-        assertionFailure("Expected journal persistence failure")
+        failCheck("Expected journal persistence failure")
     } catch {}
 }
 

@@ -37,12 +37,18 @@ final class KeyboardMapping {
         var originalCaps: [String: [Entry]] = [:]
     }
 
+    private struct CachedKeyboard<Handle> {
+        let id: String
+        let handle: Handle
+    }
+
     private var client: IOHIDEventSystemClient?
     private var manager: IOHIDManager?
-    private var serviceClients: [IOHIDServiceClient] = []
-    private var mappingReaders: [() throws -> CFTypeRef?] = []
+    private var serviceClients: [CachedKeyboard<IOHIDServiceClient>] = []
+    private var mappingReaders: [CachedKeyboard<() throws -> CFTypeRef?>] = []
     private var serviceCheckTimer: CFRunLoopTimer?
     private var keyboardChangePending = false
+    private var pendingTopologyCancel = false
     var onKeyboardsChanged: ((Bool) -> Void)?
     private let journalPath: String
     private let listKeyboards: (() throws -> [Keyboard])?
@@ -88,14 +94,24 @@ final class KeyboardMapping {
             CFRunLoopTimerInvalidate(serviceCheckTimer)
             self.serviceCheckTimer = nil
         }
+        scheduleTopologyRefresh(cancelPress: true)
+    }
+
+    private func scheduleTopologyRefresh(cancelPress: Bool) {
+        guard onKeyboardsChanged != nil else { return }
+        if cancelPress { pendingTopologyCancel = true }
         guard !keyboardChangePending else { return }
         keyboardChangePending = true
         let mainRunLoop = CFRunLoopGetMain()
         CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
             guard let self else { return }
+            let shouldCancel = pendingTopologyCancel
             keyboardChangePending = false
-            onKeyboardsChanged?(true)
-            scheduleServiceCheck()
+            pendingTopologyCancel = false
+            onKeyboardsChanged?(shouldCancel)
+            if manager != nil {
+                scheduleServiceCheck()
+            }
         }
         CFRunLoopWakeUp(mainRunLoop)
     }
@@ -183,12 +199,77 @@ final class KeyboardMapping {
     }
 
     func verify() throws {
-        for service in serviceClients {
-            try Self.verify(property: IOHIDServiceClientCopyProperty(service, Self.propertyKey))
+        if !serviceClients.isEmpty {
+            let result = try verifyCached(
+                serviceClients,
+                read: { IOHIDServiceClientCopyProperty($0, Self.propertyKey) },
+                fetchLiveIDs: {
+                    do {
+                        return Set(try liveKeyboards().map(\.id))
+                    } catch {
+                        if client == nil { serviceClients = [] }
+                        throw error
+                    }
+                }
+            )
+            if !result.vanishedIDs.isEmpty {
+                serviceClients.removeAll { result.vanishedIDs.contains($0.id) }
+            }
+            if serviceClients.isEmpty { client = nil }
+            if let error = result.error { throw error }
+            if !result.vanishedIDs.isEmpty {
+                scheduleTopologyRefresh(cancelPress: serviceClients.isEmpty)
+            }
         }
-        for read in mappingReaders {
-            try Self.verify(property: read())
+        if !mappingReaders.isEmpty {
+            let result = try verifyCached(
+                mappingReaders,
+                read: { try $0() },
+                fetchLiveIDs: {
+                    guard let listKeyboards else { return [] }
+                    return Set(try listKeyboards().map(\.id))
+                }
+            )
+            if !result.vanishedIDs.isEmpty {
+                mappingReaders.removeAll { result.vanishedIDs.contains($0.id) }
+            }
+            if let error = result.error { throw error }
+            if !result.vanishedIDs.isEmpty {
+                scheduleTopologyRefresh(cancelPress: mappingReaders.isEmpty)
+            }
         }
+    }
+
+    private func verifyCached<Handle>(
+        _ cached: [CachedKeyboard<Handle>],
+        read: (Handle) throws -> CFTypeRef?,
+        fetchLiveIDs: () throws -> Set<String>
+    ) throws -> (vanishedIDs: Set<String>, error: Error?) {
+        var liveIDs: Set<String>?
+        var vanishedIDs: Set<String> = []
+        var verifiedError: Error?
+
+        for entry in cached {
+            do {
+                try Self.verify(property: read(entry.handle))
+            } catch {
+                let currentLiveIDs: Set<String>
+                if let known = liveIDs {
+                    currentLiveIDs = known
+                } else {
+                    let queried = try fetchLiveIDs()
+                    liveIDs = queried
+                    currentLiveIDs = queried
+                }
+                if currentLiveIDs.contains(entry.id) {
+                    verifiedError = error
+                    break
+                }
+                vanishedIDs.insert(entry.id)
+            }
+        }
+
+        return (vanishedIDs: vanishedIDs, error: verifiedError)
     }
 
     private struct PendingInstall {
@@ -239,7 +320,7 @@ final class KeyboardMapping {
                 try item.write(item.updated)
             }
             serviceClients = []
-            mappingReaders = keyboards.map(\.readProperty)
+            mappingReaders = keyboards.map { CachedKeyboard(id: $0.id, handle: $0.readProperty) }
             return keyboards.count
         }
         let keyboards = try liveKeyboards()
@@ -257,7 +338,7 @@ final class KeyboardMapping {
             try item.write(item.updated)
         }
         mappingReaders = []
-        serviceClients = keyboards.map(\.service)
+        serviceClients = keyboards.map { CachedKeyboard(id: $0.id, handle: $0.service) }
         if serviceClients.isEmpty { client = nil }
         return serviceClients.count
     }

@@ -5,7 +5,9 @@ import UniformTypeIdentifiers
 
 @main
 enum RenderIcons {
-    private static let windowsSizes = [16, 20, 24, 28, 32, 40, 48, 64, 128, 256]
+    private static let windowsAppSizes = [16, 20, 24, 28, 32, 40, 48, 64, 128, 256]
+    private static let windowsTraySizes = [16, 20, 24, 28, 32, 40, 48]
+    private static let icoPNGThreshold = 48
 
     static func main() throws {
         let args = Array(CommandLine.arguments.dropFirst())
@@ -68,14 +70,15 @@ enum RenderIcons {
     }
 
     private static func renderICO(paused: Bool) throws -> Data {
+        let sizes = paused ? windowsTraySizes : windowsAppSizes
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
         var frames: [(pixels: Int, payload: Data)] = []
-        frames.reserveCapacity(windowsSizes.count)
+        frames.reserveCapacity(sizes.count)
 
-        for pixels in windowsSizes {
+        for pixels in sizes {
             let payload: Data
-            if pixels >= 256 {
+            if pixels >= icoPNGThreshold {
                 payload = try renderPNG(pixels: pixels, paused: paused, colorSpace: colorSpace, bitmapInfo: bitmapInfo)
             } else {
                 payload = try renderDIB(pixels: pixels, paused: paused, colorSpace: colorSpace, bitmapInfo: bitmapInfo)

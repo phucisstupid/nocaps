@@ -2,34 +2,34 @@ import Foundation
 
 func checkKeyboardAccess() {
     for legacy in [(13, 0), (15, 8), (26, 7)] {
-        assert(KeyboardAccess.permissionModel(for: legacy) == .accessibility)
+        check(KeyboardAccess.permissionModel(for: legacy) == .accessibility)
     }
     for deviceControl in [(27, 0), (27, 1), (27, 2)] {
-        assert(KeyboardAccess.permissionModel(for: deviceControl) == .deviceControlAndDataAccess)
+        check(KeyboardAccess.permissionModel(for: deviceControl) == .deviceControlAndDataAccess)
     }
     for override in [(27, 3), (27, 4), (28, 0)] {
-        assert(KeyboardAccess.permissionModel(for: override) == .systemProtectionOverride)
+        check(KeyboardAccess.permissionModel(for: override) == .systemProtectionOverride)
     }
 
-    assert(KeyboardAccess.settingsPaneName(for: .accessibility) == "Accessibility")
-    assert(KeyboardAccess.settingsPaneName(for: .deviceControlAndDataAccess) == "Device Control and Data Access")
-    assert(KeyboardAccess.settingsPaneName(for: .systemProtectionOverride) == "System & App Protection Override")
+    check(KeyboardAccess.settingsPaneName(for: .accessibility) == "Accessibility")
+    check(KeyboardAccess.settingsPaneName(for: .deviceControlAndDataAccess) == "Device Control and Data Access")
+    check(KeyboardAccess.settingsPaneName(for: .systemProtectionOverride) == "System & App Protection Override")
 
-    assert(
+    check(
         KeyboardAccess.settingsURLString(for: .accessibility)
             == "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-    assert(
+    check(
         KeyboardAccess.settingsURLString(for: .deviceControlAndDataAccess)
             == "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-    assert(
+    check(
         KeyboardAccess.settingsURLString(for: .systemProtectionOverride)
             == "x-apple.systempreferences:com.apple.preference.security?Privacy")
 
-    assert(KeyboardAccess.tapDeniedErrorMessage(for: .accessibility).contains("Accessibility"))
-    assert(
+    check(KeyboardAccess.tapDeniedErrorMessage(for: .accessibility).contains("Accessibility"))
+    check(
         KeyboardAccess.tapDeniedErrorMessage(for: .deviceControlAndDataAccess)
             .contains("Device Control and Data Access"))
-    assert(
+    check(
         KeyboardAccess.tapDeniedErrorMessage(for: .systemProtectionOverride)
             .contains("System & App Protection Override"))
 
@@ -51,7 +51,7 @@ func checkKeyboardAccess() {
             anyAppAccessibilityTrust: anyApp,
             allAppsAccessibilityTrust: allApps
         )
-        assert(actual == expected && actual.isGranted == (expected == .granted))
+        check(actual == expected && actual.isGranted == (expected == .granted))
     }
 
     // Fallback without 27.3 target-bundle symbols and pre-27.3 models follow post-event access.
@@ -67,33 +67,33 @@ func checkKeyboardAccess() {
                     anyAppAccessibilityTrust: anyApp,
                     allAppsAccessibilityTrust: allApps
                 )
-                assert(actual == (postEvent ? .granted : .denied))
+                check(actual == (postEvent ? .granted : .denied))
             }
         }
     }
 
     for model in [KeyboardAccess.PermissionModel.accessibility, .deviceControlAndDataAccess] {
         for status in [KeyboardAccess.AccessStatus.denied, .limitedToSelectedApps, .granted] {
-            assert(KeyboardAccess.guidance(for: status, model: model) == nil)
+            check(KeyboardAccess.guidance(for: status, model: model) == nil)
         }
     }
-    assert(KeyboardAccess.guidance(for: .granted, model: .systemProtectionOverride) == nil)
+    check(KeyboardAccess.guidance(for: .granted, model: .systemProtectionOverride) == nil)
 
     let deniedGuidance = KeyboardAccess.guidance(for: .denied, model: .systemProtectionOverride)!
-    assert(deniedGuidance.message.contains("System & App Protection Override"))
-    assert(deniedGuidance.message.contains("Bypass System Protections"))
-    assert(deniedGuidance.message.contains("Choose Apps"))
-    assert(deniedGuidance.message.contains("+"))
+    check(deniedGuidance.message.contains("System & App Protection Override"))
+    check(deniedGuidance.message.contains("Bypass System Protections"))
+    check(deniedGuidance.message.contains("Choose Apps"))
+    check(deniedGuidance.message.contains("+"))
 
     let limitedGuidance = KeyboardAccess.guidance(for: .limitedToSelectedApps, model: .systemProtectionOverride)!
-    assert(limitedGuidance.message.contains("System & App Protection Override"))
-    assert(limitedGuidance.message.contains("Bypass System Protections"))
-    assert(limitedGuidance.message.contains("−"))
-    assert(limitedGuidance.message.contains("+"))
+    check(limitedGuidance.message.contains("System & App Protection Override"))
+    check(limitedGuidance.message.contains("Bypass System Protections"))
+    check(limitedGuidance.message.contains("−"))
+    check(limitedGuidance.message.contains("+"))
 
     if #available(macOS 27.3, *) {
-        assert(KeyboardAccess.currentPermissionModel == .systemProtectionOverride)
-        assert(KeyboardAccess.supportsAllApplicationsTrustCheck)
+        check(KeyboardAccess.currentPermissionModel == .systemProtectionOverride)
+        check(KeyboardAccess.supportsAllApplicationsTrustCheck)
         _ = KeyboardAccess.hasAllApplicationsTrust()
         _ = KeyboardAccess.checkStatus()
     }

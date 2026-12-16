@@ -45,6 +45,7 @@ final class KeyRemapper {
         | (CGEventMask(1) << CGEventType.otherMouseDragged.rawValue)
         | (CGEventMask(1) << CGEventType.scrollWheel.rawValue)
     private static let onConsoleKey: CFString = kCGSessionOnConsoleKey as CFString
+    private static let screenLockedKey: CFString = "CGSSessionScreenIsLocked" as CFString
     static let activeVerifyIntervalNanoseconds: UInt64 = 10_000_000_000
     private(set) var sessionIsActive = false
     private var accessRefreshPending = false
@@ -131,6 +132,27 @@ final class KeyRemapper {
             else { return false }
             let ref = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue()
             return CFGetTypeID(ref) == CFBooleanGetTypeID() && CFEqual(ref, kCFBooleanTrue)
+        }
+    }
+
+    static func isScreenLocked(_ session: CFDictionary? = CGSessionCopyCurrentDictionary()) -> Bool {
+        guard let session else { return false }
+        return withExtendedLifetime(session) {
+            guard
+                let raw = CFDictionaryGetValue(session, Unmanaged.passUnretained(Self.screenLockedKey).toOpaque())
+            else { return false }
+            let ref = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue()
+            let typeID = CFGetTypeID(ref)
+            if typeID == CFBooleanGetTypeID() {
+                return CFEqual(ref, kCFBooleanTrue)
+            }
+            if typeID == CFNumberGetTypeID() {
+                let number = Unmanaged<CFNumber>.fromOpaque(raw).takeUnretainedValue()
+                guard !CFNumberIsFloatType(number) else { return false }
+                var value: Int64 = 0
+                return CFNumberGetValue(number, .sInt64Type, &value) && value != 0
+            }
+            return false
         }
     }
 

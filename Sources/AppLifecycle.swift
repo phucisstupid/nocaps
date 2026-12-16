@@ -8,6 +8,7 @@ protocol AppLifecycleHost: AnyObject {
     var isRemapperKeyPressed: Bool { get }
 
     func isConsoleSession() -> Bool
+    func isScreenLocked() -> Bool
     func isSecureInputEnabled() -> Bool
     func checkAccessStatus() -> KeyboardAccess.AccessStatus
     func hasAllApplicationsTrust() -> Bool
@@ -162,6 +163,7 @@ final class AppLifecycle {
 
     @discardableResult
     func launch(preflightedStatus: () -> KeyboardAccess.AccessStatus? = { nil }) -> Bool {
+        screenLocked = host.isScreenLocked()
         do {
             try host.updateSession(isActive: host.isConsoleSession())
             try stopRemapping()
@@ -171,7 +173,7 @@ final class AppLifecycle {
         let resolvedStatus = preflightedStatus()
         if enabled {
             accessStatus = resolvedStatus ?? host.checkAccessStatus()
-            if host.sessionIsActive && !trusted {
+            if host.sessionIsActive && !screenLocked && !trusted {
                 return true
             }
             refresh()
@@ -317,7 +319,9 @@ final class AppLifecycle {
         let consoleSession = resuming && host.isConsoleSession()
         if event == .didBecomeActive, consoleSession {
             screenAsleep = false
-            screenLocked = false
+            screenLocked = host.isScreenLocked()
+        } else if event == .didWake, consoleSession, host.isScreenLocked() {
+            screenLocked = true
         }
         do {
             try host.updateSession(isActive: consoleSession)

@@ -4,6 +4,7 @@ private struct LifecycleFailure: Error {}
 
 private final class MockLifecycleHost: AppLifecycleHost {
     var consoleSession = true
+    var screenLocked = false
     var sessionIsActive = false
     var isRemapperRunning = false
     var hasRemapperEventTap = false
@@ -45,6 +46,7 @@ private final class MockLifecycleHost: AppLifecycleHost {
     var callOrder: [String] = []
 
     func isConsoleSession() -> Bool { consoleSession }
+    func isScreenLocked() -> Bool { screenLocked }
 
     func isSecureInputEnabled() -> Bool {
         secureInputCheckCount += 1
@@ -177,11 +179,11 @@ private func checkLaunchAndStatusDerivation() {
         host.callOrder.append("preflight")
         return .granted
     })
-    assert(!needsPermission)
-    assert(host.callOrder == ["updateSession:true", "stop", "preflight", "start"])
-    assert(host.checkAccessCount == 0 && lifecycle.trusted && lifecycle.hasKeyboard && !lifecycle.isPaused)
-    assert(lifecycle.safetyMode == .activeTrailing(step: 0) && lifecycle.safetyTimerArmed)
-    assert(
+    check(!needsPermission)
+    check(host.callOrder == ["updateSession:true", "stop", "preflight", "start"])
+    check(host.checkAccessCount == 0 && lifecycle.trusted && lifecycle.hasKeyboard && !lifecycle.isPaused)
+    check(lifecycle.safetyMode == .activeTrailing(step: 0) && lifecycle.safetyTimerArmed)
+    check(
         host.schedules == [
             AppLifecycle.TimerSchedule(
                 delay: AppLifecycle.activeCheckInterval,
@@ -189,7 +191,7 @@ private func checkLaunchAndStatusDerivation() {
                 mode: .activeTrailing(step: 0))
         ])
     let activeSnap = lifecycle.statusSnapshot
-    assert(
+    check(
         activeSnap.statusText == "active"
             && activeSnap.menuTitle == "NoCaps 2.2 — Active"
             && activeSnap.accessibilityDescription == "NoCaps 2.2 — Active"
@@ -202,9 +204,9 @@ private func checkLaunchAndStatusDerivation() {
     let noKbdHost = MockLifecycleHost()
     noKbdHost.startKeyboardCount = 0
     let noKbd = AppLifecycle(appTitle: "NoCaps 2.2", host: noKbdHost)
-    assert(!noKbd.launch(preflightedStatus: { .granted }))
-    assert(!noKbd.hasKeyboard && noKbd.safetyMode == .off && !noKbd.safetyTimerArmed)
-    assert(
+    check(!noKbd.launch(preflightedStatus: { .granted }))
+    check(!noKbd.hasKeyboard && noKbd.safetyMode == .off && !noKbd.safetyTimerArmed)
+    check(
         noKbd.statusSnapshot.statusText == "waiting for a keyboard"
             && noKbd.statusSnapshot.menuTitle == "NoCaps 2.2 — Waiting for a keyboard"
             && noKbd.statusSnapshot.accessibilityDescription == "NoCaps 2.2 — Waiting for a keyboard"
@@ -224,11 +226,11 @@ private func checkLaunchAndStatusDerivation() {
     ] {
         let permHost = MockLifecycleHost()
         let permLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: permHost)
-        assert(permLifecycle.launch(preflightedStatus: { status }))
-        assert(permHost.checkAccessCount == 0)
+        check(permLifecycle.launch(preflightedStatus: { status }))
+        check(permHost.checkAccessCount == 0)
         permLifecycle.refresh(checkPermission: false)
-        assert(permHost.checkAccessCount == 0)
-        assert(
+        check(permHost.checkAccessCount == 0)
+        check(
             permLifecycle.accessStatus == status
                 && permLifecycle.statusSnapshot.statusText == expectedText
                 && permLifecycle.statusSnapshot.menuTitle == expectedMenuTitle
@@ -242,17 +244,43 @@ private func checkLaunchAndStatusDerivation() {
     let bgHost = MockLifecycleHost()
     bgHost.consoleSession = false
     let bgLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: bgHost)
-    assert(!bgLifecycle.launch(preflightedStatus: { .denied }))
-    assert(!bgHost.sessionIsActive && bgLifecycle.cleanupPending && bgLifecycle.safetyMode == .off)
+    check(!bgLifecycle.launch(preflightedStatus: { .denied }))
+    check(!bgHost.sessionIsActive && bgLifecycle.cleanupPending && bgLifecycle.safetyMode == .off)
+
+    // Launch while screen is already locked restores any prior remap but never activates on the lock screen.
+    let lockedHost = MockLifecycleHost()
+    lockedHost.screenLocked = true
+    let lockedLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: lockedHost)
+    check(!lockedLifecycle.launch(preflightedStatus: { .granted }))
+    check(
+        lockedLifecycle.screenLocked && lockedLifecycle.isPaused && !lockedHost.isRemapperRunning
+            && lockedHost.startCount == 0 && lockedHost.stopCount == 1
+            && lockedLifecycle.safetyMode == .off && !lockedLifecycle.safetyTimerArmed
+            && lockedLifecycle.statusSnapshot.statusText == "paused while screen is locked"
+            && lockedLifecycle.statusSnapshot.appearsDisabled)
+    lockedHost.screenLocked = false
+    lockedLifecycle.handleScreenLockChanged(locked: false)
+    check(!lockedLifecycle.screenLocked && lockedHost.isRemapperRunning && lockedHost.startCount == 1)
+
+    // Launch while screen is already locked and untrusted must NOT pop a modal permission prompt behind the lock screen.
+    for status in [KeyboardAccess.AccessStatus.denied, .limitedToSelectedApps] {
+        let lockedUntrustedHost = MockLifecycleHost()
+        lockedUntrustedHost.screenLocked = true
+        let lockedUntrusted = AppLifecycle(appTitle: "NoCaps 2.2", host: lockedUntrustedHost)
+        check(!lockedUntrusted.launch(preflightedStatus: { status }))
+        check(
+            lockedUntrusted.screenLocked && lockedUntrusted.isPaused && !lockedUntrustedHost.isRemapperRunning
+                && lockedUntrustedHost.startCount == 0 && lockedUntrusted.safetyMode == .off)
+    }
 
     // Launch with initial stop failure disables with error tooltip and arms cleanupRetry(0).
     let failHost = MockLifecycleHost()
     failHost.stopError = NoCapsError("Could not read journal.")
     let failLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: failHost)
-    assert(!failLifecycle.launch(preflightedStatus: { .granted }))
-    assert(!failLifecycle.enabled && failLifecycle.cleanupPending)
-    assert(failLifecycle.safetyMode == .cleanupRetry(step: 0) && failLifecycle.safetyTimerArmed)
-    assert(
+    check(!failLifecycle.launch(preflightedStatus: { .granted }))
+    check(!failLifecycle.enabled && failLifecycle.cleanupPending)
+    check(failLifecycle.safetyMode == .cleanupRetry(step: 0) && failLifecycle.safetyTimerArmed)
+    check(
         failLifecycle.statusSnapshot.statusText == "paused — needs attention"
             && failLifecycle.statusSnapshot.menuTitle == "NoCaps 2.2 — Paused (needs attention)"
             && failLifecycle.statusSnapshot.accessibilityDescription == "NoCaps 2.2 — Paused (needs attention)"
@@ -264,13 +292,13 @@ private func checkLaunchAndStatusDerivation() {
 private func checkActiveTrailingAndDeepIdle() {
     let host = MockLifecycleHost()
     let lifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: host)
-    assert(!lifecycle.launch(preflightedStatus: { .granted }))
+    check(!lifecycle.launch(preflightedStatus: { .granted }))
     host.schedules.removeAll()
 
     // Recent input or pressed key keeps activeTrailing(step: 0) at 1s and verifies mapping if needed.
     host.recentInput = true
     lifecycle.handleSafetyTimerFired()
-    assert(
+    check(
         host.verifyIfNeededCount == 1
             && lifecycle.safetyMode == .activeTrailing(step: 0)
             && host.schedules.last
@@ -282,18 +310,18 @@ private func checkActiveTrailingAndDeepIdle() {
 
     host.isRemapperKeyPressed = true
     lifecycle.handleSafetyTimerFired()
-    assert(host.verifyIfNeededCount == 2 && lifecycle.safetyMode == .activeTrailing(step: 0))
+    check(host.verifyIfNeededCount == 2 && lifecycle.safetyMode == .activeTrailing(step: 0))
     host.isRemapperKeyPressed = false
 
     // Verify tightened trailing and Deep Idle Secure Input cadences.
-    assert(
+    check(
         AppLifecycle.trailingFinalDelay == 3
             && AppLifecycle.idleSecureInputInterval == 5
             && AppLifecycle.idleSecureInputTolerance == 1)
 
     // No input steps 0 -> 1 (2s) -> 2 (3s) -> Deep Idle (.idleSecureInput 5s ± 1s) + reclaimMemory().
     lifecycle.handleSafetyTimerFired()
-    assert(
+    check(
         host.checkTapCount == 1
             && lifecycle.safetyMode == .activeTrailing(step: 1)
             && host.schedules.last
@@ -306,13 +334,13 @@ private func checkActiveTrailingAndDeepIdle() {
     // Input mid-trailing resets cleanly back to step 0 (1s).
     host.recentInput = true
     lifecycle.handleSafetyTimerFired()
-    assert(host.verifyIfNeededCount == 3 && lifecycle.safetyMode == .activeTrailing(step: 0))
+    check(host.verifyIfNeededCount == 3 && lifecycle.safetyMode == .activeTrailing(step: 0))
 
     // Walk full trailing sequence 0 -> 1 -> 2 -> Deep Idle.
     lifecycle.handleSafetyTimerFired()
-    assert(lifecycle.safetyMode == .activeTrailing(step: 1))
+    check(lifecycle.safetyMode == .activeTrailing(step: 1))
     lifecycle.handleSafetyTimerFired()
-    assert(
+    check(
         lifecycle.safetyMode == .activeTrailing(step: 2)
             && host.schedules.last
                 == AppLifecycle.TimerSchedule(
@@ -321,7 +349,7 @@ private func checkActiveTrailingAndDeepIdle() {
                     mode: .activeTrailing(step: 2))
     )
     lifecycle.handleSafetyTimerFired()
-    assert(
+    check(
         host.verifyCount == 1 && host.enterIdleCount == 1 && host.isRemapperIdle && host.reclaimCount == 1
             && lifecycle.safetyMode == .idleSecureInput
             && host.schedules.last
@@ -334,7 +362,7 @@ private func checkActiveTrailingAndDeepIdle() {
     // Waking from Deep Idle transitions immediately back to activeTrailing(step: 0).
     host.isRemapperIdle = false
     lifecycle.handleWakeFromIdle()
-    assert(lifecycle.safetyMode == .activeTrailing(step: 0) && lifecycle.safetyTimerArmed)
+    check(lifecycle.safetyMode == .activeTrailing(step: 0) && lifecycle.safetyTimerArmed)
 
     // enterIdle() returning false skips reclaimMemory() and reschedules activeTrailing(step: 0).
     host.enterIdleReturns = false
@@ -342,7 +370,7 @@ private func checkActiveTrailingAndDeepIdle() {
     lifecycle.handleSafetyTimerFired()
     lifecycle.handleSafetyTimerFired()
     lifecycle.handleSafetyTimerFired()
-    assert(
+    check(
         !host.isRemapperIdle && host.reclaimCount == reclaimBefore
             && lifecycle.safetyMode == .activeTrailing(step: 0))
     host.enterIdleReturns = true
@@ -350,7 +378,7 @@ private func checkActiveTrailingAndDeepIdle() {
     // Event tap disabled at step 0 cancels safety timer.
     host.eventTapEnabled = false
     lifecycle.handleSafetyTimerFired()
-    assert(lifecycle.safetyMode == .off && !lifecycle.safetyTimerArmed)
+    check(lifecycle.safetyMode == .off && !lifecycle.safetyTimerArmed)
     host.eventTapEnabled = true
 
     // Mapping verification error during active input disables NoCaps with error and stops remapper.
@@ -358,19 +386,19 @@ private func checkActiveTrailingAndDeepIdle() {
     host.recentInput = true
     host.verifyIfNeededError = NoCapsError("Another app changed Caps Lock.")
     lifecycle.handleSafetyTimerFired()
-    assert(
+    check(
         !lifecycle.enabled && lifecycle.lastError == "Another app changed Caps Lock."
             && !host.isRemapperRunning && lifecycle.safetyMode == .off)
     host.verifyIfNeededError = nil
 
     // Downgrade to per-app access at trailing final step pauses and stops remapper.
-    assert(!lifecycle.toggleEnabled())
+    check(!lifecycle.toggleEnabled())
     lifecycle.handleSafetyTimerFired()
     lifecycle.handleSafetyTimerFired()
     host.allAppsTrust = false
     host.accessStatus = .limitedToSelectedApps
     lifecycle.handleSafetyTimerFired()
-    assert(
+    check(
         lifecycle.accessStatus == .limitedToSelectedApps && !host.isRemapperRunning
             && lifecycle.safetyMode == .off)
 }
@@ -378,13 +406,13 @@ private func checkActiveTrailingAndDeepIdle() {
 private func checkSecureInputBackoffAndExit() {
     let host = MockLifecycleHost()
     let lifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: host)
-    assert(!lifecycle.launch(preflightedStatus: { .granted }))
+    check(!lifecycle.launch(preflightedStatus: { .granted }))
     host.schedules.removeAll()
 
     // Secure Input detected during activeTrailing pauses remapper and arms secureInput(elapsed: 0).
     host.secureInputEnabled = true
     lifecycle.handleSafetyTimerFired()
-    assert(
+    check(
         lifecycle.secureInput && lifecycle.isPaused && !host.isRemapperRunning
             && lifecycle.statusSnapshot.statusText == "paused during secure input"
             && lifecycle.statusSnapshot.menuTitle == "NoCaps 2.2 — Paused during secure input"
@@ -400,7 +428,7 @@ private func checkSecureInputBackoffAndExit() {
     // 14 ticks stay at 1s (elapsed 1...14); 15th tick backs off to 5s (elapsed 15).
     for expectedElapsed in 1..<AppLifecycle.secureInputBackoffSeconds {
         lifecycle.handleSafetyTimerFired()
-        assert(
+        check(
             lifecycle.safetyMode == .secureInput(elapsed: expectedElapsed)
                 && host.schedules.last
                     == AppLifecycle.TimerSchedule(
@@ -410,7 +438,7 @@ private func checkSecureInputBackoffAndExit() {
         )
     }
     lifecycle.handleSafetyTimerFired()
-    assert(
+    check(
         lifecycle.safetyMode == .secureInput(elapsed: AppLifecycle.secureInputBackoffSeconds)
             && host.schedules.last
                 == AppLifecycle.TimerSchedule(
@@ -422,13 +450,13 @@ private func checkSecureInputBackoffAndExit() {
     // Refresh while armed in backoff does not reset elapsed back to 0.
     let scheduleCountBeforeRefresh = host.schedules.count
     lifecycle.refresh()
-    assert(
+    check(
         lifecycle.safetyMode == .secureInput(elapsed: AppLifecycle.secureInputBackoffSeconds)
             && host.schedules.count == scheduleCountBeforeRefresh)
 
     // Subsequent backoff ticks remain capped at 5s.
     lifecycle.handleSafetyTimerFired()
-    assert(
+    check(
         lifecycle.safetyMode == .secureInput(elapsed: AppLifecycle.secureInputBackoffSeconds)
             && host.schedules.last?.delay == AppLifecycle.backoffCheckInterval)
 
@@ -436,7 +464,7 @@ private func checkSecureInputBackoffAndExit() {
     host.secureInputEnabled = false
     let accessChecksBefore = host.checkAccessCount
     lifecycle.handleSafetyTimerFired()
-    assert(
+    check(
         !lifecycle.secureInput && host.isRemapperRunning && host.checkAccessCount == accessChecksBefore + 1
             && lifecycle.safetyMode == .activeTrailing(step: 0))
 }
@@ -444,13 +472,13 @@ private func checkSecureInputBackoffAndExit() {
 private func checkCleanupRetryBackoffAndRecovery() {
     let host = MockLifecycleHost()
     let lifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: host)
-    assert(!lifecycle.launch(preflightedStatus: { .granted }))
+    check(!lifecycle.launch(preflightedStatus: { .granted }))
     host.schedules.removeAll()
 
     // Failing stop on disable triggers cleanupRetry: 3 fast 1s retries (steps 0, 1, 2), then 5s backoff (step 3+).
     host.stopError = NoCapsError("Transient IOKit error")
-    assert(!lifecycle.toggleEnabled())
-    assert(
+    check(!lifecycle.toggleEnabled())
+    check(
         !lifecycle.enabled && lifecycle.cleanupPending
             && lifecycle.safetyMode == .cleanupRetry(step: 0)
             && host.schedules.last
@@ -462,7 +490,7 @@ private func checkCleanupRetryBackoffAndRecovery() {
 
     for expectedStep in 1..<AppLifecycle.cleanupFastRetries {
         lifecycle.handleSafetyTimerFired()
-        assert(
+        check(
             lifecycle.cleanupPending && lifecycle.safetyMode == .cleanupRetry(step: expectedStep)
                 && host.schedules.last
                     == AppLifecycle.TimerSchedule(
@@ -475,7 +503,7 @@ private func checkCleanupRetryBackoffAndRecovery() {
     // Step 3 switches to 5s backoff and stays capped there on subsequent failures.
     for _ in 0..<2 {
         lifecycle.handleSafetyTimerFired()
-        assert(
+        check(
             lifecycle.cleanupPending
                 && lifecycle.safetyMode == .cleanupRetry(step: AppLifecycle.cleanupFastRetries)
                 && host.schedules.last
@@ -488,9 +516,9 @@ private func checkCleanupRetryBackoffAndRecovery() {
 
     // Session resignation cancels retry timer while preserving cleanupPending; activation restarts fast retries.
     lifecycle.handleSessionChanged(.didResignActive)
-    assert(!host.sessionIsActive && lifecycle.cleanupPending && lifecycle.safetyMode == .off)
+    check(!host.sessionIsActive && lifecycle.cleanupPending && lifecycle.safetyMode == .off)
     lifecycle.handleSessionChanged(.didBecomeActive)
-    assert(
+    check(
         host.sessionIsActive && lifecycle.cleanupPending
             && lifecycle.safetyMode == .cleanupRetry(step: 0)
             && host.schedules.last?.delay == AppLifecycle.activeCheckInterval)
@@ -498,23 +526,23 @@ private func checkCleanupRetryBackoffAndRecovery() {
     // Once stop succeeds, cleanupPending clears and safety timer cancels cleanly.
     host.stopError = nil
     lifecycle.handleSafetyTimerFired()
-    assert(!lifecycle.cleanupPending && lifecycle.safetyMode == .off && !lifecycle.safetyTimerArmed)
+    check(!lifecycle.cleanupPending && lifecycle.safetyMode == .off && !lifecycle.safetyTimerArmed)
 }
 
 private func checkIdleMouseProbeAndIdleSecureInput() {
     let host = MockLifecycleHost()
     let lifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: host)
-    assert(!lifecycle.launch(preflightedStatus: { .granted }))
+    check(!lifecycle.launch(preflightedStatus: { .granted }))
     // Enter Deep Idle.
     lifecycle.handleSafetyTimerFired()
     lifecycle.handleSafetyTimerFired()
     lifecycle.handleSafetyTimerFired()
-    assert(host.isRemapperIdle && lifecycle.safetyMode == .idleSecureInput)
+    check(host.isRemapperIdle && lifecycle.safetyMode == .idleSecureInput)
     host.schedules.removeAll()
 
     // Mouse click during Deep Idle runs 2-step probe (0.25s, 2.75s), rearms mouse tap, returns to idleSecureInput.
     lifecycle.handleIdleMouseWake()
-    assert(
+    check(
         lifecycle.safetyMode == .idleMouseProbe(step: 0)
             && host.schedules.last
                 == AppLifecycle.TimerSchedule(
@@ -526,10 +554,10 @@ private func checkIdleMouseProbeAndIdleSecureInput() {
     // updateSafetyTimer() while armed in idleMouseProbe preserves the probe without overwriting it.
     let countBeforeUpdate = host.schedules.count
     lifecycle.updateSafetyTimer()
-    assert(lifecycle.safetyMode == .idleMouseProbe(step: 0) && host.schedules.count == countBeforeUpdate)
+    check(lifecycle.safetyMode == .idleMouseProbe(step: 0) && host.schedules.count == countBeforeUpdate)
 
     lifecycle.handleSafetyTimerFired()
-    assert(
+    check(
         lifecycle.safetyMode == .idleMouseProbe(step: 1)
             && host.schedules.last
                 == AppLifecycle.TimerSchedule(
@@ -539,7 +567,7 @@ private func checkIdleMouseProbeAndIdleSecureInput() {
     )
 
     lifecycle.handleSafetyTimerFired()
-    assert(
+    check(
         host.rearmIdleMouseTapCount == 1
             && lifecycle.safetyMode == .idleSecureInput
             && host.schedules.last
@@ -552,17 +580,17 @@ private func checkIdleMouseProbeAndIdleSecureInput() {
     // Healthy idleSecureInput tick checks trust, secure input, tap health, and reschedules 5s ± 1s.
     let tapChecksBefore = host.checkTapCount
     lifecycle.handleSafetyTimerFired()
-    assert(
+    check(
         host.checkTapCount == tapChecksBefore + 1
             && lifecycle.safetyMode == .idleSecureInput
             && host.schedules.last?.delay == AppLifecycle.idleSecureInputInterval)
 
     // Secure Input detected during idleMouseProbe pauses immediately without rearming mouse tap.
     lifecycle.handleIdleMouseWake()
-    assert(lifecycle.safetyMode == .idleMouseProbe(step: 0))
+    check(lifecycle.safetyMode == .idleMouseProbe(step: 0))
     host.secureInputEnabled = true
     lifecycle.handleSafetyTimerFired()
-    assert(
+    check(
         lifecycle.secureInput && !host.isRemapperRunning
             && host.rearmIdleMouseTapCount == 1
             && lifecycle.safetyMode == .secureInput(elapsed: 0))
@@ -573,10 +601,10 @@ private func checkIdleMouseProbeAndIdleSecureInput() {
     lifecycle.handleSafetyTimerFired()
     lifecycle.handleSafetyTimerFired()
     lifecycle.handleSafetyTimerFired()
-    assert(host.isRemapperIdle && lifecycle.safetyMode == .idleSecureInput)
+    check(host.isRemapperIdle && lifecycle.safetyMode == .idleSecureInput)
     host.secureInputEnabled = true
     lifecycle.handleSafetyTimerFired()
-    assert(lifecycle.secureInput && lifecycle.safetyMode == .secureInput(elapsed: 0))
+    check(lifecycle.secureInput && lifecycle.safetyMode == .secureInput(elapsed: 0))
 
     // Immediate Secure Input on handleIdleMouseWake pauses right away without scheduling probe.
     host.secureInputEnabled = false
@@ -584,10 +612,10 @@ private func checkIdleMouseProbeAndIdleSecureInput() {
     lifecycle.handleSafetyTimerFired()
     lifecycle.handleSafetyTimerFired()
     lifecycle.handleSafetyTimerFired()
-    assert(host.isRemapperIdle)
+    check(host.isRemapperIdle)
     host.secureInputEnabled = true
     lifecycle.handleIdleMouseWake()
-    assert(lifecycle.secureInput && lifecycle.safetyMode == .secureInput(elapsed: 0))
+    check(lifecycle.secureInput && lifecycle.safetyMode == .secureInput(elapsed: 0))
 
     // Idle mouse probe final step checks trust and tap health before rearming.
     host.secureInputEnabled = false
@@ -595,161 +623,180 @@ private func checkIdleMouseProbeAndIdleSecureInput() {
     lifecycle.handleSafetyTimerFired()
     lifecycle.handleSafetyTimerFired()
     lifecycle.handleSafetyTimerFired()
-    assert(host.isRemapperIdle)
+    check(host.isRemapperIdle)
     lifecycle.handleIdleMouseWake()
     lifecycle.handleSafetyTimerFired()
-    assert(lifecycle.safetyMode == .idleMouseProbe(step: 1))
+    check(lifecycle.safetyMode == .idleMouseProbe(step: 1))
     host.eventTapEnabled = false
     let rearmsBeforeTapFail = host.rearmIdleMouseTapCount
     lifecycle.handleSafetyTimerFired()
-    assert(lifecycle.safetyMode == .off && host.rearmIdleMouseTapCount == rearmsBeforeTapFail)
+    check(lifecycle.safetyMode == .off && host.rearmIdleMouseTapCount == rearmsBeforeTapFail)
     host.eventTapEnabled = true
 
     // Idle mouse wake while not idle delegates to updateSafetyTimer without arming mouse probe.
     host.isRemapperIdle = false
     lifecycle.handleIdleMouseWake()
-    assert(lifecycle.safetyMode == .activeTrailing(step: 0))
+    check(lifecycle.safetyMode == .activeTrailing(step: 0))
 
     // idleSecureInput cancels timer when event tap is disabled and pauses on trust downgrade.
     lifecycle.handleSafetyTimerFired()
     lifecycle.handleSafetyTimerFired()
     lifecycle.handleSafetyTimerFired()
-    assert(host.isRemapperIdle && lifecycle.safetyMode == .idleSecureInput)
+    check(host.isRemapperIdle && lifecycle.safetyMode == .idleSecureInput)
     host.eventTapEnabled = false
     lifecycle.handleSafetyTimerFired()
-    assert(lifecycle.safetyMode == .off && !lifecycle.safetyTimerArmed)
+    check(lifecycle.safetyMode == .off && !lifecycle.safetyTimerArmed)
     host.eventTapEnabled = true
     lifecycle.updateSafetyTimer()
-    assert(lifecycle.safetyMode == .idleSecureInput)
+    check(lifecycle.safetyMode == .idleSecureInput)
     host.allAppsTrust = false
     host.accessStatus = .limitedToSelectedApps
     lifecycle.handleSafetyTimerFired()
-    assert(lifecycle.accessStatus == .limitedToSelectedApps && !host.isRemapperRunning && lifecycle.safetyMode == .off)
+    check(lifecycle.accessStatus == .limitedToSelectedApps && !host.isRemapperRunning && lifecycle.safetyMode == .off)
 }
 
 private func checkApplicationActivatedAndPausedGuards() {
     let host = MockLifecycleHost()
     let lifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: host)
-    assert(!lifecycle.launch(preflightedStatus: { .granted }))
+    check(!lifecycle.launch(preflightedStatus: { .granted }))
 
     // Active app activation verifies mapping without disturbing activeTrailing.
     let verifiesBefore = host.verifyCount
     lifecycle.handleApplicationActivated()
-    assert(host.verifyCount == verifiesBefore + 1 && lifecycle.safetyMode == .activeTrailing(step: 0))
+    check(host.verifyCount == verifiesBefore + 1 && lifecycle.safetyMode == .activeTrailing(step: 0))
 
     // Idle app activation disables idleMouseTap once and starts idleMouseProbe(0); second activation skips disable.
     lifecycle.handleSafetyTimerFired()
     lifecycle.handleSafetyTimerFired()
     lifecycle.handleSafetyTimerFired()
-    assert(host.isRemapperIdle)
+    check(host.isRemapperIdle)
     lifecycle.handleApplicationActivated()
-    assert(host.disableIdleMouseTapCount == 1 && lifecycle.safetyMode == .idleMouseProbe(step: 0))
+    check(host.disableIdleMouseTapCount == 1 && lifecycle.safetyMode == .idleMouseProbe(step: 0))
     lifecycle.handleApplicationActivated()
-    assert(host.disableIdleMouseTapCount == 1 && lifecycle.safetyMode == .idleMouseProbe(step: 0))
+    check(host.disableIdleMouseTapCount == 1 && lifecycle.safetyMode == .idleMouseProbe(step: 0))
 
     // App activation while paused for Secure Input resumes immediately when Secure Input ends.
     host.secureInputEnabled = true
     lifecycle.handleApplicationActivated()
-    assert(lifecycle.secureInput && !host.isRemapperRunning && lifecycle.safetyMode == .secureInput(elapsed: 0))
+    check(lifecycle.secureInput && !host.isRemapperRunning && lifecycle.safetyMode == .secureInput(elapsed: 0))
     host.secureInputEnabled = false
     lifecycle.handleApplicationActivated()
-    assert(!lifecycle.secureInput && host.isRemapperRunning && lifecycle.safetyMode == .activeTrailing(step: 0))
+    check(!lifecycle.secureInput && host.isRemapperRunning && lifecycle.safetyMode == .activeTrailing(step: 0))
 
     // Regression: when user paused NoCaps during Secure Input, app activation does zero secure-input/TCC checks.
     host.secureInputEnabled = true
     lifecycle.refresh()
-    assert(lifecycle.secureInput)
-    assert(!lifecycle.toggleEnabled())
-    assert(!lifecycle.enabled)
+    check(lifecycle.secureInput)
+    check(!lifecycle.toggleEnabled())
+    check(!lifecycle.enabled)
     let secureChecksBefore = host.secureInputCheckCount
     let accessChecksBefore = host.checkAccessCount
     host.secureInputEnabled = false
     lifecycle.handleApplicationActivated()
-    assert(
+    check(
         host.secureInputCheckCount == secureChecksBefore && host.checkAccessCount == accessChecksBefore
             && !host.isRemapperRunning)
 
     // Mapping verify failure on app activation disables with error; verify returning false cancels timer.
-    assert(!lifecycle.toggleEnabled())
-    assert(host.isRemapperRunning)
+    check(!lifecycle.toggleEnabled())
+    check(host.isRemapperRunning)
     host.verifyReturns = false
     lifecycle.handleApplicationActivated()
-    assert(lifecycle.safetyMode == .off && !lifecycle.safetyTimerArmed)
+    check(lifecycle.safetyMode == .off && !lifecycle.safetyTimerArmed)
     host.verifyReturns = true
     lifecycle.refresh(keyboardsChanged: true)
     host.verifyError = NoCapsError("Mapping tampered")
     lifecycle.handleApplicationActivated()
-    assert(!lifecycle.enabled && lifecycle.lastError == "Mapping tampered" && !host.isRemapperRunning)
+    check(!lifecycle.enabled && lifecycle.lastError == "Mapping tampered" && !host.isRemapperRunning)
 }
 
 private func checkScreenSleepSessionAndMenu() {
     let host = MockLifecycleHost()
     let lifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: host)
-    assert(!lifecycle.launch(preflightedStatus: { .granted }))
+    check(!lifecycle.launch(preflightedStatus: { .granted }))
 
     // Screen sleep pauses remapper and cancels timer; didWake (dark wake) preserves screenAsleep.
     lifecycle.handleScreenSleepChanged(sleeping: true)
-    assert(
+    check(
         lifecycle.screenAsleep && !host.isRemapperRunning && lifecycle.safetyMode == .off
             && lifecycle.statusSnapshot.statusText == "paused while session is inactive"
             && lifecycle.statusSnapshot.menuTitle == "NoCaps 2.2 — Paused while session is inactive"
             && lifecycle.statusSnapshot.accessibilityDescription == "NoCaps 2.2 — Paused while session is inactive")
     lifecycle.handleSessionChanged(.willSleep)
-    assert(!host.sessionIsActive && lifecycle.screenAsleep)
+    check(!host.sessionIsActive && lifecycle.screenAsleep)
     lifecycle.handleSessionChanged(.didWake)
-    assert(host.sessionIsActive && lifecycle.screenAsleep && !host.isRemapperRunning)
+    check(host.sessionIsActive && lifecycle.screenAsleep && !host.isRemapperRunning)
 
     // Screen wake resumes remapping and checks permissions.
     let accessBefore = host.checkAccessCount
     lifecycle.handleScreenSleepChanged(sleeping: false)
-    assert(
+    check(
         !lifecycle.screenAsleep && host.isRemapperRunning && host.checkAccessCount == accessBefore + 1
             && lifecycle.safetyMode == .activeTrailing(step: 0))
 
     // Lock Screen restores Caps Lock immediately before display sleep and stays paused across display wake & dark wake.
     lifecycle.handleScreenLockChanged(locked: true)
-    assert(
+    check(
         lifecycle.screenLocked && lifecycle.isPaused && !host.isRemapperRunning && lifecycle.safetyMode == .off
             && lifecycle.statusSnapshot.statusText == "paused while screen is locked"
             && lifecycle.statusSnapshot.menuTitle == "NoCaps 2.2 — Paused while screen is locked"
             && lifecycle.statusSnapshot.accessibilityDescription == "NoCaps 2.2 — Paused while screen is locked")
     let checksWhileLocked = host.secureInputCheckCount
     lifecycle.handleApplicationActivated()
-    assert(host.secureInputCheckCount == checksWhileLocked && !host.isRemapperRunning)
+    check(host.secureInputCheckCount == checksWhileLocked && !host.isRemapperRunning)
     lifecycle.handleScreenSleepChanged(sleeping: true)
     lifecycle.handleScreenSleepChanged(sleeping: false)
-    assert(lifecycle.screenLocked && !lifecycle.screenAsleep && !host.isRemapperRunning)
+    check(lifecycle.screenLocked && !lifecycle.screenAsleep && !host.isRemapperRunning)
     lifecycle.handleSessionChanged(.willSleep)
     lifecycle.handleSessionChanged(.didWake)
-    assert(host.sessionIsActive && lifecycle.screenLocked && !host.isRemapperRunning)
+    check(host.sessionIsActive && lifecycle.screenLocked && !host.isRemapperRunning)
     let accessBeforeUnlock = host.checkAccessCount
     lifecycle.handleScreenLockChanged(locked: false)
-    assert(
+    check(
         !lifecycle.screenLocked && host.isRemapperRunning && host.checkAccessCount == accessBeforeUnlock + 1
             && lifecycle.safetyMode == .activeTrailing(step: 0))
 
-    // didBecomeActive on console clears screenAsleep and screenLocked and resumes; off-console leaves them untouched.
+    // didBecomeActive on console preserves screenLocked when activating into a locked session, and resumes when unlocked.
     lifecycle.handleScreenSleepChanged(sleeping: true)
     lifecycle.handleScreenLockChanged(locked: true)
     lifecycle.handleSessionChanged(.didResignActive)
     host.consoleSession = false
     lifecycle.handleSessionChanged(.didBecomeActive)
-    assert(!host.sessionIsActive && lifecycle.screenAsleep && lifecycle.screenLocked)
+    check(!host.sessionIsActive && lifecycle.screenAsleep && lifecycle.screenLocked)
     host.consoleSession = true
+    host.screenLocked = true
     lifecycle.handleSessionChanged(.didBecomeActive)
-    assert(host.sessionIsActive && !lifecycle.screenAsleep && !lifecycle.screenLocked && host.isRemapperRunning)
+    check(
+        host.sessionIsActive && !lifecycle.screenAsleep && lifecycle.screenLocked && !host.isRemapperRunning
+            && lifecycle.safetyMode == .off
+            && lifecycle.statusSnapshot.statusText == "paused while screen is locked")
+    host.screenLocked = false
+    lifecycle.handleSessionChanged(.didBecomeActive)
+    check(host.sessionIsActive && !lifecycle.screenAsleep && !lifecycle.screenLocked && host.isRemapperRunning)
+
+    // didWake on console while screen is locked records screenLocked even without a prior screenIsLocked notification.
+    lifecycle.handleScreenSleepChanged(sleeping: true)
+    lifecycle.handleSessionChanged(.willSleep)
+    host.screenLocked = true
+    lifecycle.handleSessionChanged(.didWake)
+    check(host.sessionIsActive && lifecycle.screenAsleep && lifecycle.screenLocked && !host.isRemapperRunning)
+    lifecycle.handleScreenSleepChanged(sleeping: false)
+    check(!lifecycle.screenAsleep && lifecycle.screenLocked && !host.isRemapperRunning)
+    host.screenLocked = false
+    lifecycle.handleScreenLockChanged(locked: false)
+    check(!lifecycle.screenLocked && host.isRemapperRunning)
 
     // Menu opening clears screenAsleep and screenLocked and performs a full permission + keyboard refresh.
     lifecycle.handleScreenSleepChanged(sleeping: true)
     lifecycle.handleScreenLockChanged(locked: true)
-    assert(lifecycle.screenAsleep && lifecycle.screenLocked && !host.isRemapperRunning)
+    check(lifecycle.screenAsleep && lifecycle.screenLocked && !host.isRemapperRunning)
     lifecycle.handleMenuWillOpen()
-    assert(!lifecycle.screenAsleep && !lifecycle.screenLocked && host.isRemapperRunning)
+    check(!lifecycle.screenAsleep && !lifecycle.screenLocked && host.isRemapperRunning)
 
     // Session resign failure sets cleanupPending and disables with error.
     host.updateSessionError = NoCapsError("Restore blocked during sleep")
     lifecycle.handleSessionChanged(.willSleep)
-    assert(
+    check(
         !host.sessionIsActive && !lifecycle.enabled && lifecycle.cleanupPending
             && lifecycle.lastError == "Restore blocked during sleep"
             && lifecycle.safetyMode == .off)
@@ -758,69 +805,69 @@ private func checkScreenSleepSessionAndMenu() {
 private func checkToggleSuspendedTapAndTerminate() {
     let host = MockLifecycleHost()
     let lifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: host)
-    assert(!lifecycle.launch(preflightedStatus: { .granted }))
+    check(!lifecycle.launch(preflightedStatus: { .granted }))
 
     // Suspended event tap (isRemapperRunning == false, hasRemapperEventTap == true):
     // 1. Pausing still invokes stopRemapper() to restore Caps Lock and tear down the tap.
     host.isRemapperRunning = false
     host.hasRemapperEventTap = true
     let stopsBefore = host.stopCount
-    assert(!lifecycle.toggleEnabled())
-    assert(host.stopCount == stopsBefore + 1 && !host.hasRemapperEventTap && !lifecycle.enabled)
-    assert(
+    check(!lifecycle.toggleEnabled())
+    check(host.stopCount == stopsBefore + 1 && !host.hasRemapperEventTap && !lifecycle.enabled)
+    check(
         lifecycle.statusSnapshot.statusText == "paused"
             && lifecycle.statusSnapshot.menuTitle == "NoCaps 2.2 — Paused"
             && lifecycle.statusSnapshot.accessibilityDescription == "NoCaps 2.2 — Paused"
             && lifecycle.statusSnapshot.toolTip == "NoCaps 2.2 — paused")
 
     // 2. Resuming with keyboardsChanged == false restarts a suspended tap.
-    assert(!lifecycle.toggleEnabled())
-    assert(host.isRemapperRunning)
+    check(!lifecycle.toggleEnabled())
+    check(host.isRemapperRunning)
     host.isRemapperRunning = false
     host.hasRemapperEventTap = true
     let startsBefore = host.startCount
     lifecycle.refresh(keyboardsChanged: false)
-    assert(host.startCount == startsBefore + 1 && host.isRemapperRunning)
+    check(host.startCount == startsBefore + 1 && host.isRemapperRunning)
 
     // Toggle on when untrusted requests permission flow; applyAccessStatus activates once granted.
-    assert(!lifecycle.toggleEnabled())
+    check(!lifecycle.toggleEnabled())
     host.accessStatus = .denied
-    assert(lifecycle.toggleEnabled())
-    assert(lifecycle.enabled && !lifecycle.trusted)
+    check(lifecycle.toggleEnabled())
+    check(lifecycle.enabled && !lifecycle.trusted)
     host.accessStatus = .granted
     lifecycle.applyAccessStatus(.granted)
-    assert(lifecycle.trusted && host.isRemapperRunning)
+    check(lifecycle.trusted && host.isRemapperRunning)
 
     // Input suspended with nil restarts when trusted, pauses when permission was revoked; error disables.
     let startsBeforeSuspend = host.startCount
     lifecycle.handleInputSuspended(error: nil)
-    assert(host.startCount == startsBeforeSuspend + 1 && host.isRemapperRunning)
+    check(host.startCount == startsBeforeSuspend + 1 && host.isRemapperRunning)
     host.accessStatus = .denied
     lifecycle.handleInputSuspended(error: nil)
-    assert(!lifecycle.trusted && !host.isRemapperRunning && lifecycle.safetyMode == .off)
+    check(!lifecycle.trusted && !host.isRemapperRunning && lifecycle.safetyMode == .off)
     host.accessStatus = .granted
     lifecycle.refresh(checkPermission: true)
-    assert(lifecycle.trusted && host.isRemapperRunning)
+    check(lifecycle.trusted && host.isRemapperRunning)
     lifecycle.handleInputSuspended(error: NoCapsError("Caps Lock modified externally"))
-    assert(!lifecycle.enabled && lifecycle.lastError == "Caps Lock modified externally" && !host.isRemapperRunning)
+    check(!lifecycle.enabled && lifecycle.lastError == "Caps Lock modified externally" && !host.isRemapperRunning)
 
     // Firing safety timer when mode is .off cancels cleanly without changing state.
     let cancelsBeforeOffFire = host.cancelCount
     lifecycle.handleSafetyTimerFired()
-    assert(lifecycle.safetyMode == .off && host.cancelCount == cancelsBeforeOffFire + 1)
+    check(lifecycle.safetyMode == .off && host.cancelCount == cancelsBeforeOffFire + 1)
 
     // Timer creation failure leaves safetyMode == .off cleanly.
     host.scheduleTimerReturns = false
-    assert(!lifecycle.toggleEnabled())
-    assert(lifecycle.safetyMode == .off && !lifecycle.safetyTimerArmed)
+    check(!lifecycle.toggleEnabled())
+    check(lifecycle.safetyMode == .off && !lifecycle.safetyTimerArmed)
     host.scheduleTimerReturns = true
     lifecycle.updateSafetyTimer()
-    assert(lifecycle.safetyMode == .activeTrailing(step: 0) && lifecycle.safetyTimerArmed)
+    check(lifecycle.safetyMode == .activeTrailing(step: 0) && lifecycle.safetyTimerArmed)
 
     // Terminate failure returns guidance message, cancels termination, and schedules cleanupRetry(0).
     host.stopError = LifecycleFailure()
     let failMessage = lifecycle.handleTerminate()
-    assert(
+    check(
         failMessage != nil
             && failMessage!.contains("Caps Lock could not be restored.")
             && lifecycle.cleanupPending
@@ -829,17 +876,17 @@ private func checkToggleSuspendedTapAndTerminate() {
     // Terminate success stops remapper, cancels timer, and returns nil.
     host.stopError = nil
     let cancelBefore = host.cancelCount
-    assert(lifecycle.handleTerminate() == nil)
-    assert(!lifecycle.cleanupPending && lifecycle.safetyMode == .off && host.cancelCount > cancelBefore)
+    check(lifecycle.handleTerminate() == nil)
+    check(!lifecycle.cleanupPending && lifecycle.safetyMode == .off && host.cancelCount > cancelBefore)
 
     // Signal termination stops remapper cleanly and cancels safety timer without hanging.
     let sigHost = MockLifecycleHost()
     let sigLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: sigHost)
-    assert(!sigLifecycle.launch(preflightedStatus: { .granted }))
-    assert(sigHost.isRemapperRunning && sigLifecycle.safetyTimerArmed)
+    check(!sigLifecycle.launch(preflightedStatus: { .granted }))
+    check(sigHost.isRemapperRunning && sigLifecycle.safetyTimerArmed)
     let sigCancelBefore = sigHost.cancelCount
-    assert(sigLifecycle.handleSignalTerminate())
-    assert(
+    check(sigLifecycle.handleSignalTerminate())
+    check(
         !sigHost.isRemapperRunning && !sigLifecycle.cleanupPending
             && sigLifecycle.safetyMode == .off && !sigLifecycle.safetyTimerArmed
             && sigHost.cancelCount > sigCancelBefore)
@@ -847,11 +894,11 @@ private func checkToggleSuspendedTapAndTerminate() {
     // Signal termination on restore failure retains cleanupPending, disables, and never arms cleanupRetry.
     let sigFailHost = MockLifecycleHost()
     let sigFailLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: sigFailHost)
-    assert(!sigFailLifecycle.launch(preflightedStatus: { .granted }))
+    check(!sigFailLifecycle.launch(preflightedStatus: { .granted }))
     let sigFailSchedulesBefore = sigFailHost.schedules.count
     sigFailHost.stopError = NoCapsError("Restore blocked during SIGTERM")
-    assert(!sigFailLifecycle.handleSignalTerminate())
-    assert(
+    check(!sigFailLifecycle.handleSignalTerminate())
+    check(
         !sigFailHost.isRemapperRunning && sigFailLifecycle.cleanupPending
             && !sigFailLifecycle.enabled && sigFailLifecycle.lastError == "Restore blocked during SIGTERM"
             && sigFailLifecycle.safetyMode == .off && !sigFailLifecycle.safetyTimerArmed
@@ -861,7 +908,7 @@ private func checkToggleSuspendedTapAndTerminate() {
     let sigBgHost = MockLifecycleHost()
     sigBgHost.consoleSession = false
     let sigBgLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: sigBgHost)
-    assert(!sigBgLifecycle.launch(preflightedStatus: { .granted }))
-    assert(sigBgLifecycle.handleSignalTerminate())
-    assert(sigBgLifecycle.cleanupPending && sigBgLifecycle.safetyMode == .off && !sigBgLifecycle.safetyTimerArmed)
+    check(!sigBgLifecycle.launch(preflightedStatus: { .granted }))
+    check(sigBgLifecycle.handleSignalTerminate())
+    check(sigBgLifecycle.cleanupPending && sigBgLifecycle.safetyMode == .off && !sigBgLifecycle.safetyTimerArmed)
 }

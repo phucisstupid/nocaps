@@ -3,7 +3,6 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 host_architecture="$(uname -m)"
 architectures=("$host_architecture")
-mkdir -p ".build/ModuleCache/$host_architecture" build
 release=false
 for argument in "$@"; do
     case "$argument" in
@@ -33,6 +32,7 @@ fi
 if [[ "$nocaps_identity" == "-" ]]; then
     printf 'Using ad hoc signing for this development build. Replacing the installed app may require granting keyboard access again.\n' >&2
 fi
+mkdir -p ".build/ModuleCache/$host_architecture" build
 compiler=(xcrun swiftc -swift-version 5 -warnings-as-errors)
 "${compiler[@]}" -module-cache-path ".build/ModuleCache/$host_architecture" \
     -target "${host_architecture}-apple-macosx13.0" \

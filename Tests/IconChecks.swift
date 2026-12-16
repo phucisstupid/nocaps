@@ -15,7 +15,7 @@ private func renderIconPixels(size: Int, monochrome: Bool, paused: Bool = false)
         drawIcon(in: context, size: CGFloat(size), monochrome: monochrome, paused: paused)
         return true
     }
-    assert(ok)
+    check(ok)
     return rgba
 }
 
@@ -56,54 +56,54 @@ func checkIcon() {
     for size in [18, 36] {
         let active = renderIconPixels(size: size, monochrome: true, paused: false)
         let paused = renderIconPixels(size: size, monochrome: true, paused: true)
-        assert(active[3] == 0 && active[active.count - 1] == 0)
-        assert(paused[3] == 0 && paused[paused.count - 1] == 0)
+        check(active[3] == 0 && active[active.count - 1] == 0)
+        check(paused[3] == 0 && paused[paused.count - 1] == 0)
         for i in stride(from: 0, to: active.count, by: 4) {
-            assert(active[i] == 0 && active[i + 1] == 0 && active[i + 2] == 0)
-            assert(paused[i] == 0 && paused[i + 1] == 0 && paused[i + 2] == 0)
+            check(active[i] == 0 && active[i + 1] == 0 && active[i + 2] == 0)
+            check(paused[i] == 0 && paused[i + 1] == 0 && paused[i + 2] == 0)
         }
         let activeStats = alphaStats(active)
         let pausedStats = alphaStats(paused)
-        assert(activeStats.max > 200 && activeStats.sum > 0)
-        assert(pausedStats.max > 0 && pausedStats.max < activeStats.max)
-        assert(pausedStats.sum > 0 && pausedStats.sum < activeStats.sum)
+        check(activeStats.max > 200 && activeStats.sum > 0)
+        check(pausedStats.max > 0 && pausedStats.max < activeStats.max)
+        check(pausedStats.sum > 0 && pausedStats.sum < activeStats.sum)
     }
 
     // Color icon below 48 px omits the Escape glyph for small-size legibility.
     for size in [16, 20, 24, 32, 40] {
         let active = renderIconPixels(size: size, monochrome: false, paused: false)
         let paused = renderIconPixels(size: size, monochrome: false, paused: true)
-        assert(active[3] == 0 && active[active.count - 1] == 0)
-        assert(paused[3] == 0 && paused[paused.count - 1] == 0)
+        check(active[3] == 0 && active[active.count - 1] == 0)
+        check(paused[3] == 0 && paused[paused.count - 1] == 0)
         let activeStats = alphaStats(active)
         let pausedStats = alphaStats(paused)
-        assert(activeStats.max == 255 && activeStats.sum > 0)
-        assert(pausedStats.max > 100 && pausedStats.max < 200)
-        assert(pausedStats.sum > 0 && pausedStats.sum < activeStats.sum)
-        assert(active != paused)
-        assert(escapeRegionWarmScore(paused, size: size) == 0)
+        check(activeStats.max == 255 && activeStats.sum > 0)
+        check(pausedStats.max > 100 && pausedStats.max < 200)
+        check(pausedStats.sum > 0 && pausedStats.sum < activeStats.sum)
+        check(active != paused)
+        check(escapeRegionWarmScore(paused, size: size) == 0)
     }
 
     // Color icon at >= 48 px renders the luminous amber Escape glyph; paused variant dims and desaturates it.
     for size in [48, 64, 128] {
         let active = renderIconPixels(size: size, monochrome: false, paused: false)
         let paused = renderIconPixels(size: size, monochrome: false, paused: true)
-        assert(active[3] == 0 && active[active.count - 1] == 0)
-        assert(paused[3] == 0 && paused[paused.count - 1] == 0)
+        check(active[3] == 0 && active[active.count - 1] == 0)
+        check(paused[3] == 0 && paused[paused.count - 1] == 0)
         let activeStats = alphaStats(active)
         let pausedStats = alphaStats(paused)
-        assert(activeStats.max == 255 && pausedStats.max > 100 && pausedStats.max < 200)
-        assert(pausedStats.sum < activeStats.sum)
-        assert(active != paused)
+        check(activeStats.max == 255 && pausedStats.max > 100 && pausedStats.max < 200)
+        check(pausedStats.sum < activeStats.sum)
+        check(active != paused)
         let activeWarm = escapeRegionWarmScore(active, size: size)
         let pausedWarm = escapeRegionWarmScore(paused, size: size)
-        assert(activeWarm > 0 && pausedWarm == 0)
+        check(activeWarm > 0 && pausedWarm == 0)
     }
 
     // Escape glyph presence scales sharply across the 48 px threshold.
     let warm32 = escapeRegionWarmScore(renderIconPixels(size: 32, monochrome: false, paused: false), size: 32)
     let warm64 = escapeRegionWarmScore(renderIconPixels(size: 64, monochrome: false, paused: false), size: 64)
-    assert(warm64 > warm32 * 4)
+    check(warm64 > warm32 * 4)
 
     print("Icon rendering: monochrome, small/large color, Escape threshold, and paused variant passed")
 }
