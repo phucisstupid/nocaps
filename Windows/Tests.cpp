@@ -19,6 +19,8 @@ constexpr bool checkConstexpr() noexcept {
     k.press(100);
     if (!k.isPending() || k.release(279) != KeyAction::escape || k.isPressed()) return false;
     k.press(500);
+    if (k.release(100) != KeyAction::escape || k.isPressed()) return false;
+    k.press(500);
     if (k.promote() != KeyAction::controlDown || !k.isHoldingControl() || k.release(501) != KeyAction::controlUp) return false;
     ControlState c;
     return c.press() && !c.physicalEvent(true, true) && c.physicalEvent(false, true) && c.needsRelease();
@@ -66,6 +68,12 @@ int main() {
 
     KeyBehavior key;
     assert(key.release(0) == KeyAction::none && key.promote() == KeyAction::none);
+    key.press(0);
+    assert(key.release(0) == KeyAction::escape);
+    key.press(0);
+    assert(key.release(KeyBehavior::holdDelay - 1) == KeyAction::escape);
+    key.press(0);
+    assert(key.release(KeyBehavior::holdDelay) == KeyAction::controlTap);
     key.press(1000);
     assert(key.release(1000) == KeyAction::escape);
     key.press(1000);
@@ -76,11 +84,30 @@ int main() {
     key.press(3000);
     key.press(3150);
     assert(key.isPending() && key.release(3180) == KeyAction::controlTap);
+    // Equal or backward timestamps emit Escape without unsigned underflow wraparound (parity with macOS/web).
+    key.press(500);
+    assert(key.release(100) == KeyAction::escape);
+    key.press(1000);
+    assert(key.release(999) == KeyAction::escape);
+    key.press(1000);
+    assert(key.release(0) == KeyAction::escape);
     constexpr auto maxTick = std::numeric_limits<std::uint64_t>::max();
+    key.press(maxTick - 10);
+    assert(key.release(maxTick) == KeyAction::escape);
     key.press(maxTick - 10);
     assert(key.release(168) == KeyAction::escape);
     key.press(maxTick - 10);
-    assert(key.release(169) == KeyAction::controlTap);
+    assert(key.release(169) == KeyAction::escape);
+    key.press(maxTick - KeyBehavior::holdDelay + 1);
+    assert(key.release(maxTick) == KeyAction::escape);
+    key.press(maxTick - KeyBehavior::holdDelay);
+    assert(key.release(maxTick) == KeyAction::controlTap);
+    key.press(maxTick);
+    assert(key.release(maxTick) == KeyAction::escape);
+    key.press(maxTick);
+    assert(key.release(0) == KeyAction::escape);
+    key.press(0);
+    assert(key.release(maxTick) == KeyAction::controlTap);
 
     key.press(5000);
     assert(key.promote() == KeyAction::controlDown && key.promote() == KeyAction::none);

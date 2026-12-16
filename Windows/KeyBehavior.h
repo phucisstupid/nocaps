@@ -28,7 +28,7 @@ public:
         const auto previous = state_;
         state_ = State::idle;
         if (previous == State::pending) {
-            return time - pressedAt_ < holdDelay ? KeyAction::escape : KeyAction::controlTap;
+            return time > pressedAt_ && time - pressedAt_ >= holdDelay ? KeyAction::controlTap : KeyAction::escape;
         }
         return previous == State::holding ? KeyAction::controlUp : KeyAction::none;
     }

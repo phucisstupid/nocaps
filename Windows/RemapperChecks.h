@@ -3646,16 +3646,139 @@ int main() {
     expectKey(capturedInputs[0][0], VK_LCONTROL, true);
     assert(trayCalls.size() == 1 && trayCalls[0].tip == std::wstring(appTitle) + L" - Paused");
 
-    // interceptTrackedKey seeing elevated foreground on Caps down, pending chord key down, or active-hold release cancels cleanly.
+    // Idle Caps Lock toggle ON then OFF inside an elevated foreground window passes through without clearing
+    // acceptingInput or posting refreshMessage, leaving NoCaps cleanly active when returning to normal windows.
     resetCheck();
     window = fakeWindow();
+    hook = fakeKeyHook();
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialActive;
+    fakeForegroundWindow = fakeForegroundHwnd();
+    fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+    postedMessages.clear();
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 0);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 0);
+    fakeCapsKeyState = 1;
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 0);
+    assert(enabled && acceptingInput && hook == fakeKeyHook() && hookUninstalls == 0);
+    assert(!behavior.isPressed() && !capsDown && !holdTimerRunning && !safetyTimerRunning);
+    assert(capturedInputs.empty() && postedMessages.empty() && lastError == nullptr && openHandleBalance == 0);
+    // Tapping Caps Lock OFF inside the elevated window also passes through cleanly.
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 0);
+    fakeCapsKeyState = 0;
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 0);
+    assert(enabled && acceptingInput && hook == fakeKeyHook() && hookUninstalls == 0 && nextHookCalls == 5);
+    assert(!behavior.isPressed() && !capsDown && !holdTimerRunning && !safetyTimerRunning);
+    assert(capturedInputs.empty() && postedMessages.empty() && lastError == nullptr && openHandleBalance == 0);
+    // Returning to a normal window works immediately without ever pausing or needing recovery.
+    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(behavior.isPending() && capsDown && holdTimerRunning);
+    fakeTicks = 1050;
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(!behavior.isPressed() && !capsDown && !holdTimerRunning && !safetyTimerRunning);
+    assert(enabled && acceptingInput && lastError == nullptr && capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_ESCAPE, false);
+    expectKey(capturedInputs[0][1], VK_ESCAPE, true);
+    assert(openHandleBalance == 0);
+
+    // Idle Caps Lock down on an inactive input desktop (Winlogon) still drops acceptingInput and posts refreshMessage
+    // without querying the foreground window.
+    resetCheck();
+    window = fakeWindow();
+    fakeInputDesktop = L"Winlogon";
     fakeForegroundWindow = fakeForegroundHwnd();
     fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
     postedMessages.clear();
     assert(!interceptKey(caps, true));
     assert(!acceptingInput && !behavior.isPressed() && !capsDown && capturedInputs.empty());
-    assert(enabled && lastError == nullptr && postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
+    assert(enabled && lastError == nullptr && getForegroundWindowCalls == 0);
+    assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
 
+    // Leaving Caps Lock ON inside an elevated window still pauses safely with capsLockOnError once returning
+    // to a normal window, both on the next Caps Lock press and when opening the tray menu.
+    resetCheck();
+    window = fakeWindow();
+    hook = fakeKeyHook();
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialActive;
+    fakeForegroundWindow = fakeForegroundHwnd();
+    fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+    postedMessages.clear();
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 0);
+    fakeCapsKeyState = 1;
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 0);
+    assert(enabled && acceptingInput && hook == fakeKeyHook() && postedMessages.empty() && lastError == nullptr);
+    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 0);
+    assert(!enabled && !acceptingInput && !behavior.isPressed() && !capsDown && capturedInputs.empty());
+    assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError));
+    assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
+    assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
+    assert(!enabled && !acceptingInput && hook == nullptr && hookUninstalls == 1 && !safetyTimerRunning);
+    assert(trayCalls.size() == 1 && trayCalls[0].icon == initialPaused && trayCalls[0].tip == capsLockOnError);
+    assert(openHandleBalance == 0);
+
+    resetCheck();
+    window = fakeWindow();
+    hook = fakeKeyHook();
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialActive;
+    fakeForegroundWindow = fakeForegroundHwnd();
+    fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+    postedMessages.clear();
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 0);
+    fakeCapsKeyState = 1;
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 0);
+    assert(enabled && acceptingInput && hook == fakeKeyHook() && postedMessages.empty() && lastError == nullptr);
+    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    fakeTrackCommand = 0;
+    assert(windowProcedure(fakeWindow(), trayMessage, packAnchor(200, 300), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(!enabled && !acceptingInput && hook == nullptr && hookUninstalls == 1 && !safetyTimerRunning);
+    assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError));
+    assert(trayCalls.size() == 1 && trayCalls[0].icon == initialPaused && trayCalls[0].tip == capsLockOnError);
+    assert(menuItems.size() == 7 && menuItems[0].text == std::wstring(appTitle) + L" - Needs attention");
+    assert(menuItems[4].id == errorCommand && menuItems[4].text == L"&Show Error...");
+    assert(openHandleBalance == 0);
+
+    // Pending synthetic release (control.syntheticLeftDown or escapeReleasePending) while elevated still cancels
+    // safely via acceptingInput = false + refreshMessage and releases cleanly once normal focus returns.
+    for (int pendingMode = 0; pendingMode < 2; ++pendingMode) {
+        resetCheck();
+        window = fakeWindow();
+        hook = fakeKeyHook();
+        fakeForegroundWindow = fakeForegroundHwnd();
+        fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+        if (pendingMode == 0) {
+            control.syntheticLeftDown = true;
+        } else {
+            escapeReleasePending = true;
+        }
+        postedMessages.clear();
+        assert(!interceptKey(caps, true));
+        assert(!acceptingInput && !behavior.isPressed() && !capsDown && capturedInputs.empty());
+        assert(pendingMode == 0 ? control.syntheticLeftDown : escapeReleasePending);
+        assert(enabled && lastError == nullptr && safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
+        assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
+        assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
+        assert(hook == nullptr && hookUninstalls == 1 && capturedInputs.empty());
+        assert(pendingMode == 0 ? control.syntheticLeftDown : escapeReleasePending);
+        assert(enabled && lastError == nullptr && safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
+        fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+        postedMessages.clear();
+        foregroundChanged(nullptr, EVENT_SYSTEM_FOREGROUND, fakeForegroundHwnd(), 0, 0, 0, 0);
+        assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
+        assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
+        assert(!control.syntheticLeftDown && !escapeReleasePending && acceptingInput && hook == fakeKeyHook());
+        assert(!safetyTimerRunning && capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
+        expectKey(capturedInputs[0][0], pendingMode == 0 ? VK_LCONTROL : VK_ESCAPE, true);
+        assert(openHandleBalance == 0);
+    }
+
+    // Active pending press (chord key down or Caps Lock up) seeing elevated foreground cancels cleanly.
     resetCheck();
     window = fakeWindow();
     fakeForegroundWindow = fakeForegroundHwnd();
@@ -3665,6 +3788,19 @@ int main() {
     fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
     postedMessages.clear();
     assert(!interceptKey(keyA, true));
+    assert(!acceptingInput && !behavior.isPressed() && !capsDown && !holdTimerRunning && mouseHook == nullptr);
+    assert(mouseHookUninstalls == 1 && capturedInputs.empty() && enabled && lastError == nullptr);
+    assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
+
+    resetCheck();
+    window = fakeWindow();
+    fakeForegroundWindow = fakeForegroundHwnd();
+    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    assert(interceptKey(caps, true) && behavior.isPending() && capsDown);
+    assert(windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0 && mouseHook == fakeMouseHook());
+    fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+    postedMessages.clear();
+    assert(!interceptKey(caps, false));
     assert(!acceptingInput && !behavior.isPressed() && !capsDown && !holdTimerRunning && mouseHook == nullptr);
     assert(mouseHookUninstalls == 1 && capturedInputs.empty() && enabled && lastError == nullptr);
     assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);

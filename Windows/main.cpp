@@ -754,13 +754,19 @@ bool interceptTrackedKey(const KBDLLHOOKSTRUCT& key, bool down) {
         return false;
     }
     if (caps && down && capsDown) return true;
-    if ((caps || behavior.isPressed()) && (!inputDesktopIsActive() || foregroundWindowIsElevated())) {
-        acceptingInput = false;
-        capsDown = false;
-        if (leftControl) control.physicalEvent(down, false);
-        cancelPress();
-        postMessage(window, refreshMessage, 0, 0);
-        return false;
+    if (caps || behavior.isPressed()) {
+        const bool desktopInactive = !inputDesktopIsActive();
+        if (desktopInactive || foregroundWindowIsElevated()) {
+            if (!desktopInactive && !behavior.isPressed() && !control.syntheticLeftDown && !escapeReleasePending) {
+                return false;
+            }
+            acceptingInput = false;
+            capsDown = false;
+            if (leftControl) control.physicalEvent(down, false);
+            cancelPress();
+            postMessage(window, refreshMessage, 0, 0);
+            return false;
+        }
     }
     if (leftControl && control.physicalEvent(down, behavior.isHoldingControl())) return true;
 
