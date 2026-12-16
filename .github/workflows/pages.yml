@@ -38,7 +38,7 @@ jobs:
             assets/nocaps-icon.svg assets/nocaps-mark.svg assets/og-image.png; do
             test -s "docs/$asset"
           done
-          node --check docs/app.js
+          node --input-type=module --check < docs/app.js
           python3 -c '
           import pathlib, xml.etree.ElementTree as ET
           for path in sorted(pathlib.Path("docs").rglob("*.svg")):

@@ -38,7 +38,7 @@ end
 fi
 
 if command -v node >/dev/null 2>&1; then
-    node --check docs/app.js
+    node --input-type=module --check < docs/app.js
 fi
 
 if xcrun --find clang++ >/dev/null 2>&1; then
