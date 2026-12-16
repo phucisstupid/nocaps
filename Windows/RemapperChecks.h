@@ -67,12 +67,29 @@ BOOL fakeTrackCommand = 0;
 bool modalUiOpenDuringTrack = false;
 int unhookWinEventCalls = 0, wtsUnregisterCalls = 0, postQuitMessageCalls = 0;
 int lastQuitCode = -1;
+bool powerNotifySucceeds = true;
+int registerPowerCalls = 0, unregisterPowerCalls = 0;
+HANDLE lastPowerRecipient = nullptr;
+DWORD lastPowerFlags = 0;
+bool deviceNotifySucceeds = true;
+int registerDeviceCalls = 0, unregisterDeviceCalls = 0;
+HANDLE lastDeviceRecipient = nullptr;
+DWORD lastDeviceFlags = 0;
+DEV_BROADCAST_DEVICEINTERFACE_W lastDeviceFilter{};
+bool wtsQuerySucceeds = true;
+WTS_CONNECTSTATE_CLASS fakeSessionState = WTSActive;
+DWORD fakeSessionBytesOverride = sizeof(WTS_CONNECTSTATE_CLASS);
+bool wtsQueryReturnsNullBuffer = false;
+int wtsQueryCalls = 0, wtsFreeCalls = 0;
 
 HDESK fakeInputDesk() { return reinterpret_cast<HDESK>(&fakeInputDesktop); }
 HDESK fakeThreadDesk() { return reinterpret_cast<HDESK>(&fakeThreadDesktop); }
 HWINEVENTHOOK fakeDesktopHook() { return reinterpret_cast<HWINEVENTHOOK>(&behavior); }
+HPOWERNOTIFY fakePowerNotify() { return reinterpret_cast<HPOWERNOTIFY>(&powerNotifySucceeds); }
+HDEVNOTIFY fakeDeviceNotify() { return reinterpret_cast<HDEVNOTIFY>(&deviceNotifySucceeds); }
 HHOOK fakeKeyHook() { return reinterpret_cast<HHOOK>(&control); }
 HMENU fakeMenuHandle() { return reinterpret_cast<HMENU>(&menuItems); }
+HWND fakeWindow() { return reinterpret_cast<HWND>(&window); }
 WPARAM packAnchor(short x, short y) noexcept {
     return MAKEWPARAM(static_cast<WORD>(x), static_cast<WORD>(y));
 }
@@ -261,6 +278,50 @@ BOOL WINAPI mockUnhookWinEvent(HWINEVENTHOOK handle) {
     ++unhookWinEventCalls;
     return TRUE;
 }
+HPOWERNOTIFY WINAPI mockRegisterSuspendResumeNotification(HANDLE recipient, DWORD flags) {
+    ++registerPowerCalls;
+    lastPowerRecipient = recipient;
+    lastPowerFlags = flags;
+    return powerNotifySucceeds ? fakePowerNotify() : nullptr;
+}
+BOOL WINAPI mockUnregisterSuspendResumeNotification(HPOWERNOTIFY handle) {
+    assert(handle == fakePowerNotify());
+    ++unregisterPowerCalls;
+    return TRUE;
+}
+HDEVNOTIFY WINAPI mockRegisterDeviceNotification(HANDLE recipient, LPVOID filter, DWORD flags) {
+    assert(filter != nullptr);
+    const auto* dev = static_cast<const DEV_BROADCAST_DEVICEINTERFACE_W*>(filter);
+    assert(dev->dbcc_size == sizeof(DEV_BROADCAST_DEVICEINTERFACE_W));
+    ++registerDeviceCalls;
+    lastDeviceRecipient = recipient;
+    lastDeviceFlags = flags;
+    lastDeviceFilter = *dev;
+    return deviceNotifySucceeds ? fakeDeviceNotify() : nullptr;
+}
+BOOL WINAPI mockUnregisterDeviceNotification(HDEVNOTIFY handle) {
+    assert(handle == fakeDeviceNotify());
+    ++unregisterDeviceCalls;
+    return TRUE;
+}
+BOOL WINAPI mockWtsQuerySessionInformation(HANDLE server, DWORD sessionId, WTS_INFO_CLASS infoClass,
+                                           LPWSTR* buffer, DWORD* bytes) {
+    assert(server == WTS_CURRENT_SERVER_HANDLE && sessionId == WTS_CURRENT_SESSION && infoClass == WTSConnectState);
+    assert(buffer != nullptr && bytes != nullptr);
+    ++wtsQueryCalls;
+    if (!wtsQuerySucceeds) {
+        *buffer = nullptr;
+        *bytes = 0;
+        return FALSE;
+    }
+    *buffer = wtsQueryReturnsNullBuffer ? nullptr : reinterpret_cast<LPWSTR>(&fakeSessionState);
+    *bytes = fakeSessionBytesOverride;
+    return TRUE;
+}
+void WINAPI mockWtsFreeMemory(PVOID memory) {
+    assert(memory == &fakeSessionState);
+    ++wtsFreeCalls;
+}
 BOOL WINAPI mockWtsUnRegisterSessionNotification(HWND) {
     ++wtsUnregisterCalls;
     return TRUE;
@@ -281,6 +342,8 @@ void resetCheck() {
     formatTrayTip(lastTrayTip, L"Active");
     lastTrayIcon = nullptr;
     desktopHook = fakeDesktopHook();
+    powerNotify = fakePowerNotify();
+    deviceNotify = fakeDeviceNotify();
     hook = nullptr;
     activeIcon = nullptr;
     pausedIcon = nullptr;
@@ -335,6 +398,20 @@ void resetCheck() {
     modalUiOpenDuringTrack = false;
     unhookWinEventCalls = wtsUnregisterCalls = postQuitMessageCalls = 0;
     lastQuitCode = -1;
+    powerNotifySucceeds = true;
+    registerPowerCalls = unregisterPowerCalls = 0;
+    lastPowerRecipient = nullptr;
+    lastPowerFlags = 0;
+    deviceNotifySucceeds = true;
+    registerDeviceCalls = unregisterDeviceCalls = 0;
+    lastDeviceRecipient = nullptr;
+    lastDeviceFlags = 0;
+    lastDeviceFilter = {};
+    wtsQuerySucceeds = true;
+    fakeSessionState = WTSActive;
+    fakeSessionBytesOverride = sizeof(WTS_CONNECTSTATE_CLASS);
+    wtsQueryReturnsNullBuffer = false;
+    wtsQueryCalls = wtsFreeCalls = 0;
 }
 
 void setAsyncKeyDown(DWORD vk, bool down) {
@@ -348,9 +425,24 @@ KBDLLHOOKSTRUCT makeKey(DWORD vk, DWORD scan = 0, DWORD flags = 0, ULONG_PTR ext
     return k;
 }
 
-void expectKey(const INPUT& input, WORD key, bool up) {
-    assert(input.type == INPUT_KEYBOARD && input.ki.wVk == key && input.ki.wScan == 0);
+DEV_BROADCAST_DEVICEINTERFACE_W makeDeviceInterface(
+    const GUID& guid, DWORD size = static_cast<DWORD>(sizeof(DEV_BROADCAST_DEVICEINTERFACE_W))) {
+    DEV_BROADCAST_DEVICEINTERFACE_W dev{};
+    dev.dbcc_size = size;
+    dev.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+    dev.dbcc_classguid = guid;
+    return dev;
+}
+
+void expectKey(const INPUT& input, WORD key, bool up, WORD scan) {
+    assert(input.type == INPUT_KEYBOARD && input.ki.wVk == key && input.ki.wScan == scan);
     assert(input.ki.dwFlags == static_cast<DWORD>(up ? KEYEVENTF_KEYUP : 0) && input.ki.dwExtraInfo == marker);
+}
+
+void expectKey(const INPUT& input, WORD key, bool up) {
+    const WORD expectedScan = key == VK_LCONTROL ? WORD{0x1D}
+        : (key == VK_ESCAPE ? WORD{0x01} : WORD{0});
+    expectKey(input, key, up, expectedScan);
 }
 } // namespace
 
@@ -387,8 +479,22 @@ int main() {
     setForegroundWindow = mockSetForegroundWindow;
     getCursorPos = mockGetCursorPos;
     unhookWinEvent = mockUnhookWinEvent;
+    registerSuspendResumeNotification = mockRegisterSuspendResumeNotification;
+    unregisterSuspendResumeNotification = mockUnregisterSuspendResumeNotification;
+    registerDeviceNotification = mockRegisterDeviceNotification;
+    unregisterDeviceNotification = mockUnregisterDeviceNotification;
+    wtsQuerySessionInformation = mockWtsQuerySessionInformation;
+    wtsFreeMemory = mockWtsFreeMemory;
     wtsUnRegisterSessionNotification = mockWtsUnRegisterSessionNotification;
     postQuitMessage = mockPostQuitMessage;
+
+    // 0. Synthetic PS/2 Set 1 hardware scan codes (wVk + wScan without KEYEVENTF_SCANCODE).
+    expectKey(keyInput(VK_LCONTROL, false), VK_LCONTROL, false, 0x1D);
+    expectKey(keyInput(VK_LCONTROL, true), VK_LCONTROL, true, 0x1D);
+    expectKey(keyInput(VK_ESCAPE, false), VK_ESCAPE, false, 0x01);
+    expectKey(keyInput(VK_ESCAPE, true), VK_ESCAPE, true, 0x01);
+    expectKey(keyInput(VK_PAUSE, false), VK_PAUSE, false, 0);
+    expectKey(keyInput(VK_RSHIFT, false), VK_RSHIFT, false, 0);
 
     // 1. Desktop cache, secure-desktop rejection, and dual-rate coalescable safety timer.
     resetCheck();
@@ -723,17 +829,24 @@ int main() {
     assert(interceptKey(caps, true));
     auto pauseKey = makeKey(VK_PAUSE, 0x45);
     assert(interceptKey(pauseKey, true) && capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
-    expectKey(capturedInputs[0][1], VK_PAUSE, false);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, false, 0x1D);
+    expectKey(capturedInputs[0][1], VK_PAUSE, false, 0);
     resetCheck();
     assert(interceptKey(caps, true));
     auto pauseKeyExt = makeKey(VK_PAUSE, 0x45, LLKHF_EXTENDED);
     assert(interceptKey(pauseKeyExt, true) && capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
-    expectKey(capturedInputs[0][1], VK_PAUSE, false);
+    expectKey(capturedInputs[0][1], VK_PAUSE, false, 0);
     resetCheck();
     assert(interceptKey(caps, true));
     auto wideScan = makeKey('B', 0xE11D);
     assert(interceptKey(wideScan, true) && capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
-    expectKey(capturedInputs[0][1], 'B', false);
+    expectKey(capturedInputs[0][1], 'B', false, 0);
+    resetCheck();
+    assert(interceptKey(caps, true));
+    auto escNoScan = makeKey(VK_ESCAPE, 0);
+    assert(interceptKey(escNoScan, true) && capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, false, 0x1D);
+    expectKey(capturedInputs[0][1], VK_ESCAPE, false, 0x01);
 
     // Hold timeout promotes cleanly, arms safetyTimer, and ignores stale holdTimer notifications.
     resetCheck();
@@ -843,7 +956,9 @@ int main() {
     assert(startSafetyTimer(slowSafetyInterval));
     assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
     assert(safetyTimerInterval == fastSafetyInterval);
-    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0) == TRUE);
+    auto keyboardRemovedSlow = makeDeviceInterface(keyboardInterfaceGuid);
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE,
+                           reinterpret_cast<LPARAM>(&keyboardRemovedSlow)) == TRUE);
     assert(!behavior.isPressed() && !holdTimerRunning && !control.syntheticLeftDown && safetyTimerRunning);
     assert(safetyTimerInterval == slowSafetyInterval && safetyTimerKills == 0);
 
@@ -1310,41 +1425,198 @@ int main() {
     assert(interceptKey(highBitScan, true) && capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
     expectKey(capturedInputs[0][1], 'A', false);
 
-    // 8. WM_DEVICECHANGE recovery, WM_CLOSE / WM_ENDSESSION, refresh failures, and Right Control / AltGr.
+    // 8. Notification registration, filtered WM_DEVICECHANGE recovery, WM_CLOSE / quitCommand / WM_ENDSESSION,
+    // refresh failures, and Right Control / AltGr.
+    // Power (Modern Standby S0ix) and keyboard device notification registration + idempotency + failure fallback.
+    resetCheck();
+    powerNotify = nullptr;
+    deviceNotify = nullptr;
+    assert(!registerPowerNotifications(nullptr) && registerPowerCalls == 0 && powerNotify == nullptr);
+    assert(registerPowerNotifications(fakeWindow()) && registerPowerCalls == 1 && powerNotify == fakePowerNotify());
+    assert(lastPowerRecipient == fakeWindow() && lastPowerFlags == DEVICE_NOTIFY_WINDOW_HANDLE);
+    assert(registerPowerNotifications(fakeWindow()) && registerPowerCalls == 1);
+    powerNotify = nullptr;
+    powerNotifySucceeds = false;
+    assert(!registerPowerNotifications(fakeWindow()) && registerPowerCalls == 2 && powerNotify == nullptr);
+    // Legacy WM_POWERBROADCAST still works when RegisterSuspendResumeNotification fails.
+    hook = fakeKeyHook();
+    assert(windowProcedure(nullptr, WM_POWERBROADCAST, PBT_APMSUSPEND, 0) == TRUE);
+    assert(sleeping && hook == nullptr && hookUninstalls == 1);
+    assert(windowProcedure(nullptr, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, 0) == TRUE);
+    assert(!sleeping && hook == fakeKeyHook() && hookInstalls == 1);
+
+    resetCheck();
+    deviceNotify = nullptr;
+    assert(!registerKeyboardNotifications(nullptr) && registerDeviceCalls == 0 && deviceNotify == nullptr);
+    assert(registerKeyboardNotifications(fakeWindow()) && registerDeviceCalls == 1 && deviceNotify == fakeDeviceNotify());
+    assert(lastDeviceRecipient == fakeWindow() && lastDeviceFlags == DEVICE_NOTIFY_WINDOW_HANDLE);
+    assert(lastDeviceFilter.dbcc_size == sizeof(DEV_BROADCAST_DEVICEINTERFACE_W)
+           && lastDeviceFilter.dbcc_devicetype == DBT_DEVTYP_DEVICEINTERFACE);
+    constexpr GUID expectedKeyboardGuid = {
+        0x884B96C3u, 0x56EFu, 0x11D1u, {0xBC, 0x8C, 0x00, 0xA0, 0xC9, 0x14, 0x05, 0xDD}};
+    assert(guidsEqual(lastDeviceFilter.dbcc_classguid, expectedKeyboardGuid));
+    assert(registerKeyboardNotifications(fakeWindow()) && registerDeviceCalls == 1);
+    deviceNotify = nullptr;
+    deviceNotifySucceeds = false;
+    assert(!registerKeyboardNotifications(fakeWindow()) && registerDeviceCalls == 2 && deviceNotify == nullptr);
+
+    // When deviceNotify != nullptr, unrelated DBT_DEVNODES_CHANGED, DBT_DEVICEARRIVAL, and non-keyboard
+    // DBT_DEVICEREMOVECOMPLETE events must NOT cancel an active Caps Lock hold or reset capsDown.
+    resetCheck();
+    assert(interceptKey(caps, true) && capsDown && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
+    assert(behavior.isHoldingControl() && control.syntheticLeftDown && safetyTimerRunning && capturedInputs.size() == 1);
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0) == TRUE);
+    assert(behavior.isHoldingControl() && capsDown && control.syntheticLeftDown && safetyTimerRunning
+           && capturedInputs.size() == 1);
+    // Subsequent 30 Hz Caps Lock autorepeat stays swallowed instead of starting a bogus pending press.
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(behavior.isHoldingControl() && capsDown && capturedInputs.size() == 1);
+    auto keyboardArrival = makeDeviceInterface(expectedKeyboardGuid);
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVICEARRIVAL,
+                           reinterpret_cast<LPARAM>(&keyboardArrival)) == TRUE);
+    assert(behavior.isHoldingControl() && capsDown && control.syntheticLeftDown && capturedInputs.size() == 1);
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE, 0) == TRUE);
+    assert(behavior.isHoldingControl() && capsDown && control.syntheticLeftDown && capturedInputs.size() == 1);
+    DEV_BROADCAST_HDR volumeRemoved{};
+    volumeRemoved.dbch_size = static_cast<DWORD>(sizeof(volumeRemoved));
+    volumeRemoved.dbch_devicetype = DBT_DEVTYP_VOLUME;
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE,
+                           reinterpret_cast<LPARAM>(&volumeRemoved)) == TRUE);
+    assert(behavior.isHoldingControl() && capsDown && control.syntheticLeftDown && capturedInputs.size() == 1);
+    constexpr GUID mouseInterfaceGuid = {
+        0x378DE44Cu, 0x56EFu, 0x11D1u, {0xBC, 0x8C, 0x00, 0xA0, 0xC9, 0x14, 0x05, 0xDD}};
+    auto mouseRemoved = makeDeviceInterface(mouseInterfaceGuid);
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE,
+                           reinterpret_cast<LPARAM>(&mouseRemoved)) == TRUE);
+    assert(behavior.isHoldingControl() && capsDown && control.syntheticLeftDown && capturedInputs.size() == 1);
+    DEV_BROADCAST_HDR truncatedInterface{};
+    truncatedInterface.dbch_size = static_cast<DWORD>(sizeof(truncatedInterface));
+    truncatedInterface.dbch_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE,
+                           reinterpret_cast<LPARAM>(&truncatedInterface)) == TRUE);
+    assert(behavior.isHoldingControl() && capsDown && control.syntheticLeftDown && capturedInputs.size() == 1);
+    // Releasing Caps Lock after ignored device events emits a single clean VK_LCONTROL up.
+    assert(interceptKey(caps, false) && !behavior.isPressed() && !capsDown && !control.syntheticLeftDown
+           && !safetyTimerRunning && capturedInputs.size() == 2);
+    expectKey(capturedInputs[1][0], VK_LCONTROL, true, 0x1D);
+
+    // Pending Caps Lock tap also survives unrelated DBT_DEVNODES_CHANGED / non-keyboard removal,
+    // while genuine keyboard removal cancels pending press and kills holdTimer cleanly.
+    resetCheck();
+    assert(interceptKey(caps, true) && behavior.isPending() && capsDown && holdTimerRunning);
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0) == TRUE);
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE,
+                           reinterpret_cast<LPARAM>(&mouseRemoved)) == TRUE);
+    assert(behavior.isPending() && capsDown && holdTimerRunning && capturedInputs.empty());
+    fakeTicks = 1050;
+    assert(interceptKey(caps, false) && !behavior.isPressed() && !capsDown && !holdTimerRunning);
+    assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_ESCAPE, false, 0x01);
+    expectKey(capturedInputs[0][1], VK_ESCAPE, true, 0x01);
+
+    resetCheck();
+    assert(interceptKey(caps, true) && behavior.isPending() && capsDown && holdTimerRunning);
+    auto keyboardRemovedPending = makeDeviceInterface(expectedKeyboardGuid);
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE,
+                           reinterpret_cast<LPARAM>(&keyboardRemovedPending)) == TRUE);
+    assert(!behavior.isPressed() && !capsDown && !holdTimerRunning && holdTimerKills == 1 && capturedInputs.empty());
+
+    // Genuine keyboard DBT_DEVICEREMOVECOMPLETE cancels hold, unconditionally clears capsDown (even if
+    // GetAsyncKeyState(VK_CAPITAL) reports down), and resamples physicalLeftDown.
     resetCheck();
     assert(!interceptKey(leftCtrl, true) && control.physicalLeftDown);
     assert(interceptKey(caps, true) && capsDown && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
     fakeAsyncLeftControlState = 0;
-    fakeAsyncCapsState = 0;
-    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE, 0) == TRUE);
+    fakeAsyncCapsState = static_cast<SHORT>(0x8000);
+    asyncKeyStateCalls = 0;
+    auto keyboardRemoved = makeDeviceInterface(expectedKeyboardGuid);
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE,
+                           reinterpret_cast<LPARAM>(&keyboardRemoved)) == TRUE);
     assert(!behavior.isPressed() && !capsDown && !control.physicalLeftDown && !control.syntheticLeftDown);
+    assert(asyncKeyStateCalls == 1); // Only VK_LCONTROL resampled; no ineffective VK_CAPITAL check.
     // Next Caps Lock press after keyboard removal works immediately and presses synthetic Control.
     assert(interceptKey(caps, true) && capsDown && behavior.isPending());
     assert(windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0 && control.syntheticLeftDown);
 
-    // WM_DEVICECHANGE preserves physicalLeftDown when another keyboard still holds Left Control, and releases synthetic Control first.
+    // Genuine keyboard removal preserves physicalLeftDown when another keyboard still holds Left Control.
     resetCheck();
     assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0 && control.syntheticLeftDown);
     fakeAsyncLeftControlState = static_cast<SHORT>(0x8000);
-    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0) == TRUE);
-    assert(!control.syntheticLeftDown && control.physicalLeftDown && capturedInputs.size() == 2);
-    expectKey(capturedInputs[1][0], VK_LCONTROL, true);
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE,
+                           reinterpret_cast<LPARAM>(&keyboardRemoved)) == TRUE);
+    assert(!control.syntheticLeftDown && !capsDown && control.physicalLeftDown && capturedInputs.size() == 2);
+    expectKey(capturedInputs[1][0], VK_LCONTROL, true, 0x1D);
 
-    // Failed release on WM_DEVICECHANGE does not clobber physicalLeftDown.
+    // Failed release on genuine keyboard removal clears capsDown without clobbering physicalLeftDown.
     resetCheck();
     assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0 && control.syntheticLeftDown);
     acceptedCount = 0;
     fakeAsyncLeftControlState = static_cast<SHORT>(0x8000);
-    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0) == TRUE);
-    assert(control.syntheticLeftDown && !control.physicalLeftDown);
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE,
+                           reinterpret_cast<LPARAM>(&keyboardRemoved)) == TRUE);
+    assert(control.syntheticLeftDown && !control.physicalLeftDown && !capsDown);
 
-    // WM_CLOSE destroys cleanly when keys release; blocks with accurate error and single SendInput when release fails.
+    // Fallback when RegisterDeviceNotificationW failed (deviceNotify == nullptr): DBT_DEVNODES_CHANGED cancels
+    // active holds and clears capsDown, while non-keyboard volume removals are still ignored.
+    resetCheck();
+    deviceNotify = nullptr;
+    assert(interceptKey(caps, true) && capsDown && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0
+           && control.syntheticLeftDown);
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE,
+                           reinterpret_cast<LPARAM>(&volumeRemoved)) == TRUE);
+    assert(behavior.isHoldingControl() && capsDown && control.syntheticLeftDown && capturedInputs.size() == 1);
+    fakeAsyncLeftControlState = static_cast<SHORT>(0x8000);
+    fakeAsyncCapsState = static_cast<SHORT>(0x8000);
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0) == TRUE);
+    assert(!behavior.isPressed() && !capsDown && !control.syntheticLeftDown && control.physicalLeftDown
+           && capturedInputs.size() == 2);
+    expectKey(capturedInputs[1][0], VK_LCONTROL, true, 0x1D);
+
+    // Failed release on DBT_DEVNODES_CHANGED fallback does not clobber physicalLeftDown.
+    resetCheck();
+    deviceNotify = nullptr;
+    assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0 && control.syntheticLeftDown);
+    acceptedCount = 0;
+    fakeAsyncLeftControlState = static_cast<SHORT>(0x8000);
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0) == TRUE);
+    assert(control.syntheticLeftDown && !control.physicalLeftDown && !capsDown);
+
+    // WM_CLOSE and WM_COMMAND(quitCommand) destroy cleanly when keys release; block with accurate error when release fails.
     resetCheck();
     hook = fakeKeyHook();
     assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
     assert(windowProcedure(nullptr, WM_CLOSE, 0, 0) == 0);
     assert(hook == nullptr && hookUninstalls == 1 && !control.syntheticLeftDown);
     assert(destroyWindowCalls == 1 && messageBoxCalls == 0);
+
+    resetCheck();
+    hook = fakeKeyHook();
+    assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
+    assert(windowProcedure(nullptr, WM_COMMAND, MAKEWPARAM(quitCommand, 0), 0) == 0);
+    assert(hook == nullptr && hookUninstalls == 1 && !control.syntheticLeftDown);
+    assert(destroyWindowCalls == 1 && messageBoxCalls == 0 && capturedInputs.size() == 2);
+    expectKey(capturedInputs[1][0], VK_LCONTROL, true, 0x1D);
+
+    resetCheck();
+    hook = fakeKeyHook();
+    assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
+    capturedInputs.clear();
+    acceptedCount = 0;
+    assert(windowProcedure(nullptr, WM_COMMAND, MAKEWPARAM(quitCommand, 0), 0) == 0);
+    assert(hook == nullptr && hookUninstalls == 1 && destroyWindowCalls == 0);
+    assert(capturedInputs.size() == 1 && control.syntheticLeftDown && !enabled && safetyTimerRunning);
+    assert(messageBoxCalls == 1 && lastMessageBoxText.find(L"Control could not be released") != std::wstring::npos);
+    modalUiOpen = true;
+    assert(windowProcedure(nullptr, WM_COMMAND, MAKEWPARAM(quitCommand, 0), 0) == 0
+           && destroyWindowCalls == 0 && messageBoxCalls == 1);
+
+    resetCheck();
+    hook = fakeKeyHook();
+    escapeReleasePending = true;
+    acceptedCount = 0;
+    assert(windowProcedure(nullptr, WM_COMMAND, MAKEWPARAM(quitCommand, 0), 0) == 0);
+    assert(hook == nullptr && destroyWindowCalls == 0 && escapeReleasePending && !enabled && safetyTimerRunning);
+    assert(messageBoxCalls == 1 && lastMessageBoxText.find(L"Escape could not be released") != std::wstring::npos);
 
     resetCheck();
     hook = fakeKeyHook();
@@ -1672,6 +1944,126 @@ int main() {
            && postedMessages[1] == WM_COMMAND && postedWParams[1] == toggleCommand);
     assert(workingSetTrims == 0);
 
+    // Normal showMenu does not query WTS when sessionActive is already true.
+    assert(wtsQueryCalls == 0 && wtsFreeCalls == 0);
+
+    // querySessionIsActive covers WTSActive, WTSDisconnected, short buffers, null buffers, and API failure.
+    resetCheck();
+    fakeSessionState = WTSActive;
+    assert(querySessionIsActive() && wtsQueryCalls == 1 && wtsFreeCalls == 1);
+    fakeSessionState = WTSDisconnected;
+    assert(!querySessionIsActive() && wtsQueryCalls == 2 && wtsFreeCalls == 2);
+    fakeSessionState = WTSActive;
+    fakeSessionBytesOverride = sizeof(WTS_CONNECTSTATE_CLASS) - 1;
+    assert(!querySessionIsActive() && wtsQueryCalls == 3 && wtsFreeCalls == 3);
+    fakeSessionBytesOverride = sizeof(WTS_CONNECTSTATE_CLASS);
+    wtsQueryReturnsNullBuffer = true;
+    assert(!querySessionIsActive() && wtsQueryCalls == 4 && wtsFreeCalls == 3);
+    wtsQueryReturnsNullBuffer = false;
+    wtsQuerySucceeds = false;
+    assert(!querySessionIsActive() && wtsQueryCalls == 5 && wtsFreeCalls == 3);
+
+    // Opening the menu after a missed resume broadcast (sleeping == true) self-heals sleeping and restores Active.
+    resetCheck();
+    sleeping = true;
+    acceptingInput = false;
+    hook = nullptr;
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialPaused;
+    formatTrayTip(lastTrayTip, L"Waiting for your desktop");
+    fakeTrackCommand = 0;
+    assert(windowProcedure(nullptr, trayMessage, packAnchor(120, 220), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(!sleeping && sessionActive && enabled && acceptingInput && hook == fakeKeyHook() && hookInstalls == 1);
+    assert(wtsQueryCalls == 0 && wtsFreeCalls == 0);
+    assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_MODIFY
+           && trayCalls[0].icon == initialActive && trayCalls[0].tip == std::wstring(appTitle) + L" - Active");
+    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Active");
+
+    // Opening the menu after a missed session-unlock/connect broadcast (!sessionActive) re-queries WTS and self-heals.
+    resetCheck();
+    sessionActive = false;
+    acceptingInput = false;
+    hook = nullptr;
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialPaused;
+    formatTrayTip(lastTrayTip, L"Waiting for your desktop");
+    fakeSessionState = WTSActive;
+    fakeTrackCommand = 0;
+    assert(windowProcedure(nullptr, trayMessage, packAnchor(130, 230), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(sessionActive && enabled && acceptingInput && hook == fakeKeyHook() && hookInstalls == 1);
+    assert(wtsQueryCalls == 1 && wtsFreeCalls == 1);
+    assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_MODIFY
+           && trayCalls[0].icon == initialActive && trayCalls[0].tip == std::wstring(appTitle) + L" - Active");
+    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Active");
+
+    // Opening the menu when both sleeping and !sessionActive are stale heals both at once.
+    resetCheck();
+    sleeping = true;
+    sessionActive = false;
+    acceptingInput = false;
+    hook = nullptr;
+    fakeSessionState = WTSActive;
+    assert(windowProcedure(nullptr, trayMessage, packAnchor(135, 235), MAKELPARAM(NIN_SELECT, 1)) == 0);
+    assert(!sleeping && sessionActive && acceptingInput && hook == fakeKeyHook() && wtsQueryCalls == 1 && wtsFreeCalls == 1);
+    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Active");
+
+    // Opening the menu when !sessionActive and WTS still reports disconnected (or fails) keeps sessionActive false.
+    resetCheck();
+    sessionActive = false;
+    acceptingInput = false;
+    hook = nullptr;
+    fakeSessionState = WTSDisconnected;
+    assert(windowProcedure(nullptr, trayMessage, packAnchor(140, 240), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(!sessionActive && !acceptingInput && hook == nullptr && hookInstalls == 0 && wtsQueryCalls == 1 && wtsFreeCalls == 1);
+    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Waiting for your desktop");
+
+    resetCheck();
+    sessionActive = false;
+    acceptingInput = false;
+    hook = nullptr;
+    wtsQuerySucceeds = false;
+    assert(windowProcedure(nullptr, trayMessage, packAnchor(141, 241), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(!sessionActive && !acceptingInput && hook == nullptr && hookInstalls == 0 && wtsQueryCalls == 1 && wtsFreeCalls == 0);
+    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Waiting for your desktop");
+
+    // Defense-in-depth: even if WTSActive heals sessionActive, a non-interactive Winlogon desktop still blocks hooking.
+    resetCheck();
+    sessionActive = false;
+    acceptingInput = false;
+    hook = nullptr;
+    fakeSessionState = WTSActive;
+    fakeInputDesktop = L"Winlogon";
+    assert(windowProcedure(nullptr, trayMessage, packAnchor(142, 242), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(sessionActive && !acceptingInput && hook == nullptr && safetyTimerRunning);
+    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Waiting for your desktop");
+
+    // Stale sleeping + Caps Lock toggled ON transitions cleanly to Needs attention on menu open.
+    resetCheck();
+    sleeping = true;
+    acceptingInput = false;
+    hook = nullptr;
+    fakeCapsKeyState = 1;
+    assert(windowProcedure(nullptr, trayMessage, packAnchor(143, 243), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(!sleeping && !enabled && !acceptingInput && hook == nullptr);
+    assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError));
+    assert(menuItems.size() == 7 && menuItems[0].text == std::wstring(appTitle) + L" - Needs attention");
+
+    // Intentionally paused with stale sleeping/!sessionActive heals both without auto-enabling, so toggleCommand enables cleanly.
+    resetCheck();
+    enabled = false;
+    sleeping = true;
+    sessionActive = false;
+    acceptingInput = false;
+    hook = nullptr;
+    fakeSessionState = WTSActive;
+    assert(windowProcedure(nullptr, trayMessage, packAnchor(144, 244), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(!enabled && !sleeping && sessionActive && !acceptingInput && hook == nullptr && wtsQueryCalls == 1);
+    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Paused");
+    assert(windowProcedure(nullptr, WM_COMMAND, MAKEWPARAM(toggleCommand, 0), 0) == 0);
+    assert(enabled && acceptingInput && hook == fakeKeyHook());
+
     // Opening the menu after an external Caps Lock toggle ON (e.g. in an elevated window) pauses immediately,
     // updates the tray icon + tooltip to capsLockOnError, keeps the menu header concise, and shows Show Error....
     resetCheck();
@@ -1819,7 +2211,8 @@ int main() {
     showMenu(packAnchor(10, 20));
     assert(createMenuCalls == 1 && trackMenuCalls == 0 && destroyMenuCalls == 0 && postedMessages.empty());
 
-    // WM_DESTROY cleanup: tears down hook, Control, desktopHook, safetyTimer, session notification, tray, both icons, and quits.
+    // WM_DESTROY cleanup: tears down hook, Control, desktopHook, powerNotify, deviceNotify, safetyTimer,
+    // session notification, tray, both icons, and quits.
     resetCheck();
     hook = fakeKeyHook();
     activeIcon = initialActive;
@@ -1832,6 +2225,8 @@ int main() {
     assert(windowProcedure(nullptr, WM_DESTROY, 0, 0) == 0);
     assert(hook == nullptr && hookUninstalls == 1 && !control.syntheticLeftDown);
     assert(desktopHook == nullptr && unhookWinEventCalls == 1);
+    assert(powerNotify == nullptr && unregisterPowerCalls == 1);
+    assert(deviceNotify == nullptr && unregisterDeviceCalls == 1);
     assert(!safetyTimerRunning && safetyTimerKills == 1);
     assert(!sessionNotificationRegistered && wtsUnregisterCalls == 1);
     assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_DELETE);
@@ -1841,12 +2236,16 @@ int main() {
            && destroyedIcons[0] == initialActive && destroyedIcons[1] == initialPaused);
     assert(postQuitMessageCalls == 1 && lastQuitCode == 0);
 
-    // WM_DESTROY with pausedIcon fallback (nullptr) destroys only activeIcon once.
+    // WM_DESTROY with pausedIcon fallback (nullptr) and unregistered power/device notifications skips those cleanups cleanly.
     resetCheck();
+    powerNotify = nullptr;
+    deviceNotify = nullptr;
     activeIcon = initialActive;
     pausedIcon = nullptr;
     iconDpi = 96;
     assert(windowProcedure(nullptr, WM_DESTROY, 0, 0) == 0);
+    assert(powerNotify == nullptr && unregisterPowerCalls == 0);
+    assert(deviceNotify == nullptr && unregisterDeviceCalls == 0);
     assert(activeIcon == nullptr && pausedIcon == nullptr && iconDpi == 0);
     assert(destroyIconCalls == 1 && destroyedIcons.size() == 1 && destroyedIcons[0] == initialActive);
     assert(postQuitMessageCalls == 1 && lastQuitCode == 0);

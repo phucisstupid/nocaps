@@ -38,6 +38,8 @@ constexpr ULONG slowSafetyTolerance = 250;
 constexpr UINT toggleCommand = 1, loginCommand = 2, errorCommand = 3, quitCommand = 4;
 constexpr WORD activeIconResource = 1;
 constexpr WORD pausedIconResource = 2;
+constexpr GUID keyboardInterfaceGuid = {
+    0x884B96C3u, 0x56EFu, 0x11D1u, {0xBC, 0x8C, 0x00, 0xA0, 0xC9, 0x14, 0x05, 0xDD}};
 
 // Keep hot remapping state grouped together for cache locality.
 KeyBehavior behavior;
@@ -60,6 +62,8 @@ static_assert(trayTipCapacity == 128, "NOTIFYICONDATAW::szTip must hold 128 wide
 HWND window = nullptr;
 HHOOK hook = nullptr;
 HWINEVENTHOOK desktopHook = nullptr;
+HPOWERNOTIFY powerNotify = nullptr;
+HDEVNOTIFY deviceNotify = nullptr;
 HICON activeIcon = nullptr;
 HICON pausedIcon = nullptr;
 UINT iconDpi = 0;
@@ -105,6 +109,14 @@ decltype(&DestroyMenu) destroyMenu = DestroyMenu;
 decltype(&SetForegroundWindow) setForegroundWindow = SetForegroundWindow;
 decltype(&GetCursorPos) getCursorPos = GetCursorPos;
 decltype(&UnhookWinEvent) unhookWinEvent = UnhookWinEvent;
+decltype(&RegisterSuspendResumeNotification) registerSuspendResumeNotification =
+    RegisterSuspendResumeNotification;
+decltype(&UnregisterSuspendResumeNotification) unregisterSuspendResumeNotification =
+    UnregisterSuspendResumeNotification;
+decltype(&RegisterDeviceNotificationW) registerDeviceNotification = RegisterDeviceNotificationW;
+decltype(&UnregisterDeviceNotification) unregisterDeviceNotification = UnregisterDeviceNotification;
+decltype(&WTSQuerySessionInformationW) wtsQuerySessionInformation = WTSQuerySessionInformationW;
+decltype(&WTSFreeMemory) wtsFreeMemory = WTSFreeMemory;
 decltype(&WTSUnRegisterSessionNotification) wtsUnRegisterSessionNotification = WTSUnRegisterSessionNotification;
 decltype(&PostQuitMessage) postQuitMessage = PostQuitMessage;
 #else
@@ -140,6 +152,12 @@ decltype(&PostQuitMessage) postQuitMessage = PostQuitMessage;
 #define setForegroundWindow SetForegroundWindow
 #define getCursorPos GetCursorPos
 #define unhookWinEvent UnhookWinEvent
+#define registerSuspendResumeNotification RegisterSuspendResumeNotification
+#define unregisterSuspendResumeNotification UnregisterSuspendResumeNotification
+#define registerDeviceNotification RegisterDeviceNotificationW
+#define unregisterDeviceNotification UnregisterDeviceNotification
+#define wtsQuerySessionInformation WTSQuerySessionInformationW
+#define wtsFreeMemory WTSFreeMemory
 #define wtsUnRegisterSessionNotification WTSUnRegisterSessionNotification
 #define postQuitMessage PostQuitMessage
 #endif
@@ -221,6 +239,14 @@ inline bool bytesEqual(const void* a, const void* b, std::size_t count) noexcept
     const auto* rhs = static_cast<const unsigned char*>(b);
     for (std::size_t i = 0; i < count; ++i) {
         if (lhs[i] != rhs[i]) return false;
+    }
+    return true;
+}
+
+constexpr bool guidsEqual(const GUID& a, const GUID& b) noexcept {
+    if (a.Data1 != b.Data1 || a.Data2 != b.Data2 || a.Data3 != b.Data3) return false;
+    for (std::size_t i = 0; i < sizeof(a.Data4); ++i) {
+        if (a.Data4[i] != b.Data4[i]) return false;
     }
     return true;
 }
@@ -388,10 +414,19 @@ bool inputDesktopIsActive() {
         && bytesEqual(inputName, threadDesktopName, inputNameBytes);
 }
 
+constexpr WORD syntheticScanCode(WORD key) noexcept {
+    // PS/2 Set 1 make codes are layout-invariant; populate wScan alongside wVk so
+    // scan-code-driven targets (WSLg, RDP, VMs, Parsec, SDL/GLFW) recognize synthetic keys.
+    if (key == VK_LCONTROL) return 0x1D;
+    if (key == VK_ESCAPE) return 0x01;
+    return 0;
+}
+
 inline INPUT keyInput(WORD key, bool up) noexcept {
     INPUT input{};
     input.type = INPUT_KEYBOARD;
     input.ki.wVk = key;
+    input.ki.wScan = syntheticScanCode(key);
     input.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
     input.ki.dwExtraInfo = marker;
     return input;
@@ -854,10 +889,70 @@ bool handlePowerBroadcast(WPARAM event) {
     return true;
 }
 
+bool querySessionIsActive() noexcept {
+    LPWSTR sessionData = nullptr;
+    DWORD sessionBytes = 0;
+    const bool active = wtsQuerySessionInformation(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
+                                                   WTSConnectState, &sessionData, &sessionBytes) != FALSE
+        && sessionData != nullptr
+        && sessionBytes >= sizeof(WTS_CONNECTSTATE_CLASS)
+        && *reinterpret_cast<const WTS_CONNECTSTATE_CLASS*>(sessionData) == WTSActive;
+    if (sessionData) wtsFreeMemory(sessionData);
+    return active;
+}
+
+bool registerPowerNotifications(HWND handle) noexcept {
+    if (!handle || powerNotify) return powerNotify != nullptr;
+    powerNotify = registerSuspendResumeNotification(handle, DEVICE_NOTIFY_WINDOW_HANDLE);
+    return powerNotify != nullptr;
+}
+
+bool registerKeyboardNotifications(HWND handle) noexcept {
+    if (!handle || deviceNotify) return deviceNotify != nullptr;
+    DEV_BROADCAST_DEVICEINTERFACE_W filter{};
+    filter.dbcc_size = static_cast<DWORD>(sizeof(filter));
+    filter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+    filter.dbcc_classguid = keyboardInterfaceGuid;
+    deviceNotify = registerDeviceNotification(handle, &filter, DEVICE_NOTIFY_WINDOW_HANDLE);
+    return deviceNotify != nullptr;
+}
+
+bool isKeyboardDeviceRemoval(WPARAM event, LPARAM data) noexcept {
+    if (event == DBT_DEVICEREMOVECOMPLETE) {
+        if (!data) return false;
+        const auto* header = reinterpret_cast<const DEV_BROADCAST_HDR*>(data);
+        if (header->dbch_size < offsetof(DEV_BROADCAST_DEVICEINTERFACE_W, dbcc_classguid) + sizeof(GUID)
+            || header->dbch_devicetype != DBT_DEVTYP_DEVICEINTERFACE) {
+            return false;
+        }
+        const auto* device = reinterpret_cast<const DEV_BROADCAST_DEVICEINTERFACE_W*>(header);
+        return guidsEqual(device->dbcc_classguid, keyboardInterfaceGuid);
+    }
+    return deviceNotify == nullptr && event == DBT_DEVNODES_CHANGED;
+}
+
+void handleClose(HWND handle) {
+    stopHook();
+    if (control.syntheticLeftDown || escapeReleasePending) {
+        enabled = false;
+        lastError = control.syntheticLeftDown
+            ? L"Control could not be released. Return to your normal desktop and try quitting again."
+            : L"Escape could not be released. Return to your normal desktop and try quitting again.";
+        updateTray();
+        updateSafetyTimer();
+        showWarning(handle, lastError);
+    } else {
+        destroyWindow(handle);
+    }
+}
+
 void showMenu(WPARAM anchor) {
     if (modalUiOpen) return;
     HMENU menu = createPopupMenu();
     if (!menu) return;
+    // Recover from a missed resume or session-activate broadcast when the user opens the tray menu.
+    if (sleeping) sleeping = false;
+    if (!sessionActive && querySessionIsActive()) sessionActive = true;
     if (!behavior.isPressed() && !capsDown
         && (enabled || hook || control.syntheticLeftDown || escapeReleasePending || !trayRegistered)) {
         refresh(false);
@@ -944,7 +1039,7 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
             showWarning(handle, lastError);
             break;
         case quitCommand:
-            SendMessageW(handle, WM_CLOSE, 0, 0);
+            handleClose(handle);
             break;
         }
         return 0;
@@ -975,12 +1070,12 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
         handlePowerBroadcast(wParam);
         return TRUE;
     case WM_DEVICECHANGE:
-        if (wParam == DBT_DEVNODES_CHANGED || wParam == DBT_DEVICEREMOVECOMPLETE) {
+        if (isKeyboardDeviceRemoval(wParam, lParam)) {
             cancelPress();
+            capsDown = false;
             if (!control.syntheticLeftDown) {
                 control.physicalLeftDown = (getAsyncKeyState(VK_LCONTROL) & 0x8000) != 0;
             }
-            if (!(getAsyncKeyState(VK_CAPITAL) & 0x8000)) capsDown = false;
         }
         return TRUE;
     case WM_QUERYENDSESSION:
@@ -997,23 +1092,20 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
         }
         return 0;
     case WM_CLOSE:
-        stopHook();
-        if (control.syntheticLeftDown || escapeReleasePending) {
-            enabled = false;
-            lastError = control.syntheticLeftDown
-                ? L"Control could not be released. Return to your normal desktop and try quitting again."
-                : L"Escape could not be released. Return to your normal desktop and try quitting again.";
-            updateTray();
-            updateSafetyTimer();
-            showWarning(handle, lastError);
-        } else {
-            destroyWindow(handle);
-        }
+        handleClose(handle);
         return 0;
     case WM_DESTROY: {
         stopHook();
         if (desktopHook) unhookWinEvent(desktopHook);
         desktopHook = nullptr;
+        if (powerNotify) {
+            unregisterSuspendResumeNotification(powerNotify);
+            powerNotify = nullptr;
+        }
+        if (deviceNotify) {
+            unregisterDeviceNotification(deviceNotify);
+            deviceNotify = nullptr;
+        }
         stopSafetyTimer();
         if (sessionNotificationRegistered) {
             wtsUnRegisterSessionNotification(handle);
@@ -1031,13 +1123,7 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
 }
 
 int run(HINSTANCE instance) {
-    LPWSTR sessionData = nullptr;
-    DWORD sessionBytes = 0;
-    sessionActive = WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
-                                                WTSConnectState, &sessionData, &sessionBytes)
-        && sessionBytes >= sizeof(WTS_CONNECTSTATE_CLASS)
-        && *reinterpret_cast<WTS_CONNECTSTATE_CLASS*>(sessionData) == WTSActive;
-    if (sessionData) WTSFreeMemory(sessionData);
+    sessionActive = querySessionIsActive();
     WNDCLASSW type{};
     type.lpfnWndProc = windowProcedure;
     type.hInstance = instance;
@@ -1063,6 +1149,8 @@ int run(HINSTANCE instance) {
     taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     desktopHook = SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, nullptr,
                                   desktopSwitched, 0, 0, WINEVENT_OUTOFCONTEXT);
+    registerPowerNotifications(window);
+    registerKeyboardNotifications(window);
     refresh();
     if ((acceptingInput || safetyTimerRunning) && !behavior.isPressed()) trimWorkingSet();
     MSG message{};
