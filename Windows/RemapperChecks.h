@@ -22,8 +22,11 @@ int holdTimerKills = 0, safetyTimerSets = 0, safetyTimerKills = 0;
 UINT lastSafetyInterval = 0;
 ULONG lastSafetyTolerance = 0;
 int workingSetTrims = 0;
+std::vector<HWND> postedWindows;
 std::vector<UINT> postedMessages;
 std::vector<WPARAM> postedWParams;
+std::vector<LPARAM> postedLParams;
+bool postMessageSucceeds = true;
 ULONGLONG fakeTicks = 1000;
 int openDesktopCalls = 0, closeDesktopCalls = 0, threadDesktopQueries = 0;
 bool openDesktopSucceeds = true;
@@ -40,6 +43,8 @@ SHORT& fakeAsyncLeftControlState = fakeAsyncKeyStates[VK_LCONTROL];
 SHORT fakeCapsKeyState = 0;
 int messageBoxCalls = 0, destroyWindowCalls = 0;
 std::wstring lastMessageBoxText;
+UINT lastMessageBoxFlags = 0;
+int fakeMessageBoxResult = IDOK;
 void (*onMessageBox)() = nullptr;
 bool loadImageSucceeds = true;
 bool loadPausedImageSucceeds = true;
@@ -65,6 +70,18 @@ int createMenuCalls = 0, destroyMenuCalls = 0, setForegroundCalls = 0, getLastAc
 HWND lastForegroundWindow = nullptr;
 HWND lastActivePopupQuery = nullptr;
 HWND fakeLastActivePopup = nullptr;
+int findWindowCalls = 0, windowThreadProcessIdCalls = 0, allowForegroundCalls = 0;
+std::wstring lastFindWindowClass;
+bool lastFindWindowTitleNull = false;
+HWND fakeFoundWindow = nullptr;
+HWND lastPidQueryWindow = nullptr;
+DWORD fakeExistingThreadId = 1;
+DWORD fakeExistingProcessId = 4242;
+DWORD lastAllowedProcessId = 0;
+std::size_t postedCountAtAllowForeground = 0;
+int windowDpiCalls = 0;
+HWND lastWindowDpiHandle = nullptr;
+UINT fakeWindowDpi = 96;
 POINT fakeCursorPos{320, 240};
 POINT lastTrackPoint{0, 0};
 UINT lastTrackFlags = 0;
@@ -136,10 +153,12 @@ BOOL WINAPI mockKillTimer(HWND, UINT_PTR id) {
     if (id == safetyTimer) ++safetyTimerKills;
     return TRUE;
 }
-BOOL WINAPI mockPostMessage(HWND, UINT msg, WPARAM wParam, LPARAM) {
+BOOL WINAPI mockPostMessage(HWND target, UINT msg, WPARAM wParam, LPARAM lParam) {
+    postedWindows.push_back(target);
     postedMessages.push_back(msg);
     postedWParams.push_back(wParam);
-    return TRUE;
+    postedLParams.push_back(lParam);
+    return postMessageSucceeds ? TRUE : FALSE;
 }
 ULONGLONG WINAPI mockTickCount() { return fakeTicks; }
 HDESK WINAPI mockOpenInputDesktop(DWORD, BOOL, ACCESS_MASK) {
@@ -176,11 +195,12 @@ SHORT WINAPI mockAsyncKeyState(int vk) {
 }
 SHORT WINAPI mockGetKeyState(int vk) { return vk == VK_CAPITAL ? fakeCapsKeyState : 0; }
 LRESULT WINAPI mockNextHook(HHOOK, int, WPARAM, LPARAM) { ++nextHookCalls; return 0; }
-int WINAPI mockMessageBox(HWND, LPCWSTR text, LPCWSTR, UINT) {
+int WINAPI mockMessageBox(HWND, LPCWSTR text, LPCWSTR, UINT flags) {
     ++messageBoxCalls;
     lastMessageBoxText = text ? text : L"";
+    lastMessageBoxFlags = flags;
     if (onMessageBox) onMessageBox();
-    return IDOK;
+    return fakeMessageBoxResult;
 }
 BOOL WINAPI mockDestroyWindow(HWND) { ++destroyWindowCalls; return TRUE; }
 HANDLE WINAPI mockLoadImage(HINSTANCE, LPCWSTR name, UINT type, int cx, int cy, UINT flags) {
@@ -294,6 +314,29 @@ BOOL WINAPI mockGetCursorPos(LPPOINT point) {
     *point = fakeCursorPos;
     return TRUE;
 }
+HWND WINAPI mockFindWindow(LPCWSTR className, LPCWSTR windowName) {
+    ++findWindowCalls;
+    lastFindWindowClass = className ? className : L"";
+    lastFindWindowTitleNull = windowName == nullptr;
+    return fakeFoundWindow;
+}
+DWORD WINAPI mockGetWindowThreadProcessId(HWND target, LPDWORD processId) {
+    ++windowThreadProcessIdCalls;
+    lastPidQueryWindow = target;
+    if (processId) *processId = fakeExistingProcessId;
+    return fakeExistingThreadId;
+}
+BOOL WINAPI mockAllowSetForegroundWindow(DWORD processId) {
+    ++allowForegroundCalls;
+    lastAllowedProcessId = processId;
+    postedCountAtAllowForeground = postedMessages.size();
+    return TRUE;
+}
+UINT mockWindowDpi(HWND handle) noexcept {
+    ++windowDpiCalls;
+    lastWindowDpiHandle = handle;
+    return handle ? fakeWindowDpi : 0;
+}
 BOOL WINAPI mockUnhookWinEvent(HWINEVENTHOOK handle) {
     assert(handle == fakeDesktopHook());
     ++unhookWinEventCalls;
@@ -366,6 +409,7 @@ void resetCheck() {
     sleeping = endingSession = modalUiOpen = capsDown = escapeReleasePending = safetyTimerRunning = false;
     safetyTimerInterval = 0;
     lastError = nullptr;
+    releaseErrorPending = false;
     trayRegistered = true;
     formatTrayTip(lastTrayTip, L"Active");
     lastTrayIcon = nullptr;
@@ -387,8 +431,11 @@ void resetCheck() {
     lastSafetyInterval = 0;
     lastSafetyTolerance = 0;
     workingSetTrims = 0;
+    postedWindows.clear();
     postedMessages.clear();
     postedWParams.clear();
+    postedLParams.clear();
+    postMessageSucceeds = true;
     fakeTicks = 1000;
     openDesktopCalls = closeDesktopCalls = threadDesktopQueries = 0;
     openDesktopSucceeds = traySucceeds = true;
@@ -401,6 +448,8 @@ void resetCheck() {
     fakeCapsKeyState = 0;
     messageBoxCalls = destroyWindowCalls = 0;
     lastMessageBoxText.clear();
+    lastMessageBoxFlags = 0;
+    fakeMessageBoxResult = IDOK;
     onMessageBox = nullptr;
     loadImageSucceeds = true;
     loadPausedImageSucceeds = true;
@@ -425,6 +474,18 @@ void resetCheck() {
     lastForegroundWindow = nullptr;
     lastActivePopupQuery = nullptr;
     fakeLastActivePopup = nullptr;
+    findWindowCalls = windowThreadProcessIdCalls = allowForegroundCalls = 0;
+    lastFindWindowClass.clear();
+    lastFindWindowTitleNull = false;
+    fakeFoundWindow = nullptr;
+    lastPidQueryWindow = nullptr;
+    fakeExistingThreadId = 1;
+    fakeExistingProcessId = 4242;
+    lastAllowedProcessId = 0;
+    postedCountAtAllowForeground = 0;
+    windowDpiCalls = 0;
+    lastWindowDpiHandle = nullptr;
+    fakeWindowDpi = 96;
     fakeCursorPos = {320, 240};
     lastTrackPoint = {0, 0};
     lastTrackFlags = 0;
@@ -519,6 +580,10 @@ int main() {
     setForegroundWindow = mockSetForegroundWindow;
     getLastActivePopup = mockGetLastActivePopup;
     getCursorPos = mockGetCursorPos;
+    findWindow = mockFindWindow;
+    getWindowThreadProcessId = mockGetWindowThreadProcessId;
+    allowSetForegroundWindow = mockAllowSetForegroundWindow;
+    windowDpi = mockWindowDpi;
     unhookWinEvent = mockUnhookWinEvent;
     registerSuspendResumeNotification = mockRegisterSuspendResumeNotification;
     unregisterSuspendResumeNotification = mockUnregisterSuspendResumeNotification;
@@ -1300,6 +1365,50 @@ int main() {
     assert(destroyIconCalls == 7 && destroyedIcons.back() == dpi192Active);
     assert(safetyTimerRunning && safetyTimerInterval == slowSafetyInterval);
 
+    // WM_DISPLAYCHANGE: unchanged DPI is a free no-op; changed DPI reloads both icons (active & paused),
+    // and zero DPI (pre-1607 fallback) reloads via GetSystemMetrics cleanly.
+    resetCheck();
+    assert(queryWindowDpi(nullptr) == 0);
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialActive;
+    iconDpi = 96;
+    fakeWindowDpi = 96;
+    assert(windowProcedure(fakeWindow(), WM_DISPLAYCHANGE, 32, MAKELPARAM(1920, 1080)) == 0);
+    assert(windowDpiCalls == 1 && lastWindowDpiHandle == fakeWindow());
+    assert(loadImageCalls == 0 && destroyIconCalls == 0 && trayCalls.empty() && iconDpi == 96);
+    fakeWindowDpi = 144;
+    assert(windowProcedure(fakeWindow(), WM_DISPLAYCHANGE, 32, MAKELPARAM(3840, 2160)) == 0);
+    assert(windowDpiCalls == 2 && lastWindowDpiHandle == fakeWindow());
+    assert(loadImageCalls == 2 && lastIconWidth > 0 && lastIconHeight > 0);
+    assert(loadedIconResources[0] == activeIconResource && loadedIconResources[1] == pausedIconResource);
+    assert(activeIcon != initialActive && pausedIcon != initialPaused && activeIcon != pausedIcon && iconDpi == 144);
+    assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_MODIFY
+           && trayCalls[0].flags == static_cast<UINT>(NIF_ICON | NIF_SHOWTIP)
+           && trayCalls[0].icon == activeIcon && trayCalls[0].tip.empty() && lastTrayIcon == activeIcon);
+    assert(destroyIconCalls == 2 && destroyedIcons.size() == 2
+           && destroyedIcons[0] == initialActive && destroyedIcons[1] == initialPaused);
+    HICON display144Active = activeIcon;
+    HICON display144Paused = pausedIcon;
+    enabled = false;
+    formatTrayTip(lastTrayTip, L"Paused");
+    lastTrayIcon = display144Paused;
+    fakeWindowDpi = 192;
+    assert(windowProcedure(fakeWindow(), WM_DISPLAYCHANGE, 32, MAKELPARAM(2560, 1440)) == 0);
+    assert(windowDpiCalls == 3 && loadImageCalls == 4 && iconDpi == 192);
+    assert(activeIcon != display144Active && pausedIcon != display144Paused);
+    assert(trayCalls.size() == 2 && trayCalls[1].message == NIM_MODIFY
+           && trayCalls[1].flags == static_cast<UINT>(NIF_ICON | NIF_SHOWTIP)
+           && trayCalls[1].icon == pausedIcon && trayCalls[1].tip.empty() && lastTrayIcon == pausedIcon);
+    assert(destroyIconCalls == 4 && destroyedIcons[2] == display144Active && destroyedIcons[3] == display144Paused);
+    HICON display192Active = activeIcon;
+    HICON display192Paused = pausedIcon;
+    fakeWindowDpi = 0;
+    assert(windowProcedure(fakeWindow(), WM_DISPLAYCHANGE, 32, MAKELPARAM(1920, 1080)) == 0);
+    assert(windowDpiCalls == 4 && loadImageCalls == 6 && iconDpi == 0);
+    assert(activeIcon != display192Active && pausedIcon != display192Paused);
+    assert(destroyIconCalls == 6 && destroyedIcons[4] == display192Active && destroyedIcons[5] == display192Paused);
+
     resetCheck();
     hook = fakeKeyHook();
     activeIcon = initialActive;
@@ -1655,46 +1764,253 @@ int main() {
     assert(destroyWindowCalls == 1 && messageBoxCalls == 0 && capturedInputs.size() == 2);
     expectKey(capturedInputs[1][0], VK_LCONTROL, true, 0x1D);
 
+    // handleClose release failure: IDNO keeps running (arms safety timer, sets releaseErrorPending, trims working set),
+    // Show Error... shows the concise error without the Quit Anyway prompt, and deferred safetyTimer recovery clears
+    // stale lastError and updates tray/menu back to Paused.
     resetCheck();
+    window = fakeWindow();
     hook = fakeKeyHook();
-    assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialActive;
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), WM_TIMER, holdTimer, 0) == 0);
     capturedInputs.clear();
     acceptedCount = 0;
-    assert(windowProcedure(nullptr, WM_COMMAND, MAKEWPARAM(quitCommand, 0), 0) == 0);
+    fakeMessageBoxResult = IDNO;
+    assert(windowProcedure(fakeWindow(), WM_COMMAND, MAKEWPARAM(quitCommand, 0), 0) == 0);
     assert(hook == nullptr && hookUninstalls == 1 && destroyWindowCalls == 0);
-    assert(capturedInputs.size() == 1 && control.syntheticLeftDown && !enabled && safetyTimerRunning);
-    assert(messageBoxCalls == 1 && lastMessageBoxText.find(L"Control could not be released") != std::wstring::npos);
+    assert(capturedInputs.size() == 1 && control.syntheticLeftDown && !enabled && releaseErrorPending);
+    assert(safetyTimerRunning && safetyTimerInterval == fastSafetyInterval && workingSetTrims == 1);
+    assert(messageBoxCalls == 1
+           && lastMessageBoxFlags == static_cast<UINT>(MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2)
+           && lastMessageBoxText.find(L"Control could not be released") != std::wstring::npos
+           && lastMessageBoxText.find(L"Quit NoCaps anyway?") != std::wstring::npos);
+    assert(lastError != nullptr
+           && std::wstring(lastError).find(L"Control could not be released") != std::wstring::npos
+           && std::wstring(lastError).find(L"Quit NoCaps anyway?") == std::wstring::npos);
+    assert(wideStringsEqual(trayStatusText(), L"Needs attention"));
+    assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_MODIFY
+           && trayCalls[0].icon == initialPaused && trayCalls[0].tip == lastError);
+    // Show Error... presents the concise error with MB_OK | MB_ICONWARNING.
+    fakeMessageBoxResult = IDOK;
+    assert(windowProcedure(fakeWindow(), WM_COMMAND, MAKEWPARAM(errorCommand, 0), 0) == 0);
+    assert(messageBoxCalls == 2 && lastMessageBoxFlags == static_cast<UINT>(MB_OK | MB_ICONWARNING)
+           && lastMessageBoxText == lastError && workingSetTrims == 2);
+    // Re-entering handleClose while modalUiOpen focuses existing modal popup without stacking or destroying.
+    fakeLastActivePopup = fakePopupWindow();
     modalUiOpen = true;
-    assert(windowProcedure(nullptr, WM_COMMAND, MAKEWPARAM(quitCommand, 0), 0) == 0
-           && destroyWindowCalls == 0 && messageBoxCalls == 1);
+    assert(windowProcedure(fakeWindow(), WM_COMMAND, MAKEWPARAM(quitCommand, 0), 0) == 0
+           && destroyWindowCalls == 0 && messageBoxCalls == 2
+           && getLastActivePopupCalls == 1 && setForegroundCalls == 1 && lastForegroundWindow == fakePopupWindow()
+           && workingSetTrims == 2);
+    modalUiOpen = false;
+    // Returning to normal desktop and firing safetyTimer releases Control, clears stale lastError, and updates tray to Paused.
+    acceptedCount = std::numeric_limits<UINT>::max();
+    assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+    assert(!control.syntheticLeftDown && !releaseErrorPending && lastError == nullptr && !enabled);
+    assert(!safetyTimerRunning && workingSetTrims == 3 && wideStringsEqual(trayStatusText(), L"Paused"));
+    assert(trayCalls.size() == 2 && trayCalls[1].message == NIM_MODIFY
+           && trayCalls[1].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[1].tip == std::wstring(appTitle) + L" - Paused");
+    fakeTrackCommand = 0;
+    assert(windowProcedure(fakeWindow(), trayMessage, packAnchor(10, 20), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Paused");
+
+    // handleClose release failure + IDYES ("Quit Anyway") destroys the window cleanly so elevated windows never trap the user.
+    resetCheck();
+    window = fakeWindow();
+    hook = fakeKeyHook();
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), WM_TIMER, holdTimer, 0) == 0);
+    capturedInputs.clear();
+    acceptedCount = 0;
+    fakeMessageBoxResult = IDYES;
+    assert(windowProcedure(fakeWindow(), WM_COMMAND, MAKEWPARAM(quitCommand, 0), 0) == 0);
+    assert(hook == nullptr && hookUninstalls == 1 && capturedInputs.size() == 1);
+    assert(messageBoxCalls == 1
+           && lastMessageBoxFlags == static_cast<UINT>(MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2)
+           && lastMessageBoxText.find(L"Control could not be released") != std::wstring::npos
+           && lastMessageBoxText.find(L"Quit NoCaps anyway?") != std::wstring::npos);
+    assert(destroyWindowCalls == 1 && workingSetTrims == 0 && !modalUiOpen);
+
+    // handleClose Control failure + recovery via showMenu() (before safetyTimer fires) clears stale error and omits Show Error....
+    resetCheck();
+    window = fakeWindow();
+    hook = fakeKeyHook();
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialActive;
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), WM_TIMER, holdTimer, 0) == 0);
+    capturedInputs.clear();
+    acceptedCount = 0;
+    fakeMessageBoxResult = IDNO;
+    assert(windowProcedure(fakeWindow(), WM_CLOSE, 0, 0) == 0);
+    assert(hook == nullptr && hookUninstalls == 1 && destroyWindowCalls == 0);
+    assert(capturedInputs.size() == 1 && control.syntheticLeftDown && !enabled && releaseErrorPending);
+    assert(safetyTimerRunning && safetyTimerInterval == fastSafetyInterval && workingSetTrims == 1);
+    assert(messageBoxCalls == 1
+           && lastMessageBoxFlags == static_cast<UINT>(MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2)
+           && lastMessageBoxText.find(L"Control could not be released") != std::wstring::npos
+           && lastMessageBoxText.find(L"Quit NoCaps anyway?") != std::wstring::npos);
+    fakeLastActivePopup = fakePopupWindow();
+    modalUiOpen = true;
+    assert(windowProcedure(fakeWindow(), WM_CLOSE, 0, 0) == 0 && destroyWindowCalls == 0 && messageBoxCalls == 1
+           && getLastActivePopupCalls == 1 && setForegroundCalls == 1 && lastForegroundWindow == fakePopupWindow());
+    modalUiOpen = false;
+    acceptedCount = std::numeric_limits<UINT>::max();
+    fakeTrackCommand = 0;
+    assert(windowProcedure(fakeWindow(), trayMessage, packAnchor(40, 50), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(!control.syntheticLeftDown && !releaseErrorPending && lastError == nullptr && !safetyTimerRunning);
+    assert(wideStringsEqual(trayStatusText(), L"Paused"));
+    assert(trayCalls.size() == 2 && trayCalls[1].message == NIM_MODIFY
+           && trayCalls[1].tip == std::wstring(appTitle) + L" - Paused");
+    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Paused");
+
+    // handleClose Control failure + recovery via safetyTimer while confirmation dialog is open + IDNO leaves clean Paused state.
+    resetCheck();
+    window = fakeWindow();
+    hook = fakeKeyHook();
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialActive;
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), WM_TIMER, holdTimer, 0) == 0);
+    acceptedCount = 0;
+    fakeMessageBoxResult = IDNO;
+    onMessageBox = []() {
+        assert(modalUiOpen && releaseErrorPending && lastError != nullptr);
+        acceptedCount = std::numeric_limits<UINT>::max();
+        assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+        assert(!control.syntheticLeftDown && !releaseErrorPending && lastError == nullptr && !safetyTimerRunning);
+    };
+    assert(windowProcedure(fakeWindow(), WM_CLOSE, 0, 0) == 0);
+    assert(!modalUiOpen && destroyWindowCalls == 0 && !releaseErrorPending && lastError == nullptr);
+    assert(wideStringsEqual(trayStatusText(), L"Paused")
+           && trayCalls.size() == 2 && trayCalls[1].tip == std::wstring(appTitle) + L" - Paused");
+
+    // handleClose Control failure + recovery via keyboard removal (WM_DEVICECHANGE) clears stale release error too.
+    resetCheck();
+    window = fakeWindow();
+    hook = fakeKeyHook();
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialActive;
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), WM_TIMER, holdTimer, 0) == 0);
+    acceptedCount = 0;
+    fakeMessageBoxResult = IDNO;
+    assert(windowProcedure(fakeWindow(), WM_CLOSE, 0, 0) == 0);
+    assert(control.syntheticLeftDown && releaseErrorPending && lastError != nullptr && safetyTimerRunning);
+    acceptedCount = std::numeric_limits<UINT>::max();
+    assert(windowProcedure(fakeWindow(), WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE,
+                           reinterpret_cast<LPARAM>(&keyboardRemoved)) == TRUE);
+    assert(!control.syntheticLeftDown && !releaseErrorPending && lastError == nullptr && !safetyTimerRunning);
+    assert(trayCalls.size() == 2 && trayCalls[1].tip == std::wstring(appTitle) + L" - Paused");
+
+    // handleClose escapeReleasePending variant: IDNO keeps running & clears on recovery; IDYES destroys cleanly.
+    resetCheck();
+    window = fakeWindow();
+    hook = fakeKeyHook();
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialActive;
+    escapeReleasePending = true;
+    acceptedCount = 0;
+    fakeMessageBoxResult = IDNO;
+    assert(windowProcedure(fakeWindow(), WM_COMMAND, MAKEWPARAM(quitCommand, 0), 0) == 0);
+    assert(hook == nullptr && destroyWindowCalls == 0 && escapeReleasePending && !enabled && releaseErrorPending);
+    assert(safetyTimerRunning && safetyTimerInterval == fastSafetyInterval && workingSetTrims == 1);
+    assert(messageBoxCalls == 1
+           && lastMessageBoxFlags == static_cast<UINT>(MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2)
+           && lastMessageBoxText.find(L"Escape could not be released") != std::wstring::npos
+           && lastMessageBoxText.find(L"Quit NoCaps anyway?") != std::wstring::npos);
+    assert(lastError != nullptr
+           && std::wstring(lastError).find(L"Escape could not be released") != std::wstring::npos
+           && std::wstring(lastError).find(L"Quit NoCaps anyway?") == std::wstring::npos);
+    acceptedCount = std::numeric_limits<UINT>::max();
+    assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+    assert(!escapeReleasePending && !releaseErrorPending && lastError == nullptr && !safetyTimerRunning);
+    assert(trayCalls.size() == 2 && trayCalls[1].tip == std::wstring(appTitle) + L" - Paused");
 
     resetCheck();
+    window = fakeWindow();
     hook = fakeKeyHook();
     escapeReleasePending = true;
     acceptedCount = 0;
-    assert(windowProcedure(nullptr, WM_COMMAND, MAKEWPARAM(quitCommand, 0), 0) == 0);
-    assert(hook == nullptr && destroyWindowCalls == 0 && escapeReleasePending && !enabled && safetyTimerRunning);
-    assert(messageBoxCalls == 1 && lastMessageBoxText.find(L"Escape could not be released") != std::wstring::npos);
+    fakeMessageBoxResult = IDYES;
+    assert(windowProcedure(fakeWindow(), WM_CLOSE, 0, 0) == 0);
+    assert(hook == nullptr && destroyWindowCalls == 1 && workingSetTrims == 0 && messageBoxCalls == 1);
+    assert(lastMessageBoxFlags == static_cast<UINT>(MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2)
+           && lastMessageBoxText.find(L"Escape could not be released") != std::wstring::npos
+           && lastMessageBoxText.find(L"Quit NoCaps anyway?") != std::wstring::npos);
 
+    // Unrelated SendInput failure errors (and Caps Lock ON errors) must NOT be prematurely cleared when pending keys release.
+    resetCheck();
+    window = fakeWindow();
+    hook = fakeKeyHook();
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialActive;
+    assert(interceptKey(caps, true));
+    acceptedCount = 1;
+    fakeTicks = 1020;
+    assert(interceptKey(caps, false) && escapeReleasePending && !enabled && !releaseErrorPending);
+    assert(lastError != nullptr
+           && std::wstring(lastError).find(L"Windows could not send a key") != std::wstring::npos);
+    assert(safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
+    acceptedCount = 0;
+    refresh();
+    assert(escapeReleasePending && lastError != nullptr && !releaseErrorPending && trayCalls.size() == 1);
+    acceptedCount = std::numeric_limits<UINT>::max();
+    assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+    assert(!escapeReleasePending && !safetyTimerRunning && !releaseErrorPending);
+    assert(lastError != nullptr
+           && std::wstring(lastError).find(L"Windows could not send a key") != std::wstring::npos);
+    assert(wideStringsEqual(trayStatusText(), L"Needs attention"));
+    assert(trayCalls.size() == 1 && trayCalls[0].tip == lastError);
+    fakeTrackCommand = 0;
+    assert(windowProcedure(fakeWindow(), trayMessage, packAnchor(20, 30), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(menuItems.size() == 7 && menuItems[0].text == std::wstring(appTitle) + L" - Needs attention"
+           && menuItems[4].id == errorCommand && menuItems[4].text == L"Show Error...");
+
+    // Partial SendInput failure on chord promotion preserves its SendInput error even after showMenu() releases Control.
+    resetCheck();
+    window = fakeWindow();
+    hook = fakeKeyHook();
+    assert(interceptKey(caps, true));
+    acceptedCount = 1;
+    assert(!interceptKey(keyA, true) && control.syntheticLeftDown && !enabled && !releaseErrorPending);
+    assert(lastError != nullptr
+           && std::wstring(lastError).find(L"Windows could not send a key") != std::wstring::npos);
+    acceptedCount = 0;
+    assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
+    assert(!behavior.isPressed() && !capsDown && control.syntheticLeftDown && safetyTimerRunning);
+    acceptedCount = std::numeric_limits<UINT>::max();
+    fakeTrackCommand = 0;
+    assert(windowProcedure(fakeWindow(), trayMessage, packAnchor(25, 35), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(!control.syntheticLeftDown && !safetyTimerRunning && !releaseErrorPending);
+    assert(lastError != nullptr
+           && std::wstring(lastError).find(L"Windows could not send a key") != std::wstring::npos);
+    assert(menuItems.size() == 7 && menuItems[0].text == std::wstring(appTitle) + L" - Needs attention"
+           && menuItems[4].id == errorCommand);
+
+    // setFailure() and toggleCommand always clear releaseErrorPending so subsequent unrelated errors stay visible.
+    resetCheck();
+    releaseErrorPending = true;
+    setFailure(capsLockOnError);
+    assert(!releaseErrorPending && lastError != nullptr && wideStringsEqual(lastError, capsLockOnError));
+    refresh();
+    assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError));
+    releaseErrorPending = true;
+    assert(windowProcedure(fakeWindow(), WM_COMMAND, MAKEWPARAM(toggleCommand, 0), 0) == 0);
+    assert(!releaseErrorPending && lastError == nullptr && enabled && acceptingInput);
+
+    // WM_QUERYENDSESSION / WM_ENDSESSION remain 100% non-blocking even when key release fails.
     resetCheck();
     hook = fakeKeyHook();
     assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
-    capturedInputs.clear();
     acceptedCount = 0;
-    assert(windowProcedure(nullptr, WM_CLOSE, 0, 0) == 0);
-    assert(hook == nullptr && hookUninstalls == 1 && destroyWindowCalls == 0);
-    assert(capturedInputs.size() == 1 && control.syntheticLeftDown && !enabled && safetyTimerRunning);
-    assert(messageBoxCalls == 1 && lastMessageBoxText.find(L"Control could not be released") != std::wstring::npos);
-    modalUiOpen = true;
-    assert(windowProcedure(nullptr, WM_CLOSE, 0, 0) == 0 && destroyWindowCalls == 0 && messageBoxCalls == 1);
-
-    resetCheck();
-    hook = fakeKeyHook();
-    escapeReleasePending = true;
-    acceptedCount = 0;
-    assert(windowProcedure(nullptr, WM_CLOSE, 0, 0) == 0);
-    assert(hook == nullptr && destroyWindowCalls == 0 && escapeReleasePending && !enabled && safetyTimerRunning);
-    assert(messageBoxCalls == 1 && lastMessageBoxText.find(L"Escape could not be released") != std::wstring::npos);
+    assert(windowProcedure(fakeWindow(), WM_QUERYENDSESSION, 0, 0) == TRUE);
+    assert(endingSession && hook == nullptr && control.syntheticLeftDown && messageBoxCalls == 0);
+    assert(windowProcedure(fakeWindow(), WM_ENDSESSION, TRUE, 0) == 0);
+    assert(endingSession && destroyWindowCalls == 1 && messageBoxCalls == 0);
 
     // WM_ENDSESSION(TRUE) marks endingSession and destroys window; endingSession suppresses tray-retry timer.
     resetCheck();
@@ -2666,6 +2982,81 @@ int main() {
     // Quitting while still waiting for TermSrv destroys cleanly without calling WTSUnRegisterSessionNotification.
     assert(windowProcedure(fakeWindow(), WM_DESTROY, 0, 0) == 0);
     assert(!sessionNotificationRegistered && wtsUnregisterCalls == 0 && postQuitMessageCalls == 1 && lastQuitCode == 0);
+
+    // 11. Second-launch reopen signal: signalExistingInstance() and reopenMessage handling.
+    // No running window found -> returns false without querying PID, granting foreground, or posting.
+    resetCheck();
+    fakeFoundWindow = nullptr;
+    assert(!signalExistingInstance());
+    assert(findWindowCalls == 1 && lastFindWindowClass == windowClass && lastFindWindowTitleNull);
+    assert(windowThreadProcessIdCalls == 0 && allowForegroundCalls == 0 && postedMessages.empty());
+
+    // Running window found -> grants foreground permission to its PID before posting reopenMessage.
+    resetCheck();
+    fakeFoundWindow = fakeWindow();
+    fakeExistingThreadId = 77;
+    fakeExistingProcessId = 8080;
+    assert(signalExistingInstance());
+    assert(findWindowCalls == 1 && lastFindWindowClass == windowClass && lastFindWindowTitleNull);
+    assert(windowThreadProcessIdCalls == 1 && lastPidQueryWindow == fakeWindow());
+    assert(allowForegroundCalls == 1 && lastAllowedProcessId == 8080 && postedCountAtAllowForeground == 0);
+    assert(postedMessages.size() == 1 && postedWindows[0] == fakeWindow() && postedMessages[0] == reopenMessage
+           && postedWParams[0] == 0 && postedLParams[0] == 0);
+
+    // GetWindowThreadProcessId failure / zero PID skips AllowSetForegroundWindow and still posts reopenMessage.
+    resetCheck();
+    fakeFoundWindow = fakeWindow();
+    fakeExistingThreadId = 0;
+    fakeExistingProcessId = 0;
+    assert(signalExistingInstance());
+    assert(windowThreadProcessIdCalls == 1 && allowForegroundCalls == 0);
+    assert(postedMessages.size() == 1 && postedWindows[0] == fakeWindow() && postedMessages[0] == reopenMessage);
+
+    // PostMessageW failure reports false cleanly.
+    resetCheck();
+    fakeFoundWindow = fakeWindow();
+    postMessageSucceeds = false;
+    assert(!signalExistingInstance());
+    assert(postedMessages.size() == 1 && postedMessages[0] == reopenMessage);
+
+    // reopenMessage when modalUiOpen == false opens the tray menu at the cursor position.
+    resetCheck();
+    window = fakeWindow();
+    fakeCursorPos = {410, 520};
+    fakeTrackCommand = 0;
+    assert(windowProcedure(fakeWindow(), reopenMessage, 0, 0) == 0);
+    assert(createMenuCalls == 1 && trackMenuCalls == 1 && destroyMenuCalls == 1);
+    assert(getCursorPosCalls == 1 && lastTrackPoint.x == 410 && lastTrackPoint.y == 520);
+    assert(getLastActivePopupCalls == 0 && setForegroundCalls == 1 && lastForegroundWindow == fakeWindow());
+    assert(postedMessages.size() == 1 && postedMessages[0] == WM_NULL && workingSetTrims == 1);
+
+    // reopenMessage when modalUiOpen == true surfaces the buried modal popup without opening a menu.
+    resetCheck();
+    window = fakeWindow();
+    fakeLastActivePopup = fakePopupWindow();
+    modalUiOpen = true;
+    assert(windowProcedure(fakeWindow(), reopenMessage, 0, 0) == 0);
+    assert(getLastActivePopupCalls == 1 && lastActivePopupQuery == fakeWindow());
+    assert(setForegroundCalls == 1 && lastForegroundWindow == fakePopupWindow());
+    assert(createMenuCalls == 0 && trackMenuCalls == 0 && getCursorPosCalls == 0
+           && postedMessages.empty() && workingSetTrims == 0 && modalUiOpen);
+
+    // Re-entrant reopenMessage while the "Quit NoCaps anyway?" confirmation dialog is open focuses that dialog.
+    resetCheck();
+    window = fakeWindow();
+    hook = fakeKeyHook();
+    fakeLastActivePopup = fakePopupWindow();
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), WM_TIMER, holdTimer, 0) == 0);
+    acceptedCount = 0;
+    fakeMessageBoxResult = IDNO;
+    onMessageBox = []() {
+        assert(modalUiOpen);
+        assert(windowProcedure(fakeWindow(), reopenMessage, 0, 0) == 0);
+        assert(getLastActivePopupCalls == 1 && setForegroundCalls == 1 && lastForegroundWindow == fakePopupWindow());
+        assert(createMenuCalls == 0 && trackMenuCalls == 0 && messageBoxCalls == 1);
+    };
+    assert(windowProcedure(fakeWindow(), WM_CLOSE, 0, 0) == 0);
+    assert(!modalUiOpen && messageBoxCalls == 1 && destroyWindowCalls == 0 && workingSetTrims == 1);
 
     std::puts("Windows remapper checks passed");
 }

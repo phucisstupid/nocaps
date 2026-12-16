@@ -29,6 +29,7 @@ constexpr DWORD modulePathCapacity = 32768;
 constexpr ULONG_PTR marker = 0x4E6F4361;
 constexpr UINT trayMessage = WM_APP + 1;
 constexpr UINT refreshMessage = WM_APP + 2;
+constexpr UINT reopenMessage = WM_APP + 3;
 constexpr UINT_PTR holdTimer = 1;
 constexpr UINT_PTR safetyTimer = 2;
 constexpr UINT fastSafetyInterval = 250;
@@ -71,6 +72,7 @@ bool trayRegistered = false;
 wchar_t lastTrayTip[trayTipCapacity];
 HICON lastTrayIcon = nullptr;
 const wchar_t* lastError = nullptr;
+bool releaseErrorPending = false;
 UINT taskbarCreated = 0;
 
 wchar_t threadDesktopName[256];
@@ -109,6 +111,9 @@ decltype(&DestroyMenu) destroyMenu = DestroyMenu;
 decltype(&SetForegroundWindow) setForegroundWindow = SetForegroundWindow;
 decltype(&GetLastActivePopup) getLastActivePopup = GetLastActivePopup;
 decltype(&GetCursorPos) getCursorPos = GetCursorPos;
+decltype(&FindWindowW) findWindow = FindWindowW;
+decltype(&GetWindowThreadProcessId) getWindowThreadProcessId = GetWindowThreadProcessId;
+decltype(&AllowSetForegroundWindow) allowSetForegroundWindow = AllowSetForegroundWindow;
 decltype(&UnhookWinEvent) unhookWinEvent = UnhookWinEvent;
 decltype(&RegisterSuspendResumeNotification) registerSuspendResumeNotification =
     RegisterSuspendResumeNotification;
@@ -154,6 +159,9 @@ decltype(&PostQuitMessage) postQuitMessage = PostQuitMessage;
 #define setForegroundWindow SetForegroundWindow
 #define getLastActivePopup GetLastActivePopup
 #define getCursorPos GetCursorPos
+#define findWindow FindWindowW
+#define getWindowThreadProcessId GetWindowThreadProcessId
+#define allowSetForegroundWindow AllowSetForegroundWindow
 #define unhookWinEvent UnhookWinEvent
 #define registerSuspendResumeNotification RegisterSuspendResumeNotification
 #define unregisterSuspendResumeNotification UnregisterSuspendResumeNotification
@@ -291,13 +299,19 @@ Target loadUser32Proc(const char* name) noexcept {
     return fn;
 }
 
-UINT windowDpi(HWND handle) noexcept {
+UINT queryWindowDpi(HWND handle) noexcept {
     if (!handle) return 0;
     if (const auto getDpiForWindow = loadUser32Proc<UINT(WINAPI*)(HWND)>("GetDpiForWindow")) {
         return getDpiForWindow(handle);
     }
     return 0;
 }
+
+#ifdef NOCAPS_CHECKS
+decltype(&queryWindowDpi) windowDpi = queryWindowDpi;
+#else
+#define windowDpi queryWindowDpi
+#endif
 
 void trayIconSize(UINT dpi, int& width, int& height) noexcept {
     width = 0;
@@ -444,6 +458,14 @@ void setFailure(const wchar_t* message) noexcept {
     acceptingInput = false;
     enabled = false;
     lastError = message;
+    releaseErrorPending = false;
+}
+
+bool clearResolvedReleaseError() noexcept {
+    if (!releaseErrorPending || control.syntheticLeftDown || escapeReleasePending) return false;
+    releaseErrorPending = false;
+    lastError = nullptr;
+    return true;
 }
 
 void fail(const wchar_t* message) {
@@ -878,6 +900,7 @@ void refresh(bool allowTrim) {
             acceptingInput = hook != nullptr;
         }
     }
+    clearResolvedReleaseError();
     updateTray();
     if (const UINT interval = safetyTimerIntervalNeeded()) {
         if (!startSafetyTimer(interval) && enabled) {
@@ -969,13 +992,31 @@ bool isKeyboardDeviceRemoval(WPARAM event, LPARAM data) noexcept {
 void handleClose(HWND handle) {
     stopHook();
     if (control.syntheticLeftDown || escapeReleasePending) {
+        const bool controlPending = control.syntheticLeftDown;
         enabled = false;
-        lastError = control.syntheticLeftDown
+        lastError = controlPending
             ? L"Control could not be released. Return to your normal desktop and try quitting again."
             : L"Escape could not be released. Return to your normal desktop and try quitting again.";
+        releaseErrorPending = true;
         updateTray();
         updateSafetyTimer();
-        showWarning(handle, lastError);
+        if (modalUiOpen) {
+            focusModalPopup();
+            return;
+        }
+        const wchar_t* prompt = controlPending
+            ? L"Control could not be released. Return to your normal desktop and try quitting again.\n\nQuit NoCaps anyway?"
+            : L"Escape could not be released. Return to your normal desktop and try quitting again.\n\nQuit NoCaps anyway?";
+        int choice = IDNO;
+        {
+            ScopedFlag guard(modalUiOpen);
+            choice = messageBox(handle, prompt, L"NoCaps", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+        }
+        if (choice == IDYES) {
+            destroyWindow(handle);
+        } else if (!behavior.isPressed()) {
+            trimWorkingSet();
+        }
     } else {
         destroyWindow(handle);
     }
@@ -992,7 +1033,8 @@ void showMenu(WPARAM anchor) {
     if (sleeping) sleeping = false;
     if (sessionNotificationRegistered && !sessionActive && querySessionIsActive()) sessionActive = true;
     if (!behavior.isPressed() && !capsDown
-        && (enabled || hook || control.syntheticLeftDown || escapeReleasePending || !trayRegistered)) {
+        && (enabled || hook || control.syntheticLeftDown || escapeReleasePending || releaseErrorPending
+            || !trayRegistered)) {
         refresh(false);
     }
     bool atLogin = false;
@@ -1053,14 +1095,25 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
         acceptingInput = false;
         refresh();
         return 0;
+    case reopenMessage:
+        if (modalUiOpen) {
+            focusModalPopup();
+        } else {
+            showMenu(0);
+        }
+        return 0;
     case WM_DPICHANGED:
         if (const UINT dpi = LOWORD(wParam)) reloadTrayIcons(dpi);
+        return 0;
+    case WM_DISPLAYCHANGE:
+        reloadTrayIcons(windowDpi(handle));
         return 0;
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
         case toggleCommand:
             enabled = !enabled;
             lastError = nullptr;
+            releaseErrorPending = false;
             refresh();
             if (lastError) {
                 showWarning(handle, lastError);
@@ -1087,6 +1140,7 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
             if (!acceptingInput) {
                 capsDown = false;
                 cancelPress();
+                if (clearResolvedReleaseError()) updateTray();
             } else if (!behavior.isPending()) {
                 return 0;
             } else if (!inputDesktopIsActive()) {
@@ -1114,6 +1168,7 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
             if (!control.syntheticLeftDown) {
                 control.physicalLeftDown = (getAsyncKeyState(VK_LCONTROL) & 0x8000) != 0;
             }
+            if (clearResolvedReleaseError()) updateTray();
         }
         return TRUE;
     case WM_QUERYENDSESSION:
@@ -1192,13 +1247,28 @@ int run(HINSTANCE instance) {
     if (result == -1 && IsWindow(window)) DestroyWindow(window);
     return result == -1 ? 1 : 0;
 }
+
+bool signalExistingInstance() {
+    HWND existing = findWindow(windowClass, nullptr);
+    if (!existing) return false;
+    DWORD processId = 0;
+    if (getWindowThreadProcessId(existing, &processId) && processId) {
+        allowSetForegroundWindow(processId);
+    }
+    return postMessage(existing, reopenMessage, 0, 0) != FALSE;
+}
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     HANDLE singleton = CreateMutexW(nullptr, FALSE, L"Local\\NoCaps.Native.Windows");
     if (!singleton) return 1;
-    const int result = GetLastError() == ERROR_ALREADY_EXISTS ? 0 : run(instance);
+    int result = 0;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        signalExistingInstance();
+    } else {
+        result = run(instance);
+    }
     CloseHandle(singleton);
     return result;
 }
