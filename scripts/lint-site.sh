@@ -473,6 +473,27 @@ def check_css_braces(label, css_text):
             assert depth >= 0, f"{label}: unmatched closing brace"
     assert depth == 0, f"{label}: unclosed CSS block (depth={depth})"
 
+CSS_DATA_THEME_RE = re.compile(r"\[\s*data-theme(?:\s*(?:[~|^$*]?=|\]))")
+
+def check_css_theme_selectors(label, css_text):
+    stripped = re.sub(r"/\*.*?\*/", "", css_text, flags=re.DOTALL)
+    stripped = re.sub(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'", '""', stripped)
+    buf = []
+    for ch in stripped:
+        if ch == "{":
+            prelude = "".join(buf).strip()
+            buf.clear()
+            if prelude and not prelude.startswith("@"):
+                prelude_lc = prelude.lower()
+                assert not (":has(" in prelude_lc and CSS_DATA_THEME_RE.search(prelude_lc)), (
+                    f"{label}: selector list combines :has() with [data-theme] "
+                    f"(invalidates the entire rule in fallback browsers without :has()): {prelude!r}"
+                )
+        elif ch in ("}", ";"):
+            buf.clear()
+        else:
+            buf.append(ch)
+
 for page, content in (("index.html", index_html), ("404.html", not_found_html)):
     checker = HTMLChecker()
     checker.feed(content)
@@ -524,11 +545,13 @@ for page, content in (("index.html", index_html), ("404.html", not_found_html)):
     if checker.styles:
         inline_css = "\n".join(checker.styles)
         check_css_braces(f"docs/{page} <style>", inline_css)
+        check_css_theme_selectors(f"docs/{page} <style>", inline_css)
         for rel in CSS_URL_RE.findall(inline_css):
             assert (docs / rel).is_file(), f"docs/{page} <style>: missing local asset docs/{rel}"
 
 styles_css = (docs / "styles.css").read_text(encoding="utf-8")
 check_css_braces("docs/styles.css", styles_css)
+check_css_theme_selectors("docs/styles.css", styles_css)
 for rel in CSS_URL_RE.findall(styles_css):
     assert (docs / rel).is_file(), f"docs/styles.css: missing local asset docs/{rel}"
 PY

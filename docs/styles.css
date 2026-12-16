@@ -164,17 +164,15 @@
     light-dark(var(--scrollbar-track-light), var(--scrollbar-track-dark));
 }
 
-/* Explicit theme overrides synchronized with both data-theme & meta[name="color-scheme"] */
-:root[data-theme="dark"],
-:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+/* Explicit theme overrides driven by data-theme (kept synchronized with meta[name="color-scheme"]) */
+:root[data-theme="dark"] {
   color-scheme: dark;
   --plate-shadow: var(--plate-shadow-dark);
   --card-shadow: var(--card-shadow-dark);
   --sim-shadow: var(--sim-shadow-dark);
 }
 
-:root[data-theme="light"],
-:root:has(> head > meta[name="color-scheme"][content="light"]) {
+:root[data-theme="light"] {
   color-scheme: light;
   --plate-shadow: var(--plate-shadow-light);
   --card-shadow: var(--card-shadow-light);
@@ -182,7 +180,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]):not(:has(> head > meta[name="color-scheme"][content="light"])) {
+  :root:not([data-theme="light"]) {
     --plate-shadow: var(--plate-shadow-dark);
     --card-shadow: var(--card-shadow-dark);
     --sim-shadow: var(--sim-shadow-dark);
@@ -546,21 +544,19 @@ kbd {
   display: none;
 }
 
-:root[data-theme="dark"] .theme-icon-sun,
-:root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-icon-sun {
+:root[data-theme="dark"] .theme-icon-sun {
   display: none;
 }
 
-:root[data-theme="dark"] .theme-icon-moon,
-:root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-icon-moon {
+:root[data-theme="dark"] .theme-icon-moon {
   display: inline-flex;
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]):not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-icon-sun {
+  :root:not([data-theme="light"]) .theme-icon-sun {
     display: none;
   }
-  :root:not([data-theme="light"]):not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-icon-moon {
+  :root:not([data-theme="light"]) .theme-icon-moon {
     display: inline-flex;
   }
 }
@@ -2145,6 +2141,11 @@ kbd {
 }
 
 @media (max-width: 780px) {
+  html {
+    /* Wrapped sticky header is ~6.425rem tall (two 2.25rem rows + padding/gaps/borders) */
+    scroll-padding-top: 8rem;
+  }
+
   .header-inner {
     flex-wrap: wrap;
     row-gap: 0.35rem;
@@ -2249,6 +2250,13 @@ kbd {
   .os-tab,
   .footer-links a {
     min-block-size: 2.75rem;
+  }
+}
+
+@media (max-width: 780px) and (pointer: coarse) {
+  html {
+    /* Both wrapped header rows grow to 2.75rem (~7.425rem total header height) */
+    scroll-padding-top: 9rem;
   }
 }
 
