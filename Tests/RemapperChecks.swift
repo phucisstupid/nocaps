@@ -1649,7 +1649,7 @@ private func checkActiveSessionCapsLockToggle(in directory: URL) throws {
     _ = try mapping.apply()
 
     // (a) Normal F20 keyDown without .maskAlphaShift and autorepeat F20 keyDown work identically with zero physicalFlags() calls;
-    // initial F20 keyDown with .maskAlphaShift suspends with the exact NoCapsError, forwards the event, and skips physicalFlags().
+    // initial F20 keyDown with .maskAlphaShift suspends with the exact NoCapsError, swallows the F20 keyDown, and skips physicalFlags().
     var actions: [KeyAction] = []
     var delivered: [CGEvent] = []
     var heldTapStates: [Bool] = []
@@ -1694,13 +1694,13 @@ private func checkActiveSessionCapsLockToggle(in directory: URL) throws {
     waitOnMainRunLoop { heldTapStates == [true, false] }
     check(heldTapStates == [true, false])
 
-    // Initial F20 keyDown with .maskAlphaShift suspends cleanly, forwards the event, and avoids physicalFlags()/verify reads.
+    // Initial F20 keyDown with .maskAlphaShift suspends cleanly, swallows the raw F20 keyDown, and avoids physicalFlags()/verify reads.
     actions.removeAll()
     delivered.removeAll()
     heldTapStates.removeAll()
     nowNs += KeyRemapper.activeVerifyIntervalNanoseconds
     let capsOnDown = keyboardEvent(kVK_F20, type: .keyDown, flags: [.maskAlphaShift, .maskSecondaryFn], at: 2.0)
-    check(remapper.handle(proxy: nil, type: .keyDown, event: capsOnDown)?.takeUnretainedValue() === capsOnDown)
+    check(remapper.handle(proxy: nil, type: .keyDown, event: capsOnDown) == nil)
     check(
         !remapper.isKeyPressed && actions.isEmpty && heldTapStates.isEmpty && physicalFlagsCalls == 0
             && !remapper.enterIdle())
@@ -1740,7 +1740,7 @@ private func checkActiveSessionCapsLockToggle(in directory: URL) throws {
     _ = heldRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_ANSI_A, type: .keyDown, at: 3.01))
     check(heldRemapper.isKeyPressed && actions == [.controlDown] && heldTapStates == [true])
     let heldCapsOn = keyboardEvent(kVK_F20, type: .keyDown, flags: .maskAlphaShift, at: 3.02)
-    check(heldRemapper.handle(proxy: nil, type: .keyDown, event: heldCapsOn)?.takeUnretainedValue() === heldCapsOn)
+    check(heldRemapper.handle(proxy: nil, type: .keyDown, event: heldCapsOn) == nil)
     check(!heldRemapper.isKeyPressed && actions == [.controlDown, .controlUp] && heldTapStates == [true])
     checkControlEvents(delivered)
     waitOnMainRunLoop { suspendedErrors.count == 1 && heldTapStates == [true, false] }
@@ -1777,9 +1777,7 @@ private func checkActiveSessionCapsLockToggle(in directory: URL) throws {
     waitOnMainRunLoop { heldTapStates == [true] }
     check(pendingRemapper.isKeyPressed && heldTapStates == [true])
     let pendingCapsOn = keyboardEvent(kVK_F20, type: .keyDown, flags: .maskAlphaShift, at: 4.01)
-    check(
-        pendingRemapper.handle(proxy: nil, type: .keyDown, event: pendingCapsOn)?.takeUnretainedValue()
-            === pendingCapsOn)
+    check(pendingRemapper.handle(proxy: nil, type: .keyDown, event: pendingCapsOn) == nil)
     check(!pendingRemapper.isKeyPressed && actions.isEmpty && heldTapStates == [true])
     waitOnMainRunLoop { suspendedErrors.count == 1 && heldTapStates == [true, false] }
     check(heldTapStates == [true, false])
@@ -1806,7 +1804,7 @@ private func checkActiveSessionCapsLockToggle(in directory: URL) throws {
     try idleRemapper.updateSession(isActive: true)
     check(idleRemapper.enterIdle() && idleRemapper.isIdle && idleTapStates == [true])
     let idleCapsOn = keyboardEvent(kVK_F20, type: .keyDown, flags: .maskAlphaShift, at: 5.0)
-    check(idleRemapper.handle(proxy: nil, type: .keyDown, event: idleCapsOn)?.takeUnretainedValue() === idleCapsOn)
+    check(idleRemapper.handle(proxy: nil, type: .keyDown, event: idleCapsOn) == nil)
     check(!idleRemapper.isIdle && !idleRemapper.isKeyPressed)
     waitOnMainRunLoop { suspendedErrors.count == 1 && idleTapStates == [true, false] }
     check(idleTapStates == [true, false])

@@ -926,8 +926,7 @@ final class KeyRemapper {
 
     @inline(never)
     private func handleCaps(proxy: CGEventTapProxy?, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        let forwarded = Unmanaged.passUnretained(event)
-        guard allowsInput() else { return forwarded }
+        guard allowsInput() else { return Unmanaged.passUnretained(event) }
         if type == .keyUp {
             let wasPending = behavior.isPending
             let actions = behavior.release(atNanoseconds: wasPending ? event.timestamp : 0)
@@ -939,7 +938,7 @@ final class KeyRemapper {
         } else if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
             if event.flags.contains(.maskAlphaShift) {
                 suspendInput(NoCapsError(Self.capsLockOnError))
-                return forwarded
+                return nil
             }
             let now = currentUptimeNs()
             if needsMappingVerify || now < lastVerifyNs || now - lastVerifyNs >= Self.activeVerifyIntervalNanoseconds {

@@ -58,6 +58,11 @@ final class AppLifecycle {
         let errorToShow: String?
     }
 
+    enum TerminateDecision: Equatable {
+        case terminateNow
+        case terminateCancel
+    }
+
     struct StatusSnapshot: Equatable {
         let enabled: Bool
         let trusted: Bool
@@ -174,6 +179,36 @@ final class AppLifecycle {
         (error as? NoCapsError)?.errorDescription ?? error.localizedDescription
     }
 
+    static func isSystemSessionEndQuitReason(_ reason: UInt32) -> Bool {
+        switch reason {
+        case kAELogOut, kAEReallyLogOut, kAERestart, kAEShutDown:
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func quitReason(from event: NSAppleEventDescriptor?) -> UInt32? {
+        guard let event else { return nil }
+        let descriptor =
+            event.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason))
+            ?? event.paramDescriptor(forKeyword: AEKeyword(kAEQuitReason))
+        guard let descriptor else { return nil }
+        switch descriptor.descriptorType {
+        case typeType:
+            return descriptor.typeCodeValue
+        case typeEnumerated:
+            return descriptor.enumCodeValue
+        default:
+            return nil
+        }
+    }
+
+    static func isSystemSessionEndQuitEvent(_ event: NSAppleEventDescriptor?) -> Bool {
+        guard let reason = quitReason(from: event) else { return false }
+        return isSystemSessionEndQuitReason(reason)
+    }
+
     @discardableResult
     func launch(preflightedStatus: () -> KeyboardAccess.AccessStatus? = { nil }) -> Bool {
         screenLocked = host.isScreenLocked()
@@ -267,7 +302,9 @@ final class AppLifecycle {
     func runPermissionPrompt(
         checkPermission: Bool,
         showActivationError: Bool,
-        confirmGuidance: (KeyboardAccess.AccessStatus) -> Bool,
+        openSettingsWithoutGuidance: Bool = true,
+        permissionModel: KeyboardAccess.PermissionModel = KeyboardAccess.currentPermissionModel,
+        confirmGuidance: (KeyboardAccess.PermissionGuidance) -> Bool,
         requestAccess: () -> KeyboardAccess.AccessStatus
     ) -> PermissionPromptResult {
         guard !focusExistingModalAlert() else {
@@ -282,8 +319,11 @@ final class AppLifecycle {
                 showActivationError && host.sessionIsActive && !screenInactive && wasEnabled ? lastError : nil
             return PermissionPromptResult(shouldOpenSettings: false, errorToShow: errorToShow)
         }
-        guard confirmGuidance(accessStatus) else {
-            return PermissionPromptResult(shouldOpenSettings: false, errorToShow: nil)
+        let guidance = KeyboardAccess.guidance(for: accessStatus, model: permissionModel)
+        if let guidance {
+            guard confirmGuidance(guidance) else {
+                return PermissionPromptResult(shouldOpenSettings: false, errorToShow: nil)
+            }
         }
         applyAccessStatus(requestAccess())
         if trusted {
@@ -291,7 +331,9 @@ final class AppLifecycle {
                 showActivationError && host.sessionIsActive && !screenInactive && wasEnabled ? lastError : nil
             return PermissionPromptResult(shouldOpenSettings: false, errorToShow: errorToShow)
         }
-        return PermissionPromptResult(shouldOpenSettings: true, errorToShow: nil)
+        return PermissionPromptResult(
+            shouldOpenSettings: guidance != nil || openSettingsWithoutGuidance,
+            errorToShow: nil)
     }
 
     func handleMenuWillOpen() {
@@ -407,16 +449,32 @@ final class AppLifecycle {
         refresh(checkPermission: resuming)
     }
 
-    func handleTerminate() -> String? {
+    func handleShouldTerminate(
+        isSystemShutdown: Bool,
+        confirmQuitAnyway: (String) -> Bool = { _ in false }
+    ) -> TerminateDecision {
         do {
             try stopRemapping()
             cancelSafetyTimer()
-            return nil
+            return .terminateNow
         } catch {
             handleStopFailure(error)
+            if isSystemShutdown {
+                cancelSafetyTimer()
+                return .terminateNow
+            }
             updateStatus()
-            return
-                "Caps Lock could not be restored. \(Self.errorMessage(for: error))\nTry quitting again, or restart your Mac to clear the temporary remap."
+            let message =
+                "Caps Lock could not be restored. \(Self.errorMessage(for: error))\n"
+                + "Keep NoCaps running to retry restoring Caps Lock, or quit anyway and restart your Mac to clear the temporary remap."
+            let shouldQuitAnyway = performModalAlert(fallback: false) {
+                confirmQuitAnyway(message)
+            }
+            if shouldQuitAnyway {
+                cancelSafetyTimer()
+                return .terminateNow
+            }
+            return .terminateCancel
         }
     }
 

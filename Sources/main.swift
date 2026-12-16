@@ -151,7 +151,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
         }
 
         if lifecycle.launch(preflightedStatus: { self.joinAccessPreflight() }) {
-            promptForPermissions(checkPermission: false, showActivationError: false)
+            promptForPermissions(
+                checkPermission: false, showActivationError: false, openSettingsWithoutGuidance: false)
         }
     }
 
@@ -301,26 +302,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
     @objc private func toggleEnabled() {
         guard !lifecycle.focusExistingModalAlert() else { return }
         if lifecycle.toggleEnabled() {
-            promptForPermissions(checkPermission: false, showActivationError: true)
+            promptForPermissions(
+                checkPermission: false, showActivationError: true, openSettingsWithoutGuidance: true)
             return
         }
         showLastError()
     }
 
     @objc private func openPermissions() {
-        promptForPermissions(checkPermission: true, showActivationError: true)
+        promptForPermissions(
+            checkPermission: true, showActivationError: true, openSettingsWithoutGuidance: true)
     }
 
-    private func promptForPermissions(checkPermission: Bool, showActivationError: Bool) {
+    private func promptForPermissions(
+        checkPermission: Bool, showActivationError: Bool, openSettingsWithoutGuidance: Bool
+    ) {
         guard !lifecycle.focusExistingModalAlert() else { return }
         NSApp.activate(ignoringOtherApps: true)
         let result = lifecycle.runPermissionPrompt(
             checkPermission: checkPermission,
             showActivationError: showActivationError,
-            confirmGuidance: { status in
-                guard let guidance = KeyboardAccess.guidance(for: status) else { return true }
-                return showPermissionGuidance(guidance)
-            },
+            openSettingsWithoutGuidance: openSettingsWithoutGuidance,
+            confirmGuidance: { showPermissionGuidance($0) },
             requestAccess: { KeyboardAccess.requestAccess() }
         )
         if result.shouldOpenSettings, let url = URL(string: KeyboardAccess.settingsURLString()) {
@@ -390,11 +393,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
         if terminatingBySignal {
             return .terminateNow
         }
-        if let errorMessage = lifecycle.handleTerminate() {
-            showError(errorMessage)
-            return .terminateCancel
+        let isSystemShutdown = AppLifecycle.isSystemSessionEndQuitEvent(
+            NSAppleEventManager.shared().currentAppleEvent)
+        let decision = lifecycle.handleShouldTerminate(isSystemShutdown: isSystemShutdown) { message in
+            presentQuitRestoreFailureAlert(message)
         }
-        return .terminateNow
+        return decision == .terminateNow ? .terminateNow : .terminateCancel
+    }
+
+    private func presentQuitRestoreFailureAlert(_ message: String) -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let shouldQuitAnyway = autoreleasepool {
+            let alert = NSAlert()
+            alert.messageText = "NoCaps needs attention"
+            alert.informativeText = message
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "Keep Running")
+            let quitButton = alert.addButton(withTitle: "Quit Anyway")
+            quitButton.hasDestructiveAction = true
+            return alert.runModal() == .alertSecondButtonReturn
+        }
+        malloc_zone_pressure_relief(nil, 0)
+        return shouldQuitAnyway
     }
 
     private func showPermissionGuidance(_ guidance: KeyboardAccess.PermissionGuidance) -> Bool {

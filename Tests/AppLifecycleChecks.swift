@@ -179,11 +179,12 @@ func checkAppLifecycle() {
     checkIdleMouseProbeAndIdleSecureInput()
     checkApplicationActivatedAndPausedGuards()
     checkScreenSleepSessionAndMenu()
+    checkQuitReasonDetection()
     checkToggleSuspendedTapAndTerminate()
     checkPermissionPromptFlows()
     checkModalReentrancyGuards()
     print(
-        "App lifecycle: launch, status derivation, 6-mode SafetyMode transitions, backoff, probes, sleep/session, permissions, modals, and termination passed"
+        "App lifecycle: launch, status derivation, 6-mode SafetyMode transitions, backoff, probes, sleep/session, quit reasons, permissions, modals, and termination passed"
     )
 }
 
@@ -993,6 +994,89 @@ private func checkScreenSleepSessionAndMenu() {
             && lifecycle.statusSnapshot.statusText == "active")
 }
 
+private func checkQuitReasonDetection() {
+    func makeQuitEvent(
+        attribute: NSAppleEventDescriptor? = nil,
+        param: NSAppleEventDescriptor? = nil
+    ) -> NSAppleEventDescriptor {
+        let event = NSAppleEventDescriptor.appleEvent(
+            withEventClass: AEEventClass(kCoreEventClass),
+            eventID: AEEventID(kAEQuitApplication),
+            targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        if let attribute {
+            event.setAttribute(attribute, forKeyword: AEKeyword(kAEQuitReason))
+        }
+        if let param {
+            event.setParam(param, forKeyword: AEKeyword(kAEQuitReason))
+        }
+        return event
+    }
+
+    let systemShutdownReasons: [UInt32] = [kAELogOut, kAEReallyLogOut, kAERestart, kAEShutDown]
+    for reason in systemShutdownReasons {
+        check(AppLifecycle.isSystemSessionEndQuitReason(reason))
+        let typeAttrEvent = makeQuitEvent(attribute: NSAppleEventDescriptor(typeCode: reason))
+        check(
+            AppLifecycle.quitReason(from: typeAttrEvent) == reason
+                && AppLifecycle.isSystemSessionEndQuitEvent(typeAttrEvent))
+        let enumAttrEvent = makeQuitEvent(attribute: NSAppleEventDescriptor(enumCode: reason))
+        check(
+            AppLifecycle.quitReason(from: enumAttrEvent) == reason
+                && AppLifecycle.isSystemSessionEndQuitEvent(enumAttrEvent))
+        let typeParamEvent = makeQuitEvent(param: NSAppleEventDescriptor(typeCode: reason))
+        check(
+            AppLifecycle.quitReason(from: typeParamEvent) == reason
+                && AppLifecycle.isSystemSessionEndQuitEvent(typeParamEvent))
+        let enumParamEvent = makeQuitEvent(param: NSAppleEventDescriptor(enumCode: reason))
+        check(
+            AppLifecycle.quitReason(from: enumParamEvent) == reason
+                && AppLifecycle.isSystemSessionEndQuitEvent(enumParamEvent))
+    }
+
+    let nonShutdownReasons: [UInt32] = [
+        0, kAEQuitApplication, kAEShowRestartDialog, kAEShowShutdownDialog, kAEYes, kAENo, 0x7161_6C6C,
+    ]
+    for reason in nonShutdownReasons {
+        check(!AppLifecycle.isSystemSessionEndQuitReason(reason))
+        let typeEvent = makeQuitEvent(attribute: NSAppleEventDescriptor(typeCode: reason))
+        check(
+            AppLifecycle.quitReason(from: typeEvent) == reason
+                && !AppLifecycle.isSystemSessionEndQuitEvent(typeEvent))
+        let enumEvent = makeQuitEvent(attribute: NSAppleEventDescriptor(enumCode: reason))
+        check(
+            AppLifecycle.quitReason(from: enumEvent) == reason
+                && !AppLifecycle.isSystemSessionEndQuitEvent(enumEvent))
+    }
+
+    // Absent, nil, non-Apple-event, and unsupported descriptor types never classify as system session end.
+    check(AppLifecycle.quitReason(from: nil) == nil && !AppLifecycle.isSystemSessionEndQuitEvent(nil))
+    let nullDesc = NSAppleEventDescriptor.null()
+    check(AppLifecycle.quitReason(from: nullDesc) == nil && !AppLifecycle.isSystemSessionEndQuitEvent(nullDesc))
+    let plainQuit = makeQuitEvent()
+    check(AppLifecycle.quitReason(from: plainQuit) == nil && !AppLifecycle.isSystemSessionEndQuitEvent(plainQuit))
+    let int32Event = makeQuitEvent(attribute: NSAppleEventDescriptor(int32: Int32(bitPattern: kAERestart)))
+    check(AppLifecycle.quitReason(from: int32Event) == nil && !AppLifecycle.isSystemSessionEndQuitEvent(int32Event))
+    let stringEvent = makeQuitEvent(attribute: NSAppleEventDescriptor(string: "rest"))
+    check(AppLifecycle.quitReason(from: stringEvent) == nil && !AppLifecycle.isSystemSessionEndQuitEvent(stringEvent))
+
+    // Attribute descriptor takes precedence over parameter descriptor when both are present.
+    let attrWinsNonShutdown = makeQuitEvent(
+        attribute: NSAppleEventDescriptor(typeCode: kAEQuitApplication),
+        param: NSAppleEventDescriptor(typeCode: kAERestart))
+    check(
+        AppLifecycle.quitReason(from: attrWinsNonShutdown) == kAEQuitApplication
+            && !AppLifecycle.isSystemSessionEndQuitEvent(attrWinsNonShutdown))
+    let attrWinsShutdown = makeQuitEvent(
+        attribute: NSAppleEventDescriptor(enumCode: kAEShutDown),
+        param: NSAppleEventDescriptor(enumCode: kAEQuitApplication))
+    check(
+        AppLifecycle.quitReason(from: attrWinsShutdown) == kAEShutDown
+            && AppLifecycle.isSystemSessionEndQuitEvent(attrWinsShutdown))
+}
+
 private func checkToggleSuspendedTapAndTerminate() {
     let host = MockLifecycleHost()
     let lifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: host)
@@ -1055,20 +1139,89 @@ private func checkToggleSuspendedTapAndTerminate() {
     lifecycle.updateSafetyTimer()
     check(lifecycle.safetyMode == .activeTrailing(step: 0) && lifecycle.safetyTimerArmed)
 
-    // Terminate failure returns guidance message, cancels termination, and schedules cleanupRetry(0).
+    // Manual quit restore failure with "Keep Running" returns .terminateCancel and arms cleanupRetry(0).
     host.stopError = LifecycleFailure()
-    let failMessage = lifecycle.handleTerminate()
+    var quitFailureMessages: [String] = []
+    let keepRunningDecision = lifecycle.handleShouldTerminate(isSystemShutdown: false) { message in
+        check(lifecycle.modalAlertOpen && lifecycle.isModalAlertOpen)
+        quitFailureMessages.append(message)
+        return false
+    }
     check(
-        failMessage != nil
-            && failMessage!.contains("Caps Lock could not be restored.")
+        keepRunningDecision == .terminateCancel
+            && quitFailureMessages.count == 1
+            && quitFailureMessages[0].contains("Caps Lock could not be restored.")
+            && quitFailureMessages[0].contains("Keep NoCaps running")
+            && quitFailureMessages[0].contains("quit anyway")
+            && !lifecycle.modalAlertOpen
             && lifecycle.cleanupPending
-            && lifecycle.safetyMode == .cleanupRetry(step: 0))
+            && lifecycle.safetyMode == .cleanupRetry(step: 0)
+            && lifecycle.safetyTimerArmed)
 
-    // Terminate success stops remapper, cancels timer, and returns nil.
+    // Manual quit restore failure with "Quit Anyway" cancels safety timer and returns .terminateNow (keeping cleanupPending).
+    let cancelBeforeQuitAnyway = host.cancelCount
+    let quitAnywayDecision = lifecycle.handleShouldTerminate(isSystemShutdown: false) { message in
+        check(lifecycle.modalAlertOpen && message.contains("Caps Lock could not be restored."))
+        return true
+    }
+    check(
+        quitAnywayDecision == .terminateNow
+            && !lifecycle.modalAlertOpen
+            && lifecycle.cleanupPending
+            && lifecycle.safetyMode == .off
+            && !lifecycle.safetyTimerArmed
+            && host.cancelCount > cancelBeforeQuitAnyway)
+
+    // Manual quit restore success stops remapper, cancels timer, skips alert, and returns .terminateNow.
     host.stopError = nil
     let cancelBefore = host.cancelCount
-    check(lifecycle.handleTerminate() == nil)
-    check(!lifecycle.cleanupPending && lifecycle.safetyMode == .off && host.cancelCount > cancelBefore)
+    var successPromptCalls = 0
+    let manualSuccessDecision = lifecycle.handleShouldTerminate(isSystemShutdown: false) { _ in
+        successPromptCalls += 1
+        return true
+    }
+    check(
+        manualSuccessDecision == .terminateNow && successPromptCalls == 0
+            && !lifecycle.cleanupPending && lifecycle.safetyMode == .off && !lifecycle.safetyTimerArmed
+            && host.cancelCount > cancelBefore)
+
+    // System shutdown/restart/logout restore failure NEVER blocks, NEVER shows alert, and NEVER arms cleanupRetry.
+    let sysFailHost = MockLifecycleHost()
+    let sysFailLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: sysFailHost)
+    check(!sysFailLifecycle.launch(preflightedStatus: { .granted }))
+    check(sysFailHost.isRemapperRunning && sysFailLifecycle.safetyTimerArmed)
+    let sysFailSchedulesBefore = sysFailHost.schedules.count
+    let sysFailCancelsBefore = sysFailHost.cancelCount
+    sysFailHost.stopError = NoCapsError("Journal corrupt")
+    var sysFailPromptCalls = 0
+    let sysFailDecision = sysFailLifecycle.handleShouldTerminate(isSystemShutdown: true) { _ in
+        sysFailPromptCalls += 1
+        return false
+    }
+    check(
+        sysFailDecision == .terminateNow && sysFailPromptCalls == 0
+            && !sysFailHost.isRemapperRunning && !sysFailLifecycle.enabled
+            && sysFailLifecycle.cleanupPending && sysFailLifecycle.lastError == "Journal corrupt"
+            && sysFailLifecycle.safetyMode == .off && !sysFailLifecycle.safetyTimerArmed
+            && sysFailHost.cancelCount > sysFailCancelsBefore
+            && sysFailHost.schedules.count == sysFailSchedulesBefore
+            && sysFailHost.focusModalCount == 0)
+
+    // System shutdown restore success stops remapper cleanly and returns .terminateNow.
+    let sysOkHost = MockLifecycleHost()
+    let sysOkLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: sysOkHost)
+    check(!sysOkLifecycle.launch(preflightedStatus: { .granted }))
+    let sysOkCancelsBefore = sysOkHost.cancelCount
+    var sysOkPromptCalls = 0
+    let sysOkDecision = sysOkLifecycle.handleShouldTerminate(isSystemShutdown: true) { _ in
+        sysOkPromptCalls += 1
+        return false
+    }
+    check(
+        sysOkDecision == .terminateNow && sysOkPromptCalls == 0
+            && !sysOkHost.isRemapperRunning && !sysOkLifecycle.cleanupPending
+            && sysOkLifecycle.safetyMode == .off && !sysOkLifecycle.safetyTimerArmed
+            && sysOkHost.cancelCount > sysOkCancelsBefore)
 
     // Signal termination stops remapper cleanly and cancels safety timer without hanging.
     let sigHost = MockLifecycleHost()
@@ -1120,18 +1273,20 @@ private func checkToggleSuspendedTapAndTerminate() {
 private func checkPermissionPromptFlows() {
     let capsOnError = "Turn Caps Lock off before enabling NoCaps."
 
-    // 1. openPermissions(): permission granted while guidance was open -> immediate activation failure surfaces error.
+    // 1. openPermissions() on 27.3+: permission granted while guidance was open -> immediate activation failure surfaces error.
     let grantHost = MockLifecycleHost()
     grantHost.accessStatus = .denied
     let grantLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: grantHost)
     check(grantLifecycle.launch(preflightedStatus: { .denied }))
     grantHost.startError = NoCapsError(capsOnError)
-    var guidanceStatuses: [KeyboardAccess.AccessStatus] = []
+    var guidanceTitles: [String] = []
     let grantResult = grantLifecycle.runPermissionPrompt(
         checkPermission: true,
         showActivationError: true,
-        confirmGuidance: { status in
-            guidanceStatuses.append(status)
+        openSettingsWithoutGuidance: true,
+        permissionModel: .systemProtectionOverride,
+        confirmGuidance: { guidance in
+            guidanceTitles.append(guidance.title)
             return true
         },
         requestAccess: {
@@ -1139,7 +1294,7 @@ private func checkPermissionPromptFlows() {
             return .granted
         })
     check(
-        guidanceStatuses == [.denied]
+        guidanceTitles == ["Allow Keyboard Access in System Settings"]
             && grantResult == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: capsOnError)
             && grantLifecycle.trusted && !grantLifecycle.enabled && grantLifecycle.lastError == capsOnError
             && !grantHost.isRemapperRunning)
@@ -1156,6 +1311,8 @@ private func checkPermissionPromptFlows() {
     let preGrantedResult = preGrantedLifecycle.runPermissionPrompt(
         checkPermission: true,
         showActivationError: true,
+        openSettingsWithoutGuidance: true,
+        permissionModel: .systemProtectionOverride,
         confirmGuidance: { _ in
             preGrantedGuidanceCalls += 1
             return true
@@ -1171,7 +1328,7 @@ private func checkPermissionPromptFlows() {
             && preGrantedLifecycle.trusted && !preGrantedLifecycle.enabled
             && preGrantedLifecycle.lastError == capsOnError)
 
-    // 3. openPermissions(): clicking "Later" on guidance never opens Settings or pops an error (even with prior error).
+    // 3. openPermissions() on 27.3+: clicking "Later" on guidance never opens Settings or pops an error (even with prior error).
     let laterHost = MockLifecycleHost()
     laterHost.accessStatus = .granted
     let laterLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: laterHost)
@@ -1183,8 +1340,10 @@ private func checkPermissionPromptFlows() {
     let laterResult = laterLifecycle.runPermissionPrompt(
         checkPermission: true,
         showActivationError: true,
-        confirmGuidance: { status in
-            check(status == .limitedToSelectedApps)
+        openSettingsWithoutGuidance: true,
+        permissionModel: .systemProtectionOverride,
+        confirmGuidance: { guidance in
+            check(guidance.title == "Full Keyboard Access Required")
             return false
         },
         requestAccess: {
@@ -1200,6 +1359,8 @@ private func checkPermissionPromptFlows() {
     let staleErrResult = laterLifecycle.runPermissionPrompt(
         checkPermission: true,
         showActivationError: true,
+        openSettingsWithoutGuidance: true,
+        permissionModel: .systemProtectionOverride,
         confirmGuidance: { _ in true },
         requestAccess: {
             laterHost.accessStatus = .granted
@@ -1209,7 +1370,7 @@ private func checkPermissionPromptFlows() {
         staleErrResult == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: nil)
             && laterLifecycle.trusted && !laterLifecycle.enabled && laterLifecycle.lastError == "Previous error")
 
-    // 5. openPermissions(): still untrusted after request opens System Settings without popping an error alert.
+    // 5. openPermissions() on 27.3+: still untrusted after request opens System Settings without popping an error alert.
     let deniedHost = MockLifecycleHost()
     deniedHost.accessStatus = .denied
     let deniedLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: deniedHost)
@@ -1217,6 +1378,8 @@ private func checkPermissionPromptFlows() {
     let deniedResult = deniedLifecycle.runPermissionPrompt(
         checkPermission: true,
         showActivationError: true,
+        openSettingsWithoutGuidance: true,
+        permissionModel: .systemProtectionOverride,
         confirmGuidance: { _ in true },
         requestAccess: { .denied })
     check(
@@ -1232,6 +1395,8 @@ private func checkPermissionPromptFlows() {
     let launchResult = launchLifecycle.runPermissionPrompt(
         checkPermission: false,
         showActivationError: false,
+        openSettingsWithoutGuidance: false,
+        permissionModel: .systemProtectionOverride,
         confirmGuidance: { _ in true },
         requestAccess: {
             launchHost.accessStatus = .granted
@@ -1251,6 +1416,8 @@ private func checkPermissionPromptFlows() {
     let bgResult = bgLifecycle.runPermissionPrompt(
         checkPermission: true,
         showActivationError: true,
+        openSettingsWithoutGuidance: true,
+        permissionModel: .systemProtectionOverride,
         confirmGuidance: { _ in true },
         requestAccess: { .granted })
     check(bgResult == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: nil))
@@ -1264,6 +1431,8 @@ private func checkPermissionPromptFlows() {
     let lockedResult = lockedLifecycle.runPermissionPrompt(
         checkPermission: true,
         showActivationError: true,
+        openSettingsWithoutGuidance: true,
+        permissionModel: .systemProtectionOverride,
         confirmGuidance: { _ in true },
         requestAccess: { .granted })
     check(lockedResult == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: nil))
@@ -1280,6 +1449,8 @@ private func checkPermissionPromptFlows() {
     let toggleResult = toggleLifecycle.runPermissionPrompt(
         checkPermission: false,
         showActivationError: true,
+        openSettingsWithoutGuidance: true,
+        permissionModel: .systemProtectionOverride,
         confirmGuidance: { _ in true },
         requestAccess: {
             toggleHost.accessStatus = .granted
@@ -1288,6 +1459,144 @@ private func checkPermissionPromptFlows() {
     check(
         toggleResult == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: capsOnError)
             && toggleLifecycle.trusted && !toggleLifecycle.enabled && toggleLifecycle.lastError == capsOnError)
+
+    // 9. Launch vs menu-triggered prompts across all 3 permission models:
+    // Pre-27.3 (.accessibility and .deviceControlAndDataAccess) launch suppresses auto-opening System Settings
+    // so Apple's native TCC sheet is not buried; menu actions still open System Settings.
+    for pre273Model in [KeyboardAccess.PermissionModel.accessibility, .deviceControlAndDataAccess] {
+        let firstLaunchHost = MockLifecycleHost()
+        firstLaunchHost.accessStatus = .denied
+        let firstLaunchLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: firstLaunchHost)
+        check(firstLaunchLifecycle.launch(preflightedStatus: { .denied }))
+        var launchGuidanceCalls = 0
+        var launchRequestCalls = 0
+        let firstLaunchResult = firstLaunchLifecycle.runPermissionPrompt(
+            checkPermission: false,
+            showActivationError: false,
+            openSettingsWithoutGuidance: false,
+            permissionModel: pre273Model,
+            confirmGuidance: { _ in
+                launchGuidanceCalls += 1
+                return true
+            },
+            requestAccess: {
+                launchRequestCalls += 1
+                return .denied
+            })
+        check(
+            launchGuidanceCalls == 0 && launchRequestCalls == 1
+                && firstLaunchResult == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: nil)
+                && !firstLaunchLifecycle.trusted)
+
+        // Menu "Allow Keyboard Access…" and "Enable NoCaps" still open System Settings on pre-27.3 models.
+        var menuGuidanceCalls = 0
+        var menuRequestCalls = 0
+        let menuResult = firstLaunchLifecycle.runPermissionPrompt(
+            checkPermission: true,
+            showActivationError: true,
+            openSettingsWithoutGuidance: true,
+            permissionModel: pre273Model,
+            confirmGuidance: { _ in
+                menuGuidanceCalls += 1
+                return true
+            },
+            requestAccess: {
+                menuRequestCalls += 1
+                return .denied
+            })
+        check(
+            menuGuidanceCalls == 0 && menuRequestCalls == 1
+                && menuResult == AppLifecycle.PermissionPromptResult(shouldOpenSettings: true, errorToShow: nil)
+                && !firstLaunchLifecycle.trusted)
+
+        // Pre-27.3 menu toggleEnabled() -> prompt opens System Settings when still denied, or surfaces activation error when granted.
+        let togglePreHost = MockLifecycleHost()
+        togglePreHost.accessStatus = .denied
+        let togglePreLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: togglePreHost)
+        check(togglePreLifecycle.launch(preflightedStatus: { .denied }))
+        check(!togglePreLifecycle.toggleEnabled())
+        check(togglePreLifecycle.toggleEnabled())
+        let togglePreDenied = togglePreLifecycle.runPermissionPrompt(
+            checkPermission: false,
+            showActivationError: true,
+            openSettingsWithoutGuidance: true,
+            permissionModel: pre273Model,
+            confirmGuidance: { _ in
+                failCheck("Pre-27.3 model must not invoke guidance alert")
+            },
+            requestAccess: { .denied })
+        check(togglePreDenied == AppLifecycle.PermissionPromptResult(shouldOpenSettings: true, errorToShow: nil))
+
+        togglePreHost.startError = NoCapsError(capsOnError)
+        let togglePreGranted = togglePreLifecycle.runPermissionPrompt(
+            checkPermission: false,
+            showActivationError: true,
+            openSettingsWithoutGuidance: true,
+            permissionModel: pre273Model,
+            confirmGuidance: { _ in
+                failCheck("Pre-27.3 model must not invoke guidance alert")
+            },
+            requestAccess: {
+                togglePreHost.accessStatus = .granted
+                return .granted
+            })
+        check(
+            togglePreGranted == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: capsOnError)
+                && togglePreLifecycle.trusted && !togglePreLifecycle.enabled
+                && togglePreLifecycle.lastError == capsOnError)
+    }
+
+    // macOS 27.3+ (.systemProtectionOverride) launch still opens System Settings once the user clicks
+    // "Open Privacy & Security" on the guidance alert, and skips when the user clicks "Later".
+    for (status, expectedTitle) in [
+        (KeyboardAccess.AccessStatus.denied, "Allow Keyboard Access in System Settings"),
+        (.limitedToSelectedApps, "Full Keyboard Access Required"),
+    ] {
+        let launch273Host = MockLifecycleHost()
+        launch273Host.accessStatus = status
+        let launch273Lifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: launch273Host)
+        check(launch273Lifecycle.launch(preflightedStatus: { status }))
+
+        var declinedGuidanceCalls = 0
+        var declinedRequestCalls = 0
+        let declinedLaunch = launch273Lifecycle.runPermissionPrompt(
+            checkPermission: false,
+            showActivationError: false,
+            openSettingsWithoutGuidance: false,
+            permissionModel: .systemProtectionOverride,
+            confirmGuidance: { guidance in
+                declinedGuidanceCalls += 1
+                check(guidance.title == expectedTitle)
+                return false
+            },
+            requestAccess: {
+                declinedRequestCalls += 1
+                return status
+            })
+        check(
+            declinedGuidanceCalls == 1 && declinedRequestCalls == 0
+                && declinedLaunch == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: nil))
+
+        var confirmedGuidanceCalls = 0
+        var confirmedRequestCalls = 0
+        let confirmedLaunch = launch273Lifecycle.runPermissionPrompt(
+            checkPermission: false,
+            showActivationError: false,
+            openSettingsWithoutGuidance: false,
+            permissionModel: .systemProtectionOverride,
+            confirmGuidance: { guidance in
+                confirmedGuidanceCalls += 1
+                check(guidance.title == expectedTitle)
+                return true
+            },
+            requestAccess: {
+                confirmedRequestCalls += 1
+                return status
+            })
+        check(
+            confirmedGuidanceCalls == 1 && confirmedRequestCalls == 1
+                && confirmedLaunch == AppLifecycle.PermissionPromptResult(shouldOpenSettings: true, errorToShow: nil))
+    }
 }
 
 private func checkModalReentrancyGuards() {
@@ -1332,6 +1641,8 @@ private func checkModalReentrancyGuards() {
     let blockedPrompt = lifecycle.runPermissionPrompt(
         checkPermission: true,
         showActivationError: true,
+        openSettingsWithoutGuidance: true,
+        permissionModel: .systemProtectionOverride,
         confirmGuidance: { _ in
             blockedGuidanceCalls += 1
             return true
@@ -1361,14 +1672,18 @@ private func checkModalReentrancyGuards() {
     let promptResult = permLifecycle.runPermissionPrompt(
         checkPermission: false,
         showActivationError: true,
-        confirmGuidance: { status in
-            check(status == .denied)
+        openSettingsWithoutGuidance: true,
+        permissionModel: .systemProtectionOverride,
+        confirmGuidance: { guidance in
+            check(guidance.title == "Allow Keyboard Access in System Settings")
             return permLifecycle.performModalAlert(fallback: false) {
                 check(permLifecycle.modalAlertOpen && permLifecycle.isModalAlertOpen)
                 // Re-entrant "Allow Keyboard Access…" focuses existing modal and skips requestAccess().
                 let reentrantPrompt = permLifecycle.runPermissionPrompt(
                     checkPermission: true,
                     showActivationError: true,
+                    openSettingsWithoutGuidance: true,
+                    permissionModel: .systemProtectionOverride,
                     confirmGuidance: { _ in
                         nestedGuidanceCalls += 1
                         return true
@@ -1416,6 +1731,8 @@ private func checkModalReentrancyGuards() {
     let reqResult = reqLifecycle.runPermissionPrompt(
         checkPermission: false,
         showActivationError: true,
+        openSettingsWithoutGuidance: true,
+        permissionModel: .accessibility,
         confirmGuidance: { _ in true },
         requestAccess: {
             check(reqLifecycle.focusExistingModalAlert() && reqHost.focusModalCount == 1)
@@ -1423,6 +1740,8 @@ private func checkModalReentrancyGuards() {
             let nested = reqLifecycle.runPermissionPrompt(
                 checkPermission: true,
                 showActivationError: true,
+                openSettingsWithoutGuidance: true,
+                permissionModel: .accessibility,
                 confirmGuidance: { _ in true },
                 requestAccess: {
                     concurrentRequests += 1
@@ -1437,24 +1756,72 @@ private func checkModalReentrancyGuards() {
         reqResult == AppLifecycle.PermissionPromptResult(shouldOpenSettings: true, errorToShow: nil)
             && !reqLifecycle.focusExistingModalAlert())
 
-    // 5. Termination while a modal is open still restores Caps Lock cleanly; restore failure focuses existing modal.
+    // 5. Termination while a modal is open:
+    // - Manual quit restore failure focuses the existing modal without stacking and cancels termination.
+    // - System shutdown restore failure still terminates immediately without focusing or showing any modal.
+    // - Manual quit restore success terminates cleanly.
     let termHost = MockLifecycleHost()
     let termLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: termHost)
     check(!termLifecycle.launch(preflightedStatus: { .granted }))
     termLifecycle.performModalAlert(fallback: ()) {
         termHost.stopError = NoCapsError("Restore blocked")
-        let failMessage = termLifecycle.handleTerminate()
+        var stackedQuitPromptCalls = 0
+        let manualFailDecision = termLifecycle.handleShouldTerminate(isSystemShutdown: false) { _ in
+            stackedQuitPromptCalls += 1
+            return true
+        }
         check(
-            failMessage != nil && termLifecycle.cleanupPending
+            manualFailDecision == .terminateCancel && stackedQuitPromptCalls == 0
+                && termHost.focusModalCount == 1
+                && termLifecycle.cleanupPending
                 && termLifecycle.safetyMode == .cleanupRetry(step: 0))
-        var stackedErrorRan = false
-        termLifecycle.performModalAlert(fallback: ()) { stackedErrorRan = true }
-        check(!stackedErrorRan && termHost.focusModalCount == 1)
+
+        let schedulesBeforeSystemQuit = termHost.schedules.count
+        let systemFailDecision = termLifecycle.handleShouldTerminate(isSystemShutdown: true) { _ in
+            stackedQuitPromptCalls += 1
+            return false
+        }
+        check(
+            systemFailDecision == .terminateNow && stackedQuitPromptCalls == 0
+                && termHost.focusModalCount == 1
+                && termLifecycle.cleanupPending
+                && termLifecycle.safetyMode == .off && !termLifecycle.safetyTimerArmed
+                && termHost.schedules.count == schedulesBeforeSystemQuit)
 
         termHost.stopError = nil
-        check(termLifecycle.handleTerminate() == nil)
+        check(termLifecycle.handleShouldTerminate(isSystemShutdown: false) == .terminateNow)
         check(!termHost.isRemapperRunning && !termLifecycle.cleanupPending && termLifecycle.safetyMode == .off)
     }
+
+    // External modal window (NSApp.modalWindow != nil) also suppresses manual Quit alert and returns .terminateCancel,
+    // while re-entrant menu actions inside the manual Quit alert focus the alert without stacking.
+    let extModalHost = MockLifecycleHost()
+    let extModalLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: extModalHost)
+    check(!extModalLifecycle.launch(preflightedStatus: { .granted }))
+    extModalHost.hasModalWindow = true
+    extModalHost.stopError = NoCapsError("Restore blocked")
+    var extQuitPromptCalls = 0
+    check(
+        extModalLifecycle.handleShouldTerminate(isSystemShutdown: false) { _ in
+            extQuitPromptCalls += 1
+            return true
+        } == .terminateCancel)
+    check(
+        extQuitPromptCalls == 0 && extModalHost.focusModalCount == 1
+            && extModalLifecycle.cleanupPending && extModalLifecycle.safetyMode == .cleanupRetry(step: 0))
+    extModalHost.hasModalWindow = false
+
+    let quitAlertDecision = extModalLifecycle.handleShouldTerminate(isSystemShutdown: false) { _ in
+        check(extModalLifecycle.modalAlertOpen && extModalLifecycle.isModalAlertOpen)
+        check(!extModalLifecycle.toggleEnabled() && extModalHost.focusModalCount == 2)
+        var stacked = false
+        extModalLifecycle.performModalAlert(fallback: ()) { stacked = true }
+        check(!stacked && extModalHost.focusModalCount == 3)
+        return true
+    }
+    check(
+        quitAlertDecision == .terminateNow && !extModalLifecycle.modalAlertOpen
+            && extModalLifecycle.safetyMode == .off && !extModalLifecycle.safetyTimerArmed)
 
     // 6. Signal termination while a modal is open still stops remapper and cancels safety timer immediately.
     let sigModalHost = MockLifecycleHost()
