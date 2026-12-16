@@ -24,6 +24,7 @@ namespace {
 constexpr wchar_t appTitle[] = L"NoCaps " NOCAPS_VERSION;
 constexpr wchar_t windowClass[] = L"NoCaps.Native.Windows";
 constexpr wchar_t loginKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t capsLockOnError[] = L"Turn Caps Lock off before enabling NoCaps.";
 constexpr DWORD modulePathCapacity = 32768;
 constexpr ULONG_PTR marker = 0x4E6F4361;
 constexpr UINT trayMessage = WM_APP + 1;
@@ -49,6 +50,7 @@ bool sessionActive = true;
 bool sleeping = false;
 bool endingSession = false;
 bool modalUiOpen = false;
+bool sessionNotificationRegistered = false;
 
 HWND window = nullptr;
 HHOOK hook = nullptr;
@@ -77,10 +79,13 @@ decltype(&Shell_NotifyIconW) shellNotifyIcon = Shell_NotifyIconW;
 decltype(&SetWindowsHookExW) setWindowsHookEx = SetWindowsHookExW;
 decltype(&UnhookWindowsHookEx) unhookWindowsHookEx = UnhookWindowsHookEx;
 decltype(&GetAsyncKeyState) getAsyncKeyState = GetAsyncKeyState;
+decltype(&GetKeyState) getKeyState = GetKeyState;
 decltype(&CallNextHookEx) callNextHookEx = CallNextHookEx;
 decltype(&SetProcessWorkingSetSizeEx) setProcessWorkingSetSizeEx = SetProcessWorkingSetSizeEx;
 decltype(&LoadImageW) loadImage = LoadImageW;
 decltype(&DestroyIcon) destroyIcon = DestroyIcon;
+decltype(&MessageBoxW) messageBox = MessageBoxW;
+decltype(&DestroyWindow) destroyWindow = DestroyWindow;
 #else
 #define sendInput SendInput
 #define setTimer SetTimer
@@ -96,10 +101,13 @@ decltype(&DestroyIcon) destroyIcon = DestroyIcon;
 #define setWindowsHookEx SetWindowsHookExW
 #define unhookWindowsHookEx UnhookWindowsHookEx
 #define getAsyncKeyState GetAsyncKeyState
+#define getKeyState GetKeyState
 #define callNextHookEx CallNextHookEx
 #define setProcessWorkingSetSizeEx SetProcessWorkingSetSizeEx
 #define loadImage LoadImageW
 #define destroyIcon DestroyIcon
+#define messageBox MessageBoxW
+#define destroyWindow DestroyWindow
 #endif
 
 class ScopedFlag {
@@ -141,6 +149,8 @@ public:
     LaunchCommand& operator=(const LaunchCommand&) = delete;
 
     bool load() noexcept {
+        data_ = nullptr;
+        length_ = 0;
         DWORD length = GetModuleFileNameW(nullptr, shortBuffer_ + 1, MAX_PATH);
         wchar_t* buffer = shortBuffer_;
         if (length == MAX_PATH) {
@@ -251,7 +261,7 @@ UINT safetyTimerIntervalNeeded() noexcept {
     if (behavior.isHoldingControl() || control.syntheticLeftDown || escapeReleasePending) return fastSafetyInterval;
     if (enabled && sessionActive && !sleeping && !endingSession && !acceptingInput) return fastSafetyInterval;
     // Poll less frequently when only retrying tray registration or when SetWinEventHook failed.
-    if (!lastTrayStatus || (enabled && sessionActive && !sleeping && !endingSession && !desktopHook)) {
+    if (!endingSession && (!lastTrayStatus || (enabled && sessionActive && !sleeping && !desktopHook))) {
         return slowSafetyInterval;
     }
     return 0;
@@ -302,9 +312,11 @@ bool inputDesktopIsActive() {
     closeDesktop(desktop);
     if (!haveInputName) return false;
     if (!threadDesktopNameBytes) {
+        const HDESK threadDesktop = getThreadDesktop(GetCurrentThreadId());
         DWORD bytes = 0;
-        if (getUserObjectInformation(getThreadDesktop(GetCurrentThreadId()), UOI_NAME,
-                                     threadDesktopName, sizeof(threadDesktopName), &bytes) == FALSE
+        if (!threadDesktop
+            || getUserObjectInformation(threadDesktop, UOI_NAME,
+                                        threadDesktopName, sizeof(threadDesktopName), &bytes) == FALSE
             || bytes == 0 || bytes > sizeof(threadDesktopName)) {
             return false;
         }
@@ -323,11 +335,24 @@ inline INPUT keyInput(WORD key, bool up) noexcept {
     return input;
 }
 
-void fail(const wchar_t* message) {
+void setFailure(const wchar_t* message) noexcept {
     acceptingInput = false;
     enabled = false;
     lastError = message;
+}
+
+void fail(const wchar_t* message) {
+    setFailure(message);
     postMessage(window, refreshMessage, 0, 0);
+}
+
+void showWarning(HWND owner, const wchar_t* message) {
+    if (!message || modalUiOpen) return;
+    {
+        ScopedFlag guard(modalUiOpen);
+        messageBox(owner, message, L"NoCaps", MB_OK | MB_ICONWARNING);
+    }
+    if (!behavior.isPressed()) trimWorkingSet();
 }
 
 bool releaseKey(WORD key) {
@@ -362,19 +387,20 @@ void cancelPress() {
 bool sendAction(KeyAction action, const KBDLLHOOKSTRUCT* chord = nullptr) {
     INPUT inputs[2];
     UINT count = 0;
+    bool pressedControl = false;
     switch (action) {
     case KeyAction::none:
         return false;
     case KeyAction::controlDown:
         if (!control.press()) return false;
+        pressedControl = true;
         inputs[count++] = keyInput(VK_LCONTROL, false);
         if (chord) {
-            const WORD scan = static_cast<WORD>(chord->scanCode);
             // Pause uses an E1 scan sequence rather than an extended E0 key.
-            const bool useScan = scan != 0 && scan <= 0xFF && chord->vkCode != VK_PAUSE;
+            const bool useScan = chord->scanCode != 0 && chord->scanCode <= 0xFFu && chord->vkCode != VK_PAUSE;
             auto replay = keyInput(useScan ? WORD{0} : static_cast<WORD>(chord->vkCode), false);
             if (useScan) {
-                replay.ki.wScan = scan;
+                replay.ki.wScan = static_cast<WORD>(chord->scanCode);
                 replay.ki.dwFlags = KEYEVENTF_SCANCODE;
             }
             if (chord->flags & LLKHF_EXTENDED) replay.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
@@ -382,7 +408,10 @@ bool sendAction(KeyAction action, const KBDLLHOOKSTRUCT* chord = nullptr) {
         }
         break;
     case KeyAction::controlTap:
-        if (control.press()) inputs[count++] = keyInput(VK_LCONTROL, false);
+        if (control.press()) {
+            pressedControl = true;
+            inputs[count++] = keyInput(VK_LCONTROL, false);
+        }
         [[fallthrough]];
     case KeyAction::controlUp:
         if (!control.needsRelease()) {
@@ -394,10 +423,12 @@ bool sendAction(KeyAction action, const KBDLLHOOKSTRUCT* chord = nullptr) {
     case KeyAction::escape:
         inputs[count++] = keyInput(VK_ESCAPE, false);
         inputs[count++] = keyInput(VK_ESCAPE, true);
-        escapeReleasePending = true;
         break;
     }
-    if (sendInput(count, inputs, sizeof(INPUT)) != count) {
+    const UINT sent = sendInput(count, inputs, sizeof(INPUT));
+    if (sent != count) {
+        if (sent == 0 && pressedControl) control.released();
+        if (action == KeyAction::escape && sent == 1) escapeReleasePending = true;
         fail(L"Windows could not send a key. NoCaps is paused. Elevated apps and secure desktops are not supported.");
         return false;
     }
@@ -425,12 +456,14 @@ bool interceptTrackedKey(const KBDLLHOOKSTRUCT& key, bool down) {
     const bool caps = vk == VK_CAPITAL;
     const bool leftControl = !caps && (vk == VK_LCONTROL || (vk == VK_CONTROL && !(key.flags & LLKHF_EXTENDED)));
     if (!acceptingInput) {
+        capsDown = false;
         if (leftControl) control.physicalEvent(down, false);
         return false;
     }
     if (caps && down && capsDown) return true;
     if ((caps || behavior.isPressed()) && !inputDesktopIsActive()) {
         acceptingInput = false;
+        capsDown = false;
         if (leftControl) control.physicalEvent(down, false);
         cancelPress();
         postMessage(window, refreshMessage, 0, 0);
@@ -441,6 +474,7 @@ bool interceptTrackedKey(const KBDLLHOOKSTRUCT& key, bool down) {
     if (caps) {
         // shortcut: hooks merge keyboards; overlapping Caps presses need a per-device driver.
         if (!down) {
+            if (!capsDown && !behavior.isPressed()) return false;
             capsDown = false;
             KeyAction action;
             if (behavior.isPending()) {
@@ -452,6 +486,11 @@ bool interceptTrackedKey(const KBDLLHOOKSTRUCT& key, bool down) {
             sendAction(action);
             updateSafetyTimer();
         } else {
+            if (getKeyState(VK_CAPITAL) & 1) {
+                cancelPress();
+                fail(capsLockOnError);
+                return false;
+            }
             capsDown = true;
             behavior.press(tickCount());
             if (!setTimer(window, holdTimer, static_cast<UINT>(KeyBehavior::holdDelay), nullptr)) {
@@ -499,7 +538,9 @@ bool launchesAtLogin(const LaunchCommand& command) {
     DWORD bytes = sizeof(value);
     const LSTATUS result = RegGetValueW(HKEY_CURRENT_USER, loginKey, L"NoCaps", RRF_RT_REG_SZ,
                                         nullptr, value, &bytes);
-    if (result == ERROR_SUCCESS) return wideStringsEqual(value, command.data());
+    if (result == ERROR_SUCCESS) {
+        return bytes >= static_cast<DWORD>(sizeof(wchar_t)) && wideStringsEqual(value, command.data());
+    }
     if (result != ERROR_MORE_DATA || bytes < expectedBytes
         || bytes > (modulePathCapacity + 3) * static_cast<DWORD>(sizeof(wchar_t))) {
         return false;
@@ -511,10 +552,10 @@ bool launchesAtLogin(const LaunchCommand& command) {
     bytes = capacity;
     return RegGetValueW(HKEY_CURRENT_USER, loginKey, L"NoCaps", RRF_RT_REG_SZ,
                         nullptr, longValue.get(), &bytes) == ERROR_SUCCESS
-        && wideStringsEqual(longValue.get(), command.data());
+        && bytes >= static_cast<DWORD>(sizeof(wchar_t)) && wideStringsEqual(longValue.get(), command.data());
 }
 
-void toggleLogin() {
+bool toggleLogin() {
     LSTATUS result = ERROR_OUTOFMEMORY;
     {
         LaunchCommand command;
@@ -525,14 +566,10 @@ void toggleLogin() {
                                   command.byteLength());
         }
     }
-    if (result != ERROR_SUCCESS) {
-        lastError = L"Could not change Launch at Login.";
-        if (!modalUiOpen) {
-            ScopedFlag guard(modalUiOpen);
-            MessageBoxW(window, lastError, L"NoCaps", MB_OK | MB_ICONWARNING);
-        }
-    }
+    const bool failed = result != ERROR_SUCCESS;
+    if (failed) showWarning(window, L"Could not change Launch at Login.");
     refresh();
+    return !failed;
 }
 
 NOTIFYICONDATAW trayIcon(HWND owner) noexcept {
@@ -598,6 +635,7 @@ void updateTray() {
 
 void stopHook() {
     acceptingInput = false;
+    capsDown = false;
     cancelPress();
     if (hook) unhookWindowsHookEx(hook);
     hook = nullptr;
@@ -606,17 +644,29 @@ void stopHook() {
 void refresh() {
     const bool canRemap = enabled && sessionActive && !sleeping && !endingSession && inputDesktopIsActive();
     if (!canRemap || !acceptingInput) stopHook();
-    // Finish pending releases and wait for Caps to come up before installing the hook.
-    if (canRemap && !hook && releaseKeys() && !(getAsyncKeyState(VK_CAPITAL) & 0x8000)) {
-        capsDown = false;
-        control.physicalLeftDown = (getAsyncKeyState(VK_LCONTROL) & 0x8000) != 0;
-        hook = setWindowsHookEx(WH_KEYBOARD_LL, keyboardHook, GetModuleHandleW(nullptr), 0);
-        if (!hook) fail(L"Windows could not start the keyboard listener.");
-        acceptingInput = hook != nullptr;
+    // Finish pending releases, require Caps Lock off, and wait for Caps to come up before installing the hook.
+    if (canRemap && !hook && releaseKeys()) {
+        if (getKeyState(VK_CAPITAL) & 1) {
+            setFailure(capsLockOnError);
+        } else if (!(getAsyncKeyState(VK_CAPITAL) & 0x8000)) {
+            capsDown = false;
+            control.physicalLeftDown = (getAsyncKeyState(VK_LCONTROL) & 0x8000) != 0;
+            hook = setWindowsHookEx(WH_KEYBOARD_LL, keyboardHook, GetModuleHandleW(nullptr), 0);
+            if (!hook) setFailure(L"Windows could not start the keyboard listener.");
+            acceptingInput = hook != nullptr;
+        }
     }
     updateTray();
     if (const UINT interval = safetyTimerIntervalNeeded()) {
-        if (!startSafetyTimer(interval) && enabled) fail(L"Windows could not start the safety timer.");
+        if (!startSafetyTimer(interval) && enabled) {
+            setFailure(L"Windows could not start the safety timer.");
+            stopHook();
+            updateTray();
+            if (!safetyTimerIntervalNeeded()) {
+                stopSafetyTimer();
+                if (!acceptingInput && !hook) trimWorkingSet();
+            }
+        }
     } else {
         stopSafetyTimer();
         // Only trim during refresh when dormant (paused, locked, sleeping, or ending session)
@@ -733,20 +783,19 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
             enabled = !enabled;
             lastError = nullptr;
             refresh();
-            if ((acceptingInput || safetyTimerRunning) && !behavior.isPressed()) trimWorkingSet();
+            if (lastError) {
+                showWarning(handle, lastError);
+            } else if ((acceptingInput || safetyTimerRunning) && !behavior.isPressed()) {
+                trimWorkingSet();
+            }
             break;
         case loginCommand:
-            toggleLogin();
-            if ((acceptingInput || safetyTimerRunning) && !behavior.isPressed()) trimWorkingSet();
+            if (toggleLogin() && (acceptingInput || safetyTimerRunning) && !behavior.isPressed()) {
+                trimWorkingSet();
+            }
             break;
         case errorCommand:
-            if (lastError && !modalUiOpen) {
-                {
-                    ScopedFlag guard(modalUiOpen);
-                    MessageBoxW(handle, lastError, L"NoCaps", MB_OK | MB_ICONWARNING);
-                }
-                if (!behavior.isPressed()) trimWorkingSet();
-            }
+            showWarning(handle, lastError);
             break;
         case quitCommand:
             SendMessageW(handle, WM_CLOSE, 0, 0);
@@ -757,11 +806,13 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
         if (wParam == holdTimer) {
             killTimer(handle, holdTimer);
             if (!acceptingInput) {
+                capsDown = false;
                 cancelPress();
             } else if (!behavior.isPending()) {
                 return 0;
             } else if (!inputDesktopIsActive()) {
                 acceptingInput = false;
+                capsDown = false;
                 cancelPress();
                 postMessage(handle, refreshMessage, 0, 0);
             } else {
@@ -778,7 +829,13 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
         handlePowerBroadcast(wParam);
         return TRUE;
     case WM_DEVICECHANGE:
-        if (wParam == DBT_DEVNODES_CHANGED || wParam == DBT_DEVICEREMOVECOMPLETE) cancelPress();
+        if (wParam == DBT_DEVNODES_CHANGED || wParam == DBT_DEVICEREMOVECOMPLETE) {
+            cancelPress();
+            if (!control.syntheticLeftDown) {
+                control.physicalLeftDown = (getAsyncKeyState(VK_LCONTROL) & 0x8000) != 0;
+            }
+            if (!(getAsyncKeyState(VK_CAPITAL) & 0x8000)) capsDown = false;
+        }
         return TRUE;
     case WM_QUERYENDSESSION:
         endingSession = true;
@@ -786,28 +843,25 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
         return TRUE;
     case WM_ENDSESSION:
         if (wParam) {
-            DestroyWindow(handle);
+            endingSession = true;
+            destroyWindow(handle);
         } else {
             endingSession = false;
             refresh();
         }
         return 0;
     case WM_CLOSE:
-        acceptingInput = false;
-        cancelPress();
-        if (!releaseKeys()) {
+        stopHook();
+        if (control.syntheticLeftDown || escapeReleasePending) {
             enabled = false;
-            lastError = L"Control could not be released. Return to your normal desktop and try quitting again.";
-            refresh();
-            if (!modalUiOpen) {
-                {
-                    ScopedFlag guard(modalUiOpen);
-                    MessageBoxW(handle, lastError, L"NoCaps", MB_OK | MB_ICONWARNING);
-                }
-                if (!behavior.isPressed()) trimWorkingSet();
-            }
+            lastError = control.syntheticLeftDown
+                ? L"Control could not be released. Return to your normal desktop and try quitting again."
+                : L"Escape could not be released. Return to your normal desktop and try quitting again.";
+            updateTray();
+            updateSafetyTimer();
+            showWarning(handle, lastError);
         } else {
-            DestroyWindow(handle);
+            destroyWindow(handle);
         }
         return 0;
     case WM_DESTROY: {
@@ -815,9 +869,13 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
         if (desktopHook) UnhookWinEvent(desktopHook);
         desktopHook = nullptr;
         stopSafetyTimer();
-        WTSUnRegisterSessionNotification(handle);
+        if (sessionNotificationRegistered) {
+            WTSUnRegisterSessionNotification(handle);
+            sessionNotificationRegistered = false;
+        }
         auto tray = trayIcon(handle);
         shellNotifyIcon(NIM_DELETE, &tray);
+        lastTrayStatus = nullptr;
         if (icon) {
             destroyIcon(icon);
             icon = nullptr;
@@ -843,22 +901,25 @@ int run(HINSTANCE instance) {
     type.hInstance = instance;
     type.lpszClassName = windowClass;
     if (!RegisterClassW(&type)) return 1;
-    taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     window = CreateWindowExW(WS_EX_TOOLWINDOW, windowClass, L"NoCaps", WS_OVERLAPPED,
                              0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
     const UINT initialDpi = window ? windowDpi(window) : 0;
     icon = window ? loadTrayIcon(instance, initialDpi) : nullptr;
     iconDpi = icon ? initialDpi : 0;
     if (!window || !icon) {
-        MessageBoxW(nullptr, L"Windows could not create the NoCaps tray app.", L"NoCaps", MB_OK | MB_ICONERROR);
-        if (window) DestroyWindow(window);
+        enabled = false;
+        messageBox(nullptr, L"Windows could not create the NoCaps tray app.", L"NoCaps", MB_OK | MB_ICONERROR);
+        if (window) destroyWindow(window);
         return 1;
     }
     if (!WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION)) {
-        MessageBoxW(window, L"Windows could not monitor session changes safely.", L"NoCaps", MB_OK | MB_ICONERROR);
-        DestroyWindow(window);
+        enabled = false;
+        messageBox(window, L"Windows could not monitor session changes safely.", L"NoCaps", MB_OK | MB_ICONERROR);
+        destroyWindow(window);
         return 1;
     }
+    sessionNotificationRegistered = true;
+    taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     desktopHook = SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, nullptr,
                                   desktopSwitched, 0, 0, WINEVENT_OUTOFCONTEXT);
     refresh();

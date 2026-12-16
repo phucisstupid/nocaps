@@ -50,6 +50,20 @@ int main() {
     handoff.released();
     assert(!handoff.syntheticLeftDown && !handoff.needsRelease());
 
+    // Orphan physical key-up while idle passes through; while Caps holds Control it is suppressed and transfers ownership.
+    ControlState orphanUp;
+    assert(!orphanUp.physicalEvent(false, false) && !orphanUp.physicalLeftDown && !orphanUp.syntheticLeftDown);
+    assert(orphanUp.physicalEvent(false, true) && !orphanUp.physicalLeftDown && orphanUp.syntheticLeftDown && orphanUp.needsRelease());
+    orphanUp.released();
+    assert(!orphanUp.syntheticLeftDown && !orphanUp.needsRelease());
+
+    // Rollback of synthetic press (e.g. SendInput returned 0) leaves ControlState completely clean.
+    ControlState rollback;
+    assert(rollback.press() && rollback.syntheticLeftDown && rollback.needsRelease());
+    rollback.released();
+    assert(!rollback.syntheticLeftDown && !rollback.needsRelease());
+    assert(rollback.press() && rollback.syntheticLeftDown);
+
     KeyBehavior key;
     assert(key.release(0) == KeyAction::none && key.promote() == KeyAction::none);
     key.press(1000);

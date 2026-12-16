@@ -31,6 +31,11 @@ struct TrayCall { DWORD message; UINT flags; UINT version; HICON icon; std::wstr
 std::vector<TrayCall> trayCalls;
 bool traySucceeds = true;
 int hookInstalls = 0, hookUninstalls = 0, nextHookCalls = 0;
+bool hookInstallSucceeds = true;
+SHORT fakeAsyncCapsState = 0, fakeAsyncLeftControlState = 0;
+SHORT fakeCapsKeyState = 0;
+int messageBoxCalls = 0, destroyWindowCalls = 0;
+std::wstring lastMessageBoxText;
 bool loadImageSucceeds = true;
 int loadImageCalls = 0, destroyIconCalls = 0;
 int lastIconWidth = 0, lastIconHeight = 0;
@@ -95,10 +100,24 @@ BOOL WINAPI mockShellNotify(DWORD msg, PNOTIFYICONDATAW d) {
     trayCalls.push_back({msg, d->uFlags, d->uVersion, d->hIcon, d->szTip});
     return traySucceeds ? TRUE : FALSE;
 }
-HHOOK WINAPI mockSetHook(int, HOOKPROC, HINSTANCE, DWORD) { ++hookInstalls; return fakeKeyHook(); }
+HHOOK WINAPI mockSetHook(int, HOOKPROC, HINSTANCE, DWORD) {
+    ++hookInstalls;
+    return hookInstallSucceeds ? fakeKeyHook() : nullptr;
+}
 BOOL WINAPI mockUnhook(HHOOK h) { assert(h == fakeKeyHook()); ++hookUninstalls; return TRUE; }
-SHORT WINAPI mockKeyState(int) { return 0; }
+SHORT WINAPI mockAsyncKeyState(int vk) {
+    if (vk == VK_CAPITAL) return fakeAsyncCapsState;
+    if (vk == VK_LCONTROL) return fakeAsyncLeftControlState;
+    return 0;
+}
+SHORT WINAPI mockGetKeyState(int vk) { return vk == VK_CAPITAL ? fakeCapsKeyState : 0; }
 LRESULT WINAPI mockNextHook(HHOOK, int, WPARAM, LPARAM) { ++nextHookCalls; return 0; }
+int WINAPI mockMessageBox(HWND, LPCWSTR text, LPCWSTR, UINT) {
+    ++messageBoxCalls;
+    lastMessageBoxText = text ? text : L"";
+    return IDOK;
+}
+BOOL WINAPI mockDestroyWindow(HWND) { ++destroyWindowCalls; return TRUE; }
 HANDLE WINAPI mockLoadImage(HINSTANCE, LPCWSTR, UINT type, int cx, int cy, UINT) {
     assert(type == IMAGE_ICON);
     ++loadImageCalls;
@@ -117,7 +136,7 @@ void resetCheck() {
     behavior = KeyBehavior{};
     control = ControlState{};
     acceptingInput = enabled = sessionActive = true;
-    sleeping = endingSession = modalUiOpen = capsDown = escapeReleasePending = safetyTimerRunning = false;
+    sleeping = endingSession = modalUiOpen = sessionNotificationRegistered = capsDown = escapeReleasePending = safetyTimerRunning = false;
     safetyTimerInterval = 0;
     lastError = nullptr;
     lastTrayStatus = L"Active";
@@ -142,6 +161,10 @@ void resetCheck() {
     fakeInputDesktop = fakeThreadDesktop = L"Default";
     trayCalls.clear();
     hookInstalls = hookUninstalls = nextHookCalls = 0;
+    hookInstallSucceeds = true;
+    fakeAsyncCapsState = fakeAsyncLeftControlState = fakeCapsKeyState = 0;
+    messageBoxCalls = destroyWindowCalls = 0;
+    lastMessageBoxText.clear();
     loadImageSucceeds = true;
     loadImageCalls = destroyIconCalls = 0;
     lastIconWidth = lastIconHeight = 0;
@@ -175,11 +198,14 @@ int main() {
     shellNotifyIcon = mockShellNotify;
     setWindowsHookEx = mockSetHook;
     unhookWindowsHookEx = mockUnhook;
-    getAsyncKeyState = mockKeyState;
+    getAsyncKeyState = mockAsyncKeyState;
+    getKeyState = mockGetKeyState;
     callNextHookEx = mockNextHook;
     setProcessWorkingSetSizeEx = mockSetProcessWorkingSetSizeEx;
     loadImage = mockLoadImage;
     destroyIcon = mockDestroyIcon;
+    messageBox = mockMessageBox;
+    destroyWindow = mockDestroyWindow;
 
     // 1. Desktop cache, secure-desktop rejection, and dual-rate coalescable safety timer.
     resetCheck();
@@ -551,6 +577,263 @@ int main() {
     assert(trayCalls.size() == 2 && trayCalls[0].message == NIM_ADD && trayCalls[0].icon == icon
            && trayCalls[1].message == NIM_SETVERSION);
     assert(lastTrayStatus != nullptr && workingSetTrims == 0);
+
+    // 6. Caps Lock toggle-state parity across launch, wake, unlock, desktop switch, toggleCommand, and active hook.
+    resetCheck();
+    acceptingInput = false;
+    lastTrayStatus = nullptr;
+    fakeCapsKeyState = 1;
+    refresh();
+    assert(!enabled && !acceptingInput && hook == nullptr && hookInstalls == 0);
+    assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError));
+    assert(!safetyTimerRunning && workingSetTrims == 1 && messageBoxCalls == 0);
+    assert(!trayCalls.empty() && trayCalls[0].tip.find(L"Needs attention") != std::wstring::npos);
+
+    // Caps Lock toggled ON while also physically held still fails immediately without installing the hook.
+    resetCheck();
+    acceptingInput = false;
+    fakeCapsKeyState = 1;
+    fakeAsyncCapsState = static_cast<SHORT>(0x8000);
+    refresh();
+    assert(!enabled && !acceptingInput && hook == nullptr && hookInstalls == 0);
+    assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError) && messageBoxCalls == 0);
+
+    // Caps Lock toggled OFF while physically held waits cleanly and installs once released.
+    resetCheck();
+    acceptingInput = false;
+    fakeAsyncCapsState = static_cast<SHORT>(0x8000);
+    refresh();
+    assert(enabled && !acceptingInput && hook == nullptr && hookInstalls == 0 && lastError == nullptr);
+    assert(safetyTimerRunning && safetyTimerInterval == fastSafetyInterval && messageBoxCalls == 0);
+    fakeAsyncCapsState = 0;
+    refresh();
+    assert(enabled && acceptingInput && hook == fakeKeyHook() && hookInstalls == 1 && !safetyTimerRunning);
+
+    // Unlock, wake (automatic & user resume), and desktop return with Caps Lock toggled ON pause safely without modal spam.
+    resetCheck();
+    hook = fakeKeyHook();
+    assert(handleSessionChange(WTS_SESSION_LOCK) && hook == nullptr);
+    fakeCapsKeyState = 1;
+    assert(handleSessionChange(WTS_SESSION_UNLOCK) && !enabled && !acceptingInput && hook == nullptr && hookInstalls == 0);
+    assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError) && messageBoxCalls == 0);
+
+    resetCheck();
+    hook = fakeKeyHook();
+    assert(handlePowerBroadcast(PBT_APMSUSPEND) && hook == nullptr);
+    fakeCapsKeyState = 1;
+    assert(handlePowerBroadcast(PBT_APMRESUMEAUTOMATIC) && !enabled && !acceptingInput && hook == nullptr && hookInstalls == 0);
+    assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError) && messageBoxCalls == 0);
+
+    resetCheck();
+    hook = fakeKeyHook();
+    assert(handlePowerBroadcast(PBT_APMSUSPEND) && hook == nullptr);
+    fakeCapsKeyState = 1;
+    assert(handlePowerBroadcast(PBT_APMRESUMESUSPEND) && !enabled && !acceptingInput && hook == nullptr && hookInstalls == 0);
+    assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError) && messageBoxCalls == 0);
+
+    resetCheck();
+    hook = fakeKeyHook();
+    fakeInputDesktop = L"Winlogon";
+    refresh();
+    assert(!acceptingInput && hook == nullptr && safetyTimerRunning);
+    fakeInputDesktop = L"Default";
+    fakeCapsKeyState = 1;
+    assert(windowProcedure(nullptr, refreshMessage, 0, 0) == 0);
+    assert(!enabled && !acceptingInput && hook == nullptr && hookInstalls == 0 && !safetyTimerRunning);
+    assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError) && messageBoxCalls == 0);
+
+    // Explicit enable via toggleCommand with Caps Lock toggled ON shows warning dialog (respecting modalUiOpen), then recovers when turned off.
+    resetCheck();
+    enabled = false;
+    acceptingInput = false;
+    fakeCapsKeyState = 1;
+    assert(windowProcedure(nullptr, WM_COMMAND, MAKEWPARAM(toggleCommand, 0), 0) == 0);
+    assert(!enabled && !acceptingInput && hook == nullptr && hookInstalls == 0);
+    assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError));
+    assert(messageBoxCalls == 1 && lastMessageBoxText == capsLockOnError);
+    modalUiOpen = true;
+    assert(windowProcedure(nullptr, WM_COMMAND, MAKEWPARAM(toggleCommand, 0), 0) == 0);
+    assert(!enabled && hook == nullptr && messageBoxCalls == 1);
+    modalUiOpen = false;
+    fakeCapsKeyState = 0;
+    assert(windowProcedure(nullptr, WM_COMMAND, MAKEWPARAM(toggleCommand, 0), 0) == 0);
+    assert(enabled && acceptingInput && hook == fakeKeyHook() && lastError == nullptr && messageBoxCalls == 1);
+
+    // Active hook seeing Caps Lock toggled ON externally (e.g., elevated app) passes key through and pauses safely.
+    resetCheck();
+    hook = fakeKeyHook();
+    fakeCapsKeyState = 1;
+    assert(!interceptKey(caps, true));
+    assert(!enabled && !acceptingInput && !capsDown && !behavior.isPressed());
+    assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError));
+    assert(!postedMessages.empty() && postedMessages.back() == refreshMessage);
+    assert(!interceptKey(caps, false));
+
+    // Orphan Caps Lock key-up when not pressed passes through instead of being swallowed.
+    resetCheck();
+    assert(!interceptKey(caps, false) && capturedInputs.empty());
+
+    // 7. SendInput returning 0 (total UIPI block) vs 1 (partial) and >16-bit scanCode narrowing safety.
+    resetCheck();
+    assert(interceptKey(caps, true));
+    acceptedCount = 0;
+    fakeTicks = 1020;
+    assert(interceptKey(caps, false) && !escapeReleasePending && !enabled && !acceptingInput && !safetyTimerRunning);
+
+    resetCheck();
+    assert(interceptKey(caps, true));
+    acceptedCount = 0;
+    fakeTicks = 1200;
+    assert(interceptKey(caps, false) && !control.syntheticLeftDown && !enabled && !acceptingInput && !safetyTimerRunning);
+
+    resetCheck();
+    assert(interceptKey(caps, true));
+    acceptedCount = 0;
+    assert(windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
+    assert(!control.syntheticLeftDown && !enabled && !acceptingInput);
+    assert(windowProcedure(nullptr, refreshMessage, 0, 0) == 0);
+    assert(!behavior.isPressed() && !control.syntheticLeftDown && !safetyTimerRunning);
+
+    resetCheck();
+    assert(interceptKey(caps, true));
+    acceptedCount = 0;
+    assert(!interceptKey(keyA, true) && !control.syntheticLeftDown && !enabled && !acceptingInput);
+
+    resetCheck();
+    assert(interceptKey(caps, true));
+    acceptedCount = 1;
+    assert(!interceptKey(keyA, true) && control.syntheticLeftDown && !enabled && !acceptingInput);
+    acceptedCount = std::numeric_limits<UINT>::max();
+    assert(releaseKeys() && !control.syntheticLeftDown);
+
+    resetCheck();
+    assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
+    acceptedCount = 0;
+    assert(interceptKey(caps, false) && control.syntheticLeftDown && !enabled && safetyTimerRunning);
+    assert(safetyTimerInterval == fastSafetyInterval);
+
+    // 32-bit scanCode whose low 16 bits are <= 0xFF must not narrow and must fall back to wVk replay.
+    resetCheck();
+    assert(interceptKey(caps, true));
+    auto highBitScan = makeKey('A', 0x1001E);
+    assert(interceptKey(highBitScan, true) && capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][1], 'A', false);
+
+    // 8. WM_DEVICECHANGE recovery, WM_CLOSE / WM_ENDSESSION, refresh failures, and Right Control / AltGr.
+    resetCheck();
+    assert(!interceptKey(leftCtrl, true) && control.physicalLeftDown);
+    assert(interceptKey(caps, true) && capsDown && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
+    fakeAsyncLeftControlState = 0;
+    fakeAsyncCapsState = 0;
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE, 0) == TRUE);
+    assert(!behavior.isPressed() && !capsDown && !control.physicalLeftDown && !control.syntheticLeftDown);
+    // Next Caps Lock press after keyboard removal works immediately and presses synthetic Control.
+    assert(interceptKey(caps, true) && capsDown && behavior.isPending());
+    assert(windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0 && control.syntheticLeftDown);
+
+    // WM_DEVICECHANGE preserves physicalLeftDown when another keyboard still holds Left Control, and releases synthetic Control first.
+    resetCheck();
+    assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0 && control.syntheticLeftDown);
+    fakeAsyncLeftControlState = static_cast<SHORT>(0x8000);
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0) == TRUE);
+    assert(!control.syntheticLeftDown && control.physicalLeftDown && capturedInputs.size() == 2);
+    expectKey(capturedInputs[1][0], VK_LCONTROL, true);
+
+    // Failed release on WM_DEVICECHANGE does not clobber physicalLeftDown.
+    resetCheck();
+    assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0 && control.syntheticLeftDown);
+    acceptedCount = 0;
+    fakeAsyncLeftControlState = static_cast<SHORT>(0x8000);
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0) == TRUE);
+    assert(control.syntheticLeftDown && !control.physicalLeftDown);
+
+    // WM_CLOSE destroys cleanly when keys release; blocks with accurate error and single SendInput when release fails.
+    resetCheck();
+    hook = fakeKeyHook();
+    assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
+    assert(windowProcedure(nullptr, WM_CLOSE, 0, 0) == 0);
+    assert(hook == nullptr && hookUninstalls == 1 && !control.syntheticLeftDown);
+    assert(destroyWindowCalls == 1 && messageBoxCalls == 0);
+
+    resetCheck();
+    hook = fakeKeyHook();
+    assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
+    capturedInputs.clear();
+    acceptedCount = 0;
+    assert(windowProcedure(nullptr, WM_CLOSE, 0, 0) == 0);
+    assert(hook == nullptr && hookUninstalls == 1 && destroyWindowCalls == 0);
+    assert(capturedInputs.size() == 1 && control.syntheticLeftDown && !enabled && safetyTimerRunning);
+    assert(messageBoxCalls == 1 && lastMessageBoxText.find(L"Control could not be released") != std::wstring::npos);
+    modalUiOpen = true;
+    assert(windowProcedure(nullptr, WM_CLOSE, 0, 0) == 0 && destroyWindowCalls == 0 && messageBoxCalls == 1);
+
+    resetCheck();
+    hook = fakeKeyHook();
+    escapeReleasePending = true;
+    acceptedCount = 0;
+    assert(windowProcedure(nullptr, WM_CLOSE, 0, 0) == 0);
+    assert(hook == nullptr && destroyWindowCalls == 0 && escapeReleasePending && !enabled && safetyTimerRunning);
+    assert(messageBoxCalls == 1 && lastMessageBoxText.find(L"Escape could not be released") != std::wstring::npos);
+
+    // WM_ENDSESSION(TRUE) marks endingSession and destroys window; endingSession suppresses tray-retry timer.
+    resetCheck();
+    endingSession = true;
+    lastTrayStatus = nullptr;
+    assert(safetyTimerIntervalNeeded() == 0);
+    endingSession = false;
+    assert(windowProcedure(nullptr, WM_ENDSESSION, TRUE, 0) == 0);
+    assert(endingSession && destroyWindowCalls == 1);
+
+    // Hook install failure and safety timer failure during refresh fail safely and notify on toggleCommand.
+    resetCheck();
+    enabled = false;
+    acceptingInput = false;
+    hookInstallSucceeds = false;
+    assert(windowProcedure(nullptr, WM_COMMAND, MAKEWPARAM(toggleCommand, 0), 0) == 0);
+    assert(!enabled && !acceptingInput && hook == nullptr && lastError != nullptr && messageBoxCalls == 1);
+
+    resetCheck();
+    enabled = false;
+    acceptingInput = false;
+    desktopHook = nullptr;
+    allowSafetyTimer = false;
+    assert(windowProcedure(nullptr, WM_COMMAND, MAKEWPARAM(toggleCommand, 0), 0) == 0);
+    assert(!enabled && !acceptingInput && hook == nullptr && hookUninstalls == 1);
+    assert(lastError != nullptr && messageBoxCalls == 1);
+
+    // errorCommand displays lastError and respects modalUiOpen.
+    resetCheck();
+    lastError = capsLockOnError;
+    assert(windowProcedure(nullptr, WM_COMMAND, MAKEWPARAM(errorCommand, 0), 0) == 0);
+    assert(messageBoxCalls == 1 && lastMessageBoxText == capsLockOnError);
+    modalUiOpen = true;
+    assert(windowProcedure(nullptr, WM_COMMAND, MAKEWPARAM(errorCommand, 0), 0) == 0 && messageBoxCalls == 1);
+
+    // Right Control passes through independently and chords cleanly with pending Caps Lock.
+    resetCheck();
+    auto rightCtrl = makeKey(VK_RCONTROL, 0x1D, LLKHF_EXTENDED);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&rightCtrl)) == 0);
+    assert(!control.physicalLeftDown && nextHookCalls == 1);
+    assert(interceptKey(caps, true) && interceptKey(rightCtrl, true));
+    assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, false);
+    assert(capturedInputs[0][1].ki.wScan == 0x1D
+           && capturedInputs[0][1].ki.dwFlags == (KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY));
+    assert(interceptKey(caps, false) && capturedInputs.size() == 2);
+    expectKey(capturedInputs[1][0], VK_LCONTROL, true);
+
+    // AltGr (synthetic VK_LCONTROL scanCode 0x21D + VK_RMENU) overlapping Caps Lock hold releases Control cleanly.
+    resetCheck();
+    auto altGrCtrl = makeKey(VK_LCONTROL, 0x21D);
+    auto altGrMenu = makeKey(VK_RMENU, 0x38, LLKHF_EXTENDED);
+    assert(!interceptKey(altGrCtrl, true) && control.physicalLeftDown);
+    assert(!interceptKey(altGrMenu, true));
+    assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
+    assert(behavior.isHoldingControl() && !control.syntheticLeftDown && capturedInputs.empty());
+    assert(interceptKey(altGrCtrl, false) && !control.physicalLeftDown && control.syntheticLeftDown);
+    assert(!interceptKey(altGrMenu, false));
+    assert(interceptKey(caps, false) && !control.syntheticLeftDown && capturedInputs.size() == 1);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, true);
 
     std::puts("Windows remapper checks passed");
 }
