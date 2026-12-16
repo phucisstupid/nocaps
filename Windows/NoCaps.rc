@@ -1,4 +1,33 @@
 #include <windows.h>
+#include <winver.h>
+#include "NoCapsVersion.h"
 
 1 ICON "NoCaps.ico"
 1 RT_MANIFEST "NoCaps.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION NOCAPS_FILE_VERSION
+ PRODUCTVERSION NOCAPS_FILE_VERSION
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "NoCaps"
+            VALUE "FileVersion", NOCAPS_VERSION_STRING
+            VALUE "InternalName", "NoCaps"
+            VALUE "OriginalFilename", "NoCaps.exe"
+            VALUE "ProductName", "NoCaps"
+            VALUE "ProductVersion", NOCAPS_VERSION_STRING
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

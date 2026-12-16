@@ -6,6 +6,7 @@ if(NOT version_match)
     message(FATAL_ERROR "Could not read the release version from Info.plist")
 endif()
 project(NoCaps VERSION "${CMAKE_MATCH_1}" LANGUAGES CXX)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../Info.plist")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -47,9 +48,28 @@ add_nocaps_checks(NoCapsChecks Tests.cpp)
 
 if(WIN32)
     enable_language(RC)
+    set(nocaps_ver_major "${PROJECT_VERSION_MAJOR}")
+    set(nocaps_ver_minor "${PROJECT_VERSION_MINOR}")
+    if("${PROJECT_VERSION_PATCH}" STREQUAL "")
+        set(nocaps_ver_patch 0)
+    else()
+        set(nocaps_ver_patch "${PROJECT_VERSION_PATCH}")
+    endif()
+    file(CONFIGURE
+        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/NoCapsVersion.h"
+        CONTENT [[#ifndef NOCAPS_VERSION_H
+#define NOCAPS_VERSION_H
+#define NOCAPS_FILE_VERSION @nocaps_ver_major@,@nocaps_ver_minor@,@nocaps_ver_patch@,0
+#define NOCAPS_VERSION_STRING "@PROJECT_VERSION@"
+#endif
+]]
+        @ONLY
+        NEWLINE_STYLE LF)
     add_executable(NoCaps WIN32 main.cpp NoCaps.rc)
+    set_source_files_properties(NoCaps.rc PROPERTIES OBJECT_DEPENDS
+        "${CMAKE_CURRENT_BINARY_DIR}/NoCapsVersion.h;${CMAKE_CURRENT_SOURCE_DIR}/NoCaps.ico;${CMAKE_CURRENT_SOURCE_DIR}/NoCaps.manifest")
     add_nocaps_checks(NoCapsRemapperChecks main.cpp)
-    target_include_directories(NoCaps PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_include_directories(NoCaps PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
     foreach(target NoCaps NoCapsRemapperChecks)
         target_compile_definitions(${target} PRIVATE
             UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
@@ -75,11 +95,16 @@ if(WIN32)
             $<$<CONFIG:Release,MinSizeRel>:libcmt.lib>)
         target_link_options(NoCaps PRIVATE
             /MANIFEST:NO
+            /DYNAMICBASE
+            /NXCOMPAT
             $<$<CONFIG:Release,MinSizeRel>:/NODEFAULTLIB>
             $<$<CONFIG:Release,MinSizeRel>:/ENTRY:NoCapsEntry>
             $<$<CONFIG:Release,MinSizeRel>:/LTCG>
             $<$<CONFIG:Release,MinSizeRel>:/OPT:REF>
             $<$<CONFIG:Release,MinSizeRel>:/OPT:ICF>)
+        if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+            target_link_options(NoCaps PRIVATE /HIGHENTROPYVA)
+        endif()
     elseif(MINGW)
         target_compile_options(NoCaps PRIVATE
             $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release,MinSizeRel>>:-Os>
@@ -89,7 +114,12 @@ if(WIN32)
             $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>)
         target_link_options(NoCaps PRIVATE
             -municode
+            -Wl,--dynamicbase
+            -Wl,--nxcompat
             $<$<CONFIG:Release,MinSizeRel>:-Wl,--gc-sections>
             $<$<CONFIG:Release,MinSizeRel>:-s>)
+        if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+            target_link_options(NoCaps PRIVATE -Wl,--high-entropy-va)
+        endif()
     endif()
 endif()

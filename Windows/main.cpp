@@ -47,11 +47,14 @@ UINT safetyTimerInterval = 0;
 bool enabled = true;
 bool sessionActive = true;
 bool sleeping = false;
+bool endingSession = false;
+bool modalUiOpen = false;
 
 HWND window = nullptr;
 HHOOK hook = nullptr;
 HWINEVENTHOOK desktopHook = nullptr;
 HICON icon = nullptr;
+UINT iconDpi = 0;
 const wchar_t* lastTrayStatus = nullptr;
 const wchar_t* lastError = nullptr;
 UINT taskbarCreated = 0;
@@ -76,6 +79,8 @@ decltype(&UnhookWindowsHookEx) unhookWindowsHookEx = UnhookWindowsHookEx;
 decltype(&GetAsyncKeyState) getAsyncKeyState = GetAsyncKeyState;
 decltype(&CallNextHookEx) callNextHookEx = CallNextHookEx;
 decltype(&SetProcessWorkingSetSizeEx) setProcessWorkingSetSizeEx = SetProcessWorkingSetSizeEx;
+decltype(&LoadImageW) loadImage = LoadImageW;
+decltype(&DestroyIcon) destroyIcon = DestroyIcon;
 #else
 #define sendInput SendInput
 #define setTimer SetTimer
@@ -93,7 +98,20 @@ decltype(&SetProcessWorkingSetSizeEx) setProcessWorkingSetSizeEx = SetProcessWor
 #define getAsyncKeyState GetAsyncKeyState
 #define callNextHookEx CallNextHookEx
 #define setProcessWorkingSetSizeEx SetProcessWorkingSetSizeEx
+#define loadImage LoadImageW
+#define destroyIcon DestroyIcon
 #endif
+
+class ScopedFlag {
+public:
+    explicit ScopedFlag(bool& flag) noexcept : flag_(flag) { flag_ = true; }
+    ~ScopedFlag() { flag_ = false; }
+    ScopedFlag(const ScopedFlag&) = delete;
+    ScopedFlag& operator=(const ScopedFlag&) = delete;
+
+private:
+    bool& flag_;
+};
 
 class HeapBuffer {
 public:
@@ -170,6 +188,48 @@ inline bool wideStringsEqual(const wchar_t* a, const wchar_t* b) noexcept {
     return *a == *b;
 }
 
+template <typename Target>
+Target loadUser32Proc(const char* name) noexcept {
+    static_assert(std::is_trivially_copyable_v<Target> && sizeof(Target) == sizeof(FARPROC));
+    const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    const FARPROC proc = user32 ? GetProcAddress(user32, name) : nullptr;
+    Target fn = nullptr;
+    if (proc) {
+        const auto* src = reinterpret_cast<const unsigned char*>(&proc);
+        auto* dst = reinterpret_cast<unsigned char*>(&fn);
+        for (std::size_t i = 0; i < sizeof(Target); ++i) dst[i] = src[i];
+    }
+    return fn;
+}
+
+UINT windowDpi(HWND handle) noexcept {
+    if (!handle) return 0;
+    if (const auto getDpiForWindow = loadUser32Proc<UINT(WINAPI*)(HWND)>("GetDpiForWindow")) {
+        return getDpiForWindow(handle);
+    }
+    return 0;
+}
+
+HICON loadTrayIcon(HINSTANCE instance, UINT dpi) noexcept {
+    int width = 0;
+    int height = 0;
+    if (dpi) {
+        if (const auto getMetricsForDpi = loadUser32Proc<int(WINAPI*)(int, UINT)>("GetSystemMetricsForDpi")) {
+            width = getMetricsForDpi(SM_CXSMICON, dpi);
+            height = getMetricsForDpi(SM_CYSMICON, dpi);
+        } else {
+            width = static_cast<int>((16u * dpi + 48u) / 96u);
+            height = width;
+        }
+    }
+    if (width <= 0 || height <= 0) {
+        width = GetSystemMetrics(SM_CXSMICON);
+        height = GetSystemMetrics(SM_CYSMICON);
+    }
+    return static_cast<HICON>(
+        loadImage(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, width, height, LR_DEFAULTCOLOR));
+}
+
 void trimWorkingSet() {
     setProcessWorkingSetSizeEx(GetCurrentProcess(),
                                static_cast<SIZE_T>(-1),
@@ -178,7 +238,7 @@ void trimWorkingSet() {
 }
 
 void CALLBACK desktopSwitched(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
-    if ((!enabled || !sessionActive || sleeping)
+    if ((!enabled || !sessionActive || sleeping || endingSession)
         && !hook && !behavior.isPressed() && !control.syntheticLeftDown && !escapeReleasePending) {
         return;
     }
@@ -186,11 +246,14 @@ void CALLBACK desktopSwitched(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWO
 }
 
 UINT safetyTimerIntervalNeeded() noexcept {
-    // Never depend on a desktop notification for a held key, failed release, or input recovery.
-    if (behavior.isPressed() || control.syntheticLeftDown || escapeReleasePending) return fastSafetyInterval;
-    if (enabled && sessionActive && !sleeping && !acceptingInput) return fastSafetyInterval;
+    // Pending presses are bounded by holdTimer (180 ms), which checks the input desktop first.
+    // Never depend on a desktop notification for held Control, failed release, or input recovery.
+    if (behavior.isHoldingControl() || control.syntheticLeftDown || escapeReleasePending) return fastSafetyInterval;
+    if (enabled && sessionActive && !sleeping && !endingSession && !acceptingInput) return fastSafetyInterval;
     // Poll less frequently when only retrying tray registration or when SetWinEventHook failed.
-    if (!lastTrayStatus || (enabled && sessionActive && !sleeping && !desktopHook)) return slowSafetyInterval;
+    if (!lastTrayStatus || (enabled && sessionActive && !sleeping && !endingSession && !desktopHook)) {
+        return slowSafetyInterval;
+    }
     return 0;
 }
 
@@ -308,7 +371,7 @@ bool sendAction(KeyAction action, const KBDLLHOOKSTRUCT* chord = nullptr) {
         if (chord) {
             const WORD scan = static_cast<WORD>(chord->scanCode);
             // Pause uses an E1 scan sequence rather than an extended E0 key.
-            const bool useScan = scan != 0 && chord->vkCode != VK_PAUSE;
+            const bool useScan = scan != 0 && scan <= 0xFF && chord->vkCode != VK_PAUSE;
             auto replay = keyInput(useScan ? WORD{0} : static_cast<WORD>(chord->vkCode), false);
             if (useScan) {
                 replay.ki.wScan = scan;
@@ -343,6 +406,15 @@ bool sendAction(KeyAction action, const KBDLLHOOKSTRUCT* chord = nullptr) {
     return action == KeyAction::controlDown && chord != nullptr;
 }
 
+bool promotePending(const KBDLLHOOKSTRUCT* chord = nullptr) {
+    if (!startSafetyTimer(fastSafetyInterval)) {
+        behavior.reset();
+        fail(L"Windows could not monitor the Caps Lock press safely.");
+        return false;
+    }
+    return sendAction(behavior.promote(), chord);
+}
+
 constexpr bool isTrackedKey(DWORD vk) noexcept {
     return vk == VK_CAPITAL || vk == VK_LCONTROL || vk == VK_CONTROL;
 }
@@ -356,6 +428,7 @@ bool interceptTrackedKey(const KBDLLHOOKSTRUCT& key, bool down) {
         if (leftControl) control.physicalEvent(down, false);
         return false;
     }
+    if (caps && down && capsDown) return true;
     if ((caps || behavior.isPressed()) && !inputDesktopIsActive()) {
         acceptingInput = false;
         if (leftControl) control.physicalEvent(down, false);
@@ -378,19 +451,20 @@ bool interceptTrackedKey(const KBDLLHOOKSTRUCT& key, bool down) {
             }
             sendAction(action);
             updateSafetyTimer();
-        } else if (!capsDown) {
+        } else {
             capsDown = true;
             behavior.press(tickCount());
-            if (!startSafetyTimer() || !setTimer(window, holdTimer, static_cast<UINT>(KeyBehavior::holdDelay), nullptr)) {
+            if (!setTimer(window, holdTimer, static_cast<UINT>(KeyBehavior::holdDelay), nullptr)) {
+                behavior.reset();
+                capsDown = false;
                 fail(L"Windows could not monitor the Caps Lock press safely.");
             }
         }
         return true;
     }
     if (down && behavior.isPending()) {
-        const KeyAction action = behavior.promote();
         killTimer(window, holdTimer);
-        return sendAction(action, &key);
+        return promotePending(&key);
     }
     return false;
 }
@@ -453,7 +527,10 @@ void toggleLogin() {
     }
     if (result != ERROR_SUCCESS) {
         lastError = L"Could not change Launch at Login.";
-        MessageBoxW(window, lastError, L"NoCaps", MB_OK | MB_ICONWARNING);
+        if (!modalUiOpen) {
+            ScopedFlag guard(modalUiOpen);
+            MessageBoxW(window, lastError, L"NoCaps", MB_OK | MB_ICONWARNING);
+        }
     }
     refresh();
 }
@@ -464,6 +541,26 @@ NOTIFYICONDATAW trayIcon(HWND owner) noexcept {
     tray.hWnd = owner;
     tray.uID = 1;
     return tray;
+}
+
+bool reloadTrayIcon(UINT dpi) {
+    if (dpi && icon && dpi == iconDpi) return true;
+    HICON next = loadTrayIcon(GetModuleHandleW(nullptr), dpi);
+    if (!next) return false;
+    HICON previous = icon;
+    icon = next;
+    iconDpi = dpi;
+    if (lastTrayStatus) {
+        auto tray = trayIcon(window);
+        tray.uFlags = NIF_ICON;
+        tray.hIcon = icon;
+        if (shellNotifyIcon(NIM_MODIFY, &tray) == FALSE) {
+            lastTrayStatus = nullptr;
+            updateSafetyTimer();
+        }
+    }
+    if (previous) destroyIcon(previous);
+    return true;
 }
 
 template <std::size_t Capacity>
@@ -507,7 +604,7 @@ void stopHook() {
 }
 
 void refresh() {
-    const bool canRemap = enabled && sessionActive && !sleeping && inputDesktopIsActive();
+    const bool canRemap = enabled && sessionActive && !sleeping && !endingSession && inputDesktopIsActive();
     if (!canRemap || !acceptingInput) stopHook();
     // Finish pending releases and wait for Caps to come up before installing the hook.
     if (canRemap && !hook && releaseKeys() && !(getAsyncKeyState(VK_CAPITAL) & 0x8000)) {
@@ -522,7 +619,9 @@ void refresh() {
         if (!startSafetyTimer(interval) && enabled) fail(L"Windows could not start the safety timer.");
     } else {
         stopSafetyTimer();
-        trimWorkingSet();
+        // Only trim during refresh when dormant (paused, locked, sleeping, or ending session)
+        // so active hook pages are not evicted right before the next keystroke.
+        if (!acceptingInput && !hook) trimWorkingSet();
     }
 }
 
@@ -565,7 +664,8 @@ bool handlePowerBroadcast(WPARAM event) {
     return true;
 }
 
-void showMenu() {
+void showMenu(WPARAM anchor, WORD event) {
+    if (modalUiOpen) return;
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     bool atLogin = false;
@@ -581,10 +681,19 @@ void showMenu() {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, quitCommand, L"Quit NoCaps");
     POINT point{};
-    GetCursorPos(&point);
-    SetForegroundWindow(window);
-    const UINT command = static_cast<UINT>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                                                         point.x, point.y, 0, window, nullptr));
+    if (event == NIN_KEYSELECT && anchor != 0) {
+        point.x = static_cast<short>(LOWORD(anchor));
+        point.y = static_cast<short>(HIWORD(anchor));
+    } else {
+        GetCursorPos(&point);
+    }
+    UINT command = 0;
+    {
+        ScopedFlag guard(modalUiOpen);
+        SetForegroundWindow(window);
+        command = static_cast<UINT>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                                   point.x, point.y, 0, window, nullptr));
+    }
     DestroyMenu(menu);
     postMessage(window, WM_NULL, 0, 0);
     if (command) {
@@ -597,19 +706,26 @@ void showMenu() {
 LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARAM lParam) {
     if (taskbarCreated && message == taskbarCreated) {
         lastTrayStatus = nullptr;
+        reloadTrayIcon(windowDpi(handle));
         refresh();
         return 0;
     }
     switch (message) {
-    case trayMessage:
-        if (LOWORD(lParam) == WM_CONTEXTMENU || LOWORD(lParam) == NIN_SELECT
-            || LOWORD(lParam) == NIN_KEYSELECT) showMenu();
+    case trayMessage: {
+        const WORD event = LOWORD(lParam);
+        if (event == WM_CONTEXTMENU || event == NIN_SELECT || event == NIN_KEYSELECT) {
+            showMenu(wParam, event);
+        }
         return 0;
+    }
     case refreshMessage:
         // A round trip to another desktop can finish before this message arrives.
         // Drop the old press and resample physical Control even if our desktop is active again.
         acceptingInput = false;
         refresh();
+        return 0;
+    case WM_DPICHANGED:
+        if (const UINT dpi = LOWORD(wParam)) reloadTrayIcon(dpi);
         return 0;
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
@@ -617,13 +733,18 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
             enabled = !enabled;
             lastError = nullptr;
             refresh();
+            if ((acceptingInput || safetyTimerRunning) && !behavior.isPressed()) trimWorkingSet();
             break;
         case loginCommand:
             toggleLogin();
+            if ((acceptingInput || safetyTimerRunning) && !behavior.isPressed()) trimWorkingSet();
             break;
         case errorCommand:
-            if (lastError) {
-                MessageBoxW(handle, lastError, L"NoCaps", MB_OK | MB_ICONWARNING);
+            if (lastError && !modalUiOpen) {
+                {
+                    ScopedFlag guard(modalUiOpen);
+                    MessageBoxW(handle, lastError, L"NoCaps", MB_OK | MB_ICONWARNING);
+                }
                 if (!behavior.isPressed()) trimWorkingSet();
             }
             break;
@@ -637,12 +758,14 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
             killTimer(handle, holdTimer);
             if (!acceptingInput) {
                 cancelPress();
+            } else if (!behavior.isPending()) {
+                return 0;
             } else if (!inputDesktopIsActive()) {
                 acceptingInput = false;
                 cancelPress();
                 postMessage(handle, refreshMessage, 0, 0);
             } else {
-                sendAction(behavior.promote());
+                promotePending();
             }
         } else if (wParam == safetyTimer) {
             refresh();
@@ -658,12 +781,16 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
         if (wParam == DBT_DEVNODES_CHANGED || wParam == DBT_DEVICEREMOVECOMPLETE) cancelPress();
         return TRUE;
     case WM_QUERYENDSESSION:
-        acceptingInput = false;
-        cancelPress();
+        endingSession = true;
+        stopHook();
         return TRUE;
     case WM_ENDSESSION:
-        if (wParam) DestroyWindow(handle);
-        else refresh();
+        if (wParam) {
+            DestroyWindow(handle);
+        } else {
+            endingSession = false;
+            refresh();
+        }
         return 0;
     case WM_CLOSE:
         acceptingInput = false;
@@ -672,7 +799,13 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
             enabled = false;
             lastError = L"Control could not be released. Return to your normal desktop and try quitting again.";
             refresh();
-            MessageBoxW(handle, lastError, L"NoCaps", MB_OK | MB_ICONWARNING);
+            if (!modalUiOpen) {
+                {
+                    ScopedFlag guard(modalUiOpen);
+                    MessageBoxW(handle, lastError, L"NoCaps", MB_OK | MB_ICONWARNING);
+                }
+                if (!behavior.isPressed()) trimWorkingSet();
+            }
         } else {
             DestroyWindow(handle);
         }
@@ -686,8 +819,9 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
         auto tray = trayIcon(handle);
         shellNotifyIcon(NIM_DELETE, &tray);
         if (icon) {
-            DestroyIcon(icon);
+            destroyIcon(icon);
             icon = nullptr;
+            iconDpi = 0;
         }
         PostQuitMessage(0);
         return 0;
@@ -709,20 +843,15 @@ int run(HINSTANCE instance) {
     type.hInstance = instance;
     type.lpszClassName = windowClass;
     if (!RegisterClassW(&type)) return 1;
-    icon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
-                                         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
-                                         LR_DEFAULTCOLOR));
     taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     window = CreateWindowExW(WS_EX_TOOLWINDOW, windowClass, L"NoCaps", WS_OVERLAPPED,
                              0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
+    const UINT initialDpi = window ? windowDpi(window) : 0;
+    icon = window ? loadTrayIcon(instance, initialDpi) : nullptr;
+    iconDpi = icon ? initialDpi : 0;
     if (!window || !icon) {
         MessageBoxW(nullptr, L"Windows could not create the NoCaps tray app.", L"NoCaps", MB_OK | MB_ICONERROR);
-        if (window) {
-            DestroyWindow(window);
-        } else if (icon) {
-            DestroyIcon(icon);
-            icon = nullptr;
-        }
+        if (window) DestroyWindow(window);
         return 1;
     }
     if (!WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION)) {
@@ -733,7 +862,7 @@ int run(HINSTANCE instance) {
     desktopHook = SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, nullptr,
                                   desktopSwitched, 0, 0, WINEVENT_OUTOFCONTEXT);
     refresh();
-    if (safetyTimerRunning && !behavior.isPressed()) trimWorkingSet();
+    if ((acceptingInput || safetyTimerRunning) && !behavior.isPressed()) trimWorkingSet();
     MSG message{};
     int result = 0;
     while ((result = static_cast<int>(GetMessageW(&message, nullptr, 0, 0))) > 0) {
@@ -745,6 +874,7 @@ int run(HINSTANCE instance) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     HANDLE singleton = CreateMutexW(nullptr, FALSE, L"Local\\NoCaps.Native.Windows");
     if (!singleton) return 1;
     const int result = GetLastError() == ERROR_ALREADY_EXISTS ? 0 : run(instance);
