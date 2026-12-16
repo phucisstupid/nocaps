@@ -67,7 +67,7 @@ if(WIN32)
         NEWLINE_STYLE LF)
     add_executable(NoCaps WIN32 main.cpp NoCaps.rc)
     set_source_files_properties(NoCaps.rc PROPERTIES OBJECT_DEPENDS
-        "${CMAKE_CURRENT_BINARY_DIR}/NoCapsVersion.h;${CMAKE_CURRENT_SOURCE_DIR}/NoCaps.ico;${CMAKE_CURRENT_SOURCE_DIR}/NoCaps.manifest")
+        "${CMAKE_CURRENT_BINARY_DIR}/NoCapsVersion.h;${CMAKE_CURRENT_SOURCE_DIR}/NoCaps.ico;${CMAKE_CURRENT_SOURCE_DIR}/NoCapsPaused.ico;${CMAKE_CURRENT_SOURCE_DIR}/NoCaps.manifest")
     add_nocaps_checks(NoCapsRemapperChecks main.cpp)
     target_include_directories(NoCaps PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
     foreach(target NoCaps NoCapsRemapperChecks)

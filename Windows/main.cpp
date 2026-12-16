@@ -36,6 +36,8 @@ constexpr ULONG fastSafetyTolerance = 50;
 constexpr UINT slowSafetyInterval = 1000;
 constexpr ULONG slowSafetyTolerance = 250;
 constexpr UINT toggleCommand = 1, loginCommand = 2, errorCommand = 3, quitCommand = 4;
+constexpr WORD activeIconResource = 1;
+constexpr WORD pausedIconResource = 2;
 
 // Keep hot remapping state grouped together for cache locality.
 KeyBehavior behavior;
@@ -55,9 +57,11 @@ bool sessionNotificationRegistered = false;
 HWND window = nullptr;
 HHOOK hook = nullptr;
 HWINEVENTHOOK desktopHook = nullptr;
-HICON icon = nullptr;
+HICON activeIcon = nullptr;
+HICON pausedIcon = nullptr;
 UINT iconDpi = 0;
 const wchar_t* lastTrayStatus = nullptr;
+HICON lastTrayIcon = nullptr;
 const wchar_t* lastError = nullptr;
 UINT taskbarCreated = 0;
 
@@ -86,6 +90,19 @@ decltype(&LoadImageW) loadImage = LoadImageW;
 decltype(&DestroyIcon) destroyIcon = DestroyIcon;
 decltype(&MessageBoxW) messageBox = MessageBoxW;
 decltype(&DestroyWindow) destroyWindow = DestroyWindow;
+decltype(&GetModuleFileNameW) getModuleFileName = GetModuleFileNameW;
+decltype(&RegGetValueW) regGetValue = RegGetValueW;
+decltype(&RegSetKeyValueW) regSetKeyValue = RegSetKeyValueW;
+decltype(&RegDeleteKeyValueW) regDeleteKeyValue = RegDeleteKeyValueW;
+decltype(&CreatePopupMenu) createPopupMenu = CreatePopupMenu;
+decltype(&AppendMenuW) appendMenu = AppendMenuW;
+decltype(&TrackPopupMenu) trackPopupMenu = TrackPopupMenu;
+decltype(&DestroyMenu) destroyMenu = DestroyMenu;
+decltype(&SetForegroundWindow) setForegroundWindow = SetForegroundWindow;
+decltype(&GetCursorPos) getCursorPos = GetCursorPos;
+decltype(&UnhookWinEvent) unhookWinEvent = UnhookWinEvent;
+decltype(&WTSUnRegisterSessionNotification) wtsUnRegisterSessionNotification = WTSUnRegisterSessionNotification;
+decltype(&PostQuitMessage) postQuitMessage = PostQuitMessage;
 #else
 #define sendInput SendInput
 #define setTimer SetTimer
@@ -108,6 +125,19 @@ decltype(&DestroyWindow) destroyWindow = DestroyWindow;
 #define destroyIcon DestroyIcon
 #define messageBox MessageBoxW
 #define destroyWindow DestroyWindow
+#define getModuleFileName GetModuleFileNameW
+#define regGetValue RegGetValueW
+#define regSetKeyValue RegSetKeyValueW
+#define regDeleteKeyValue RegDeleteKeyValueW
+#define createPopupMenu CreatePopupMenu
+#define appendMenu AppendMenuW
+#define trackPopupMenu TrackPopupMenu
+#define destroyMenu DestroyMenu
+#define setForegroundWindow SetForegroundWindow
+#define getCursorPos GetCursorPos
+#define unhookWinEvent UnhookWinEvent
+#define wtsUnRegisterSessionNotification WTSUnRegisterSessionNotification
+#define postQuitMessage PostQuitMessage
 #endif
 
 class ScopedFlag {
@@ -151,14 +181,15 @@ public:
     bool load() noexcept {
         data_ = nullptr;
         length_ = 0;
-        DWORD length = GetModuleFileNameW(nullptr, shortBuffer_ + 1, MAX_PATH);
+        longBuffer_.reset();
+        DWORD length = getModuleFileName(nullptr, shortBuffer_ + 1, MAX_PATH);
         wchar_t* buffer = shortBuffer_;
-        if (length == MAX_PATH) {
+        if (length >= MAX_PATH) {
             longBuffer_.reset(static_cast<wchar_t*>(
                 HeapAlloc(GetProcessHeap(), 0, (modulePathCapacity + 3) * sizeof(wchar_t))));
             if (!longBuffer_) return false;
             buffer = longBuffer_.get();
-            length = GetModuleFileNameW(nullptr, buffer + 1, modulePathCapacity);
+            length = getModuleFileName(nullptr, buffer + 1, modulePathCapacity);
         }
         if (!length || length >= modulePathCapacity) return false;
         buffer[0] = L'"';
@@ -220,9 +251,9 @@ UINT windowDpi(HWND handle) noexcept {
     return 0;
 }
 
-HICON loadTrayIcon(HINSTANCE instance, UINT dpi) noexcept {
-    int width = 0;
-    int height = 0;
+void trayIconSize(UINT dpi, int& width, int& height) noexcept {
+    width = 0;
+    height = 0;
     if (dpi) {
         if (const auto getMetricsForDpi = loadUser32Proc<int(WINAPI*)(int, UINT)>("GetSystemMetricsForDpi")) {
             width = getMetricsForDpi(SM_CXSMICON, dpi);
@@ -236,8 +267,21 @@ HICON loadTrayIcon(HINSTANCE instance, UINT dpi) noexcept {
         width = GetSystemMetrics(SM_CXSMICON);
         height = GetSystemMetrics(SM_CYSMICON);
     }
+}
+
+HICON loadTrayIconResource(HINSTANCE instance, WORD resourceId, int width, int height) noexcept {
     return static_cast<HICON>(
-        loadImage(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, width, height, LR_DEFAULTCOLOR));
+        loadImage(instance, MAKEINTRESOURCEW(resourceId), IMAGE_ICON, width, height, LR_DEFAULTCOLOR));
+}
+
+void destroyTrayIcons() noexcept {
+    HICON oldActive = activeIcon;
+    HICON oldPaused = pausedIcon;
+    activeIcon = nullptr;
+    pausedIcon = nullptr;
+    iconDpi = 0;
+    if (oldActive) destroyIcon(oldActive);
+    if (oldPaused && oldPaused != oldActive) destroyIcon(oldPaused);
 }
 
 void trimWorkingSet() {
@@ -536,8 +580,8 @@ bool launchesAtLogin(const LaunchCommand& command) {
     const DWORD expectedBytes = command.byteLength();
     wchar_t value[MAX_PATH + 3];
     DWORD bytes = sizeof(value);
-    const LSTATUS result = RegGetValueW(HKEY_CURRENT_USER, loginKey, L"NoCaps", RRF_RT_REG_SZ,
-                                        nullptr, value, &bytes);
+    const LSTATUS result = regGetValue(HKEY_CURRENT_USER, loginKey, L"NoCaps", RRF_RT_REG_SZ,
+                                       nullptr, value, &bytes);
     if (result == ERROR_SUCCESS) {
         return bytes >= static_cast<DWORD>(sizeof(wchar_t)) && wideStringsEqual(value, command.data());
     }
@@ -550,8 +594,8 @@ bool launchesAtLogin(const LaunchCommand& command) {
     HeapBuffer longValue(capacity);
     if (!longValue) return false;
     bytes = capacity;
-    return RegGetValueW(HKEY_CURRENT_USER, loginKey, L"NoCaps", RRF_RT_REG_SZ,
-                        nullptr, longValue.get(), &bytes) == ERROR_SUCCESS
+    return regGetValue(HKEY_CURRENT_USER, loginKey, L"NoCaps", RRF_RT_REG_SZ,
+                       nullptr, longValue.get(), &bytes) == ERROR_SUCCESS
         && bytes >= static_cast<DWORD>(sizeof(wchar_t)) && wideStringsEqual(longValue.get(), command.data());
 }
 
@@ -561,15 +605,30 @@ bool toggleLogin() {
         LaunchCommand command;
         if (command.load()) {
             result = launchesAtLogin(command)
-                ? RegDeleteKeyValueW(HKEY_CURRENT_USER, loginKey, L"NoCaps")
-                : RegSetKeyValueW(HKEY_CURRENT_USER, loginKey, L"NoCaps", REG_SZ, command.data(),
-                                  command.byteLength());
+                ? regDeleteKeyValue(HKEY_CURRENT_USER, loginKey, L"NoCaps")
+                : regSetKeyValue(HKEY_CURRENT_USER, loginKey, L"NoCaps", REG_SZ, command.data(),
+                                 command.byteLength());
         }
     }
     const bool failed = result != ERROR_SUCCESS;
     if (failed) showWarning(window, L"Could not change Launch at Login.");
     refresh();
     return !failed;
+}
+
+const wchar_t* trayStatusText() noexcept {
+    if (lastError) return L"Needs attention";
+    if (!enabled) return L"Paused";
+    return acceptingInput ? L"Active" : L"Waiting for your desktop";
+}
+
+bool trayShowsActiveIcon() noexcept {
+    return enabled && acceptingInput && !lastError;
+}
+
+HICON currentTrayIcon() noexcept {
+    if (trayShowsActiveIcon()) return activeIcon;
+    return pausedIcon ? pausedIcon : activeIcon;
 }
 
 NOTIFYICONDATAW trayIcon(HWND owner) noexcept {
@@ -580,23 +639,35 @@ NOTIFYICONDATAW trayIcon(HWND owner) noexcept {
     return tray;
 }
 
-bool reloadTrayIcon(UINT dpi) {
-    if (dpi && icon && dpi == iconDpi) return true;
-    HICON next = loadTrayIcon(GetModuleHandleW(nullptr), dpi);
-    if (!next) return false;
-    HICON previous = icon;
-    icon = next;
+bool reloadTrayIcons(UINT dpi, HINSTANCE instance = nullptr, bool force = false) {
+    if (!force && dpi && activeIcon && dpi == iconDpi) return true;
+    int width = 0;
+    int height = 0;
+    trayIconSize(dpi, width, height);
+    if (!instance) instance = GetModuleHandleW(nullptr);
+    HICON nextActive = loadTrayIconResource(instance, activeIconResource, width, height);
+    if (!nextActive) return false;
+    HICON nextPaused = loadTrayIconResource(instance, pausedIconResource, width, height);
+    if (nextPaused == nextActive) nextPaused = nullptr;
+    HICON previousActive = activeIcon;
+    HICON previousPaused = pausedIcon;
+    activeIcon = nextActive;
+    pausedIcon = nextPaused;
     iconDpi = dpi;
     if (lastTrayStatus) {
         auto tray = trayIcon(window);
         tray.uFlags = NIF_ICON;
-        tray.hIcon = icon;
-        if (shellNotifyIcon(NIM_MODIFY, &tray) == FALSE) {
+        tray.hIcon = currentTrayIcon();
+        if (shellNotifyIcon(NIM_MODIFY, &tray) != FALSE) {
+            lastTrayIcon = tray.hIcon;
+        } else {
             lastTrayStatus = nullptr;
+            lastTrayIcon = nullptr;
             updateSafetyTimer();
         }
     }
-    if (previous) destroyIcon(previous);
+    if (previousActive) destroyIcon(previousActive);
+    if (previousPaused && previousPaused != previousActive) destroyIcon(previousPaused);
     return true;
 }
 
@@ -605,6 +676,7 @@ void formatTrayTip(wchar_t (&destination)[Capacity], const wchar_t* status) noex
     static_assert(Capacity > 0);
     std::size_t length = 0;
     auto append = [&](const wchar_t* text) noexcept {
+        if (!text) return;
         while (*text && length + 1 < Capacity) destination[length++] = *text++;
     };
     append(appTitle);
@@ -614,23 +686,41 @@ void formatTrayTip(wchar_t (&destination)[Capacity], const wchar_t* status) noex
 }
 
 void updateTray() {
-    const wchar_t* status = lastError ? L"Needs attention"
-        : !enabled ? L"Paused" : acceptingInput ? L"Active" : L"Waiting for your desktop";
-    if (lastTrayStatus == status || (lastTrayStatus && wideStringsEqual(lastTrayStatus, status))) return;
-    auto tray = trayIcon(window);
+    const wchar_t* status = trayStatusText();
+    HICON desiredIcon = currentTrayIcon();
     const bool adding = !lastTrayStatus;
-    tray.uFlags = adding ? (NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP) : (NIF_TIP | NIF_SHOWTIP);
+    const bool statusChanged = adding
+        || (lastTrayStatus != status && !wideStringsEqual(lastTrayStatus, status));
+    const bool iconChanged = adding || lastTrayIcon != desiredIcon;
+    if (!statusChanged && !iconChanged) return;
+    auto tray = trayIcon(window);
     if (adding) {
+        tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
         tray.uCallbackMessage = trayMessage;
-        tray.hIcon = icon;
+        tray.hIcon = desiredIcon;
+        formatTrayTip(tray.szTip, status);
+    } else {
+        if (statusChanged) {
+            tray.uFlags |= NIF_TIP | NIF_SHOWTIP;
+            formatTrayTip(tray.szTip, status);
+        }
+        if (iconChanged) {
+            tray.uFlags |= NIF_ICON;
+            tray.hIcon = desiredIcon;
+        }
     }
-    formatTrayTip(tray.szTip, status);
     const bool notified = shellNotifyIcon(adding ? NIM_ADD : NIM_MODIFY, &tray) != FALSE;
     if (notified && adding) {
         tray.uVersion = NOTIFYICON_VERSION_4;
         shellNotifyIcon(NIM_SETVERSION, &tray);
     }
-    lastTrayStatus = notified ? status : nullptr;
+    if (notified) {
+        lastTrayStatus = status;
+        lastTrayIcon = desiredIcon;
+    } else {
+        lastTrayStatus = nullptr;
+        lastTrayIcon = nullptr;
+    }
 }
 
 void stopHook() {
@@ -714,37 +804,39 @@ bool handlePowerBroadcast(WPARAM event) {
     return true;
 }
 
-void showMenu(WPARAM anchor, WORD event) {
+void showMenu(WPARAM anchor) {
     if (modalUiOpen) return;
-    HMENU menu = CreatePopupMenu();
+    HMENU menu = createPopupMenu();
     if (!menu) return;
     bool atLogin = false;
     {
         LaunchCommand command;
         atLogin = command.load() && launchesAtLogin(command);
     }
-    AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, appTitle);
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (enabled ? MF_CHECKED : 0), toggleCommand, L"Enable NoCaps");
-    AppendMenuW(menu, MF_STRING | (atLogin ? MF_CHECKED : 0), loginCommand, L"Launch at Login");
-    if (lastError) AppendMenuW(menu, MF_STRING, errorCommand, L"Show Error...");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, quitCommand, L"Quit NoCaps");
+    wchar_t header[128];
+    formatTrayTip(header, trayStatusText());
+    appendMenu(menu, MF_STRING | MF_DISABLED, 0, header);
+    appendMenu(menu, MF_SEPARATOR, 0, nullptr);
+    appendMenu(menu, MF_STRING | (enabled ? MF_CHECKED : 0), toggleCommand, L"Enable NoCaps");
+    appendMenu(menu, MF_STRING | (atLogin ? MF_CHECKED : 0), loginCommand, L"Launch at Login");
+    if (lastError) appendMenu(menu, MF_STRING, errorCommand, L"Show Error...");
+    appendMenu(menu, MF_SEPARATOR, 0, nullptr);
+    appendMenu(menu, MF_STRING, quitCommand, L"Quit NoCaps");
     POINT point{};
-    if (event == NIN_KEYSELECT && anchor != 0) {
+    if (anchor != 0) {
         point.x = static_cast<short>(LOWORD(anchor));
         point.y = static_cast<short>(HIWORD(anchor));
     } else {
-        GetCursorPos(&point);
+        getCursorPos(&point);
     }
     UINT command = 0;
     {
         ScopedFlag guard(modalUiOpen);
-        SetForegroundWindow(window);
-        command = static_cast<UINT>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        setForegroundWindow(window);
+        command = static_cast<UINT>(trackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                                    point.x, point.y, 0, window, nullptr));
     }
-    DestroyMenu(menu);
+    destroyMenu(menu);
     postMessage(window, WM_NULL, 0, 0);
     if (command) {
         postMessage(window, WM_COMMAND, command, 0);
@@ -756,7 +848,8 @@ void showMenu(WPARAM anchor, WORD event) {
 LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARAM lParam) {
     if (taskbarCreated && message == taskbarCreated) {
         lastTrayStatus = nullptr;
-        reloadTrayIcon(windowDpi(handle));
+        lastTrayIcon = nullptr;
+        reloadTrayIcons(windowDpi(handle), nullptr, true);
         refresh();
         return 0;
     }
@@ -764,7 +857,7 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
     case trayMessage: {
         const WORD event = LOWORD(lParam);
         if (event == WM_CONTEXTMENU || event == NIN_SELECT || event == NIN_KEYSELECT) {
-            showMenu(wParam, event);
+            showMenu(wParam);
         }
         return 0;
     }
@@ -775,7 +868,7 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
         refresh();
         return 0;
     case WM_DPICHANGED:
-        if (const UINT dpi = LOWORD(wParam)) reloadTrayIcon(dpi);
+        if (const UINT dpi = LOWORD(wParam)) reloadTrayIcons(dpi);
         return 0;
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
@@ -866,22 +959,19 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
         return 0;
     case WM_DESTROY: {
         stopHook();
-        if (desktopHook) UnhookWinEvent(desktopHook);
+        if (desktopHook) unhookWinEvent(desktopHook);
         desktopHook = nullptr;
         stopSafetyTimer();
         if (sessionNotificationRegistered) {
-            WTSUnRegisterSessionNotification(handle);
+            wtsUnRegisterSessionNotification(handle);
             sessionNotificationRegistered = false;
         }
         auto tray = trayIcon(handle);
         shellNotifyIcon(NIM_DELETE, &tray);
         lastTrayStatus = nullptr;
-        if (icon) {
-            destroyIcon(icon);
-            icon = nullptr;
-            iconDpi = 0;
-        }
-        PostQuitMessage(0);
+        lastTrayIcon = nullptr;
+        destroyTrayIcons();
+        postQuitMessage(0);
         return 0;
     }
     }
@@ -904,9 +994,8 @@ int run(HINSTANCE instance) {
     window = CreateWindowExW(WS_EX_TOOLWINDOW, windowClass, L"NoCaps", WS_OVERLAPPED,
                              0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
     const UINT initialDpi = window ? windowDpi(window) : 0;
-    icon = window ? loadTrayIcon(instance, initialDpi) : nullptr;
-    iconDpi = icon ? initialDpi : 0;
-    if (!window || !icon) {
+    const bool haveIcons = window && reloadTrayIcons(initialDpi, instance, true);
+    if (!window || !haveIcons) {
         enabled = false;
         messageBox(nullptr, L"Windows could not create the NoCaps tray app.", L"NoCaps", MB_OK | MB_ICONERROR);
         if (window) destroyWindow(window);

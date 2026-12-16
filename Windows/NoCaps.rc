@@ -3,6 +3,7 @@
 #include "NoCapsVersion.h"
 
 1 ICON "NoCaps.ico"
+2 ICON "NoCapsPaused.ico"
 1 RT_MANIFEST "NoCaps.manifest"
 
 VS_VERSION_INFO VERSIONINFO

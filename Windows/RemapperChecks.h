@@ -23,6 +23,7 @@ UINT lastSafetyInterval = 0;
 ULONG lastSafetyTolerance = 0;
 int workingSetTrims = 0;
 std::vector<UINT> postedMessages;
+std::vector<WPARAM> postedWParams;
 ULONGLONG fakeTicks = 1000;
 int openDesktopCalls = 0, closeDesktopCalls = 0, threadDesktopQueries = 0;
 bool openDesktopSucceeds = true;
@@ -37,15 +38,41 @@ SHORT fakeCapsKeyState = 0;
 int messageBoxCalls = 0, destroyWindowCalls = 0;
 std::wstring lastMessageBoxText;
 bool loadImageSucceeds = true;
+bool loadPausedImageSucceeds = true;
 int loadImageCalls = 0, destroyIconCalls = 0;
 int lastIconWidth = 0, lastIconHeight = 0;
+std::vector<WORD> loadedIconResources;
 std::vector<HICON> destroyedIcons;
-std::uintptr_t nextFakeIconId = 1;
+std::uintptr_t nextFakeIconId = 100;
+std::wstring fakeModulePath = L"C:\\Program Files\\NoCaps\\NoCaps.exe";
+bool modulePathSucceeds = true;
+int modulePathCalls = 0;
+bool fakeLoginValuePresent = false;
+std::wstring fakeLoginValue;
+LSTATUS regGetStatusOverride = ERROR_SUCCESS;
+LSTATUS regSetStatus = ERROR_SUCCESS;
+LSTATUS regDeleteStatus = ERROR_SUCCESS;
+int regGetCalls = 0, regSetCalls = 0, regDeleteCalls = 0;
+struct MenuItem { UINT flags; UINT_PTR id; std::wstring text; };
+std::vector<MenuItem> menuItems;
+bool createPopupMenuSucceeds = true;
+int createMenuCalls = 0, destroyMenuCalls = 0, setForegroundCalls = 0, getCursorPosCalls = 0, trackMenuCalls = 0;
+POINT fakeCursorPos{320, 240};
+POINT lastTrackPoint{0, 0};
+UINT lastTrackFlags = 0;
+BOOL fakeTrackCommand = 0;
+bool modalUiOpenDuringTrack = false;
+int unhookWinEventCalls = 0, wtsUnregisterCalls = 0, postQuitMessageCalls = 0;
+int lastQuitCode = -1;
 
 HDESK fakeInputDesk() { return reinterpret_cast<HDESK>(&fakeInputDesktop); }
 HDESK fakeThreadDesk() { return reinterpret_cast<HDESK>(&fakeThreadDesktop); }
 HWINEVENTHOOK fakeDesktopHook() { return reinterpret_cast<HWINEVENTHOOK>(&behavior); }
 HHOOK fakeKeyHook() { return reinterpret_cast<HHOOK>(&control); }
+HMENU fakeMenuHandle() { return reinterpret_cast<HMENU>(&menuItems); }
+WPARAM packAnchor(short x, short y) noexcept {
+    return MAKEWPARAM(static_cast<WORD>(x), static_cast<WORD>(y));
+}
 
 UINT WINAPI mockSendInput(UINT count, LPINPUT inputs, int size) {
     assert(size == static_cast<int>(sizeof(INPUT)));
@@ -77,7 +104,11 @@ BOOL WINAPI mockKillTimer(HWND, UINT_PTR id) {
     if (id == safetyTimer) ++safetyTimerKills;
     return TRUE;
 }
-BOOL WINAPI mockPostMessage(HWND, UINT msg, WPARAM, LPARAM) { postedMessages.push_back(msg); return TRUE; }
+BOOL WINAPI mockPostMessage(HWND, UINT msg, WPARAM wParam, LPARAM) {
+    postedMessages.push_back(msg);
+    postedWParams.push_back(wParam);
+    return TRUE;
+}
 ULONGLONG WINAPI mockTickCount() { return fakeTicks; }
 HDESK WINAPI mockOpenInputDesktop(DWORD, BOOL, ACCESS_MASK) {
     ++openDesktopCalls;
@@ -118,18 +149,122 @@ int WINAPI mockMessageBox(HWND, LPCWSTR text, LPCWSTR, UINT) {
     return IDOK;
 }
 BOOL WINAPI mockDestroyWindow(HWND) { ++destroyWindowCalls; return TRUE; }
-HANDLE WINAPI mockLoadImage(HINSTANCE, LPCWSTR, UINT type, int cx, int cy, UINT) {
-    assert(type == IMAGE_ICON);
+HANDLE WINAPI mockLoadImage(HINSTANCE, LPCWSTR name, UINT type, int cx, int cy, UINT flags) {
+    assert(type == IMAGE_ICON && flags == LR_DEFAULTCOLOR);
+    const auto resourceId = reinterpret_cast<std::uintptr_t>(name);
+    assert(resourceId == activeIconResource || resourceId == pausedIconResource);
     ++loadImageCalls;
+    loadedIconResources.push_back(static_cast<WORD>(resourceId));
     lastIconWidth = cx;
     lastIconHeight = cy;
-    if (!loadImageSucceeds) return nullptr;
+    if (resourceId == activeIconResource && !loadImageSucceeds) return nullptr;
+    if (resourceId == pausedIconResource && !loadPausedImageSucceeds) return nullptr;
     return reinterpret_cast<HANDLE>(++nextFakeIconId);
 }
 BOOL WINAPI mockDestroyIcon(HICON handle) {
     ++destroyIconCalls;
     destroyedIcons.push_back(handle);
     return TRUE;
+}
+DWORD WINAPI mockGetModuleFileName(HMODULE module, LPWSTR buffer, DWORD size) {
+    assert(module == nullptr);
+    ++modulePathCalls;
+    if (!modulePathSucceeds || size == 0 || fakeModulePath.empty()) return 0;
+    if (fakeModulePath.size() >= size) {
+        if (size > 1) std::memcpy(buffer, fakeModulePath.c_str(), (size - 1) * sizeof(wchar_t));
+        buffer[size - 1] = L'\0';
+        return size;
+    }
+    std::memcpy(buffer, fakeModulePath.c_str(), (fakeModulePath.size() + 1) * sizeof(wchar_t));
+    return static_cast<DWORD>(fakeModulePath.size());
+}
+LSTATUS WINAPI mockRegGetValue(HKEY key, LPCWSTR subKey, LPCWSTR value, DWORD flags,
+                               LPDWORD type, PVOID data, LPDWORD bytes) {
+    assert(key == HKEY_CURRENT_USER && subKey != nullptr && value != nullptr);
+    assert(wideStringsEqual(subKey, loginKey) && wideStringsEqual(value, L"NoCaps"));
+    assert(flags == static_cast<DWORD>(RRF_RT_REG_SZ) && type == nullptr && bytes != nullptr);
+    ++regGetCalls;
+    if (regGetStatusOverride != ERROR_SUCCESS) return regGetStatusOverride;
+    if (!fakeLoginValuePresent) return ERROR_FILE_NOT_FOUND;
+    const DWORD needed = static_cast<DWORD>((fakeLoginValue.size() + 1) * sizeof(wchar_t));
+    if (*bytes < needed) {
+        *bytes = needed;
+        return ERROR_MORE_DATA;
+    }
+    if (data) std::memcpy(data, fakeLoginValue.c_str(), needed);
+    *bytes = needed;
+    return ERROR_SUCCESS;
+}
+LSTATUS WINAPI mockRegSetKeyValue(HKEY key, LPCWSTR subKey, LPCWSTR valueName, DWORD type,
+                                  LPCVOID data, DWORD bytes) {
+    assert(key == HKEY_CURRENT_USER && subKey != nullptr && valueName != nullptr);
+    assert(wideStringsEqual(subKey, loginKey) && wideStringsEqual(valueName, L"NoCaps"));
+    assert(type == REG_SZ && data != nullptr && bytes >= sizeof(wchar_t) && bytes % sizeof(wchar_t) == 0);
+    ++regSetCalls;
+    if (regSetStatus != ERROR_SUCCESS) return regSetStatus;
+    const auto* text = static_cast<const wchar_t*>(data);
+    const std::size_t chars = bytes / sizeof(wchar_t);
+    assert(text[chars - 1] == L'\0');
+    fakeLoginValue.assign(text, chars - 1);
+    fakeLoginValuePresent = true;
+    return ERROR_SUCCESS;
+}
+LSTATUS WINAPI mockRegDeleteKeyValue(HKEY key, LPCWSTR subKey, LPCWSTR valueName) {
+    assert(key == HKEY_CURRENT_USER && subKey != nullptr && valueName != nullptr);
+    assert(wideStringsEqual(subKey, loginKey) && wideStringsEqual(valueName, L"NoCaps"));
+    ++regDeleteCalls;
+    if (regDeleteStatus != ERROR_SUCCESS) return regDeleteStatus;
+    fakeLoginValuePresent = false;
+    fakeLoginValue.clear();
+    return ERROR_SUCCESS;
+}
+HMENU WINAPI mockCreatePopupMenu() {
+    ++createMenuCalls;
+    if (!createPopupMenuSucceeds) return nullptr;
+    menuItems.clear();
+    return fakeMenuHandle();
+}
+BOOL WINAPI mockAppendMenu(HMENU menu, UINT flags, UINT_PTR itemId, LPCWSTR text) {
+    assert(menu == fakeMenuHandle());
+    menuItems.push_back({flags, itemId, text ? text : L""});
+    return TRUE;
+}
+BOOL WINAPI mockSetForegroundWindow(HWND) {
+    assert(modalUiOpen);
+    ++setForegroundCalls;
+    return TRUE;
+}
+BOOL WINAPI mockTrackPopupMenu(HMENU menu, UINT flags, int x, int y, int reserved, HWND, const RECT* rect) {
+    assert(menu == fakeMenuHandle() && reserved == 0 && rect == nullptr);
+    ++trackMenuCalls;
+    lastTrackFlags = flags;
+    lastTrackPoint = {x, y};
+    modalUiOpenDuringTrack = modalUiOpen;
+    return fakeTrackCommand;
+}
+BOOL WINAPI mockDestroyMenu(HMENU menu) {
+    assert(menu == fakeMenuHandle());
+    ++destroyMenuCalls;
+    return TRUE;
+}
+BOOL WINAPI mockGetCursorPos(LPPOINT point) {
+    assert(point != nullptr);
+    ++getCursorPosCalls;
+    *point = fakeCursorPos;
+    return TRUE;
+}
+BOOL WINAPI mockUnhookWinEvent(HWINEVENTHOOK handle) {
+    assert(handle == fakeDesktopHook());
+    ++unhookWinEventCalls;
+    return TRUE;
+}
+BOOL WINAPI mockWtsUnRegisterSessionNotification(HWND) {
+    ++wtsUnregisterCalls;
+    return TRUE;
+}
+void WINAPI mockPostQuitMessage(int exitCode) {
+    ++postQuitMessageCalls;
+    lastQuitCode = exitCode;
 }
 
 void resetCheck() {
@@ -140,9 +275,11 @@ void resetCheck() {
     safetyTimerInterval = 0;
     lastError = nullptr;
     lastTrayStatus = L"Active";
+    lastTrayIcon = nullptr;
     desktopHook = fakeDesktopHook();
     hook = nullptr;
-    icon = nullptr;
+    activeIcon = nullptr;
+    pausedIcon = nullptr;
     iconDpi = 0;
     taskbarCreated = 0;
     threadDesktopNameBytes = 0;
@@ -155,6 +292,7 @@ void resetCheck() {
     lastSafetyTolerance = 0;
     workingSetTrims = 0;
     postedMessages.clear();
+    postedWParams.clear();
     fakeTicks = 1000;
     openDesktopCalls = closeDesktopCalls = threadDesktopQueries = 0;
     openDesktopSucceeds = traySucceeds = true;
@@ -166,10 +304,31 @@ void resetCheck() {
     messageBoxCalls = destroyWindowCalls = 0;
     lastMessageBoxText.clear();
     loadImageSucceeds = true;
+    loadPausedImageSucceeds = true;
     loadImageCalls = destroyIconCalls = 0;
     lastIconWidth = lastIconHeight = 0;
+    loadedIconResources.clear();
     destroyedIcons.clear();
-    nextFakeIconId = 1;
+    nextFakeIconId = 100;
+    fakeModulePath = L"C:\\Program Files\\NoCaps\\NoCaps.exe";
+    modulePathSucceeds = true;
+    modulePathCalls = 0;
+    fakeLoginValuePresent = false;
+    fakeLoginValue.clear();
+    regGetStatusOverride = ERROR_SUCCESS;
+    regSetStatus = ERROR_SUCCESS;
+    regDeleteStatus = ERROR_SUCCESS;
+    regGetCalls = regSetCalls = regDeleteCalls = 0;
+    menuItems.clear();
+    createPopupMenuSucceeds = true;
+    createMenuCalls = destroyMenuCalls = setForegroundCalls = getCursorPosCalls = trackMenuCalls = 0;
+    fakeCursorPos = {320, 240};
+    lastTrackPoint = {0, 0};
+    lastTrackFlags = 0;
+    fakeTrackCommand = 0;
+    modalUiOpenDuringTrack = false;
+    unhookWinEventCalls = wtsUnregisterCalls = postQuitMessageCalls = 0;
+    lastQuitCode = -1;
 }
 
 KBDLLHOOKSTRUCT makeKey(DWORD vk, DWORD scan = 0, DWORD flags = 0, ULONG_PTR extra = 0) {
@@ -206,6 +365,19 @@ int main() {
     destroyIcon = mockDestroyIcon;
     messageBox = mockMessageBox;
     destroyWindow = mockDestroyWindow;
+    getModuleFileName = mockGetModuleFileName;
+    regGetValue = mockRegGetValue;
+    regSetKeyValue = mockRegSetKeyValue;
+    regDeleteKeyValue = mockRegDeleteKeyValue;
+    createPopupMenu = mockCreatePopupMenu;
+    appendMenu = mockAppendMenu;
+    trackPopupMenu = mockTrackPopupMenu;
+    destroyMenu = mockDestroyMenu;
+    setForegroundWindow = mockSetForegroundWindow;
+    getCursorPos = mockGetCursorPos;
+    unhookWinEvent = mockUnhookWinEvent;
+    wtsUnRegisterSessionNotification = mockWtsUnRegisterSessionNotification;
+    postQuitMessage = mockPostQuitMessage;
 
     // 1. Desktop cache, secure-desktop rejection, and dual-rate coalescable safety timer.
     resetCheck();
@@ -532,51 +704,149 @@ int main() {
     assert(postedMessages.size() == 1 && postedMessages.back() == refreshMessage);
 
     resetCheck();
+    HICON initialActive = reinterpret_cast<HICON>(static_cast<std::uintptr_t>(1));
+    HICON initialPaused = reinterpret_cast<HICON>(static_cast<std::uintptr_t>(2));
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
     lastTrayStatus = nullptr;
     updateTray();
     updateTray();
-    assert(trayCalls.size() == 2 && trayCalls[0].message == NIM_ADD
+    assert(trayCalls.size() == 2 && trayCalls[0].message == NIM_ADD && trayCalls[0].icon == initialActive
+           && trayCalls[0].tip == std::wstring(appTitle) + L" - Active"
            && trayCalls[1].message == NIM_SETVERSION && trayCalls[1].version == NOTIFYICON_VERSION_4);
     enabled = false;
     updateTray();
-    assert(trayCalls.size() == 3 && trayCalls[2].message == NIM_MODIFY);
+    assert(trayCalls.size() == 3 && trayCalls[2].message == NIM_MODIFY
+           && trayCalls[2].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[2].icon == initialPaused
+           && trayCalls[2].tip == std::wstring(appTitle) + L" - Paused");
+    lastError = capsLockOnError;
+    updateTray();
+    assert(trayCalls.size() == 4 && trayCalls[3].message == NIM_MODIFY
+           && trayCalls[3].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[3].tip == std::wstring(appTitle) + L" - Needs attention");
+    lastError = nullptr;
+    enabled = true;
+    acceptingInput = false;
+    updateTray();
+    assert(trayCalls.size() == 5 && trayCalls[4].message == NIM_MODIFY
+           && trayCalls[4].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[4].tip == std::wstring(appTitle) + L" - Waiting for your desktop");
+    acceptingInput = true;
+    updateTray();
+    assert(trayCalls.size() == 6 && trayCalls[5].message == NIM_MODIFY
+           && trayCalls[5].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[5].icon == initialActive
+           && trayCalls[5].tip == std::wstring(appTitle) + L" - Active");
+    lastError = capsLockOnError;
+    updateTray();
+    assert(trayCalls.size() == 7 && trayCalls[6].message == NIM_MODIFY
+           && trayCalls[6].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[6].icon == initialPaused);
 
-    // DPI change reloads tray icon, updates NIF_ICON, handles failures cleanly, and Explorer restart re-adds without trimming.
+    // Fallback when paused icon failed to load: paused/waiting/error reuse active icon cleanly.
     resetCheck();
-    HICON initialIcon = reinterpret_cast<HICON>(static_cast<std::uintptr_t>(1));
-    icon = initialIcon;
+    lastTrayStatus = nullptr;
+    loadPausedImageSucceeds = false;
+    assert(reloadTrayIcons(96) && activeIcon != nullptr && pausedIcon == nullptr && iconDpi == 96);
+    assert(loadImageCalls == 2 && loadedIconResources.size() == 2
+           && loadedIconResources[0] == activeIconResource && loadedIconResources[1] == pausedIconResource);
+    assert(trayCalls.empty());
+    enabled = false;
+    updateTray();
+    assert(trayCalls.size() == 2 && trayCalls[0].message == NIM_ADD && trayCalls[0].icon == activeIcon
+           && trayCalls[0].tip == std::wstring(appTitle) + L" - Paused");
+    enabled = true;
+    updateTray();
+    assert(trayCalls.size() == 3 && trayCalls[2].message == NIM_MODIFY
+           && trayCalls[2].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[2].tip == std::wstring(appTitle) + L" - Active");
+
+    // DPI change reloads both icons, updates NIF_ICON to the active or paused icon, handles failures cleanly,
+    // and Explorer restart re-adds without trimming.
+    resetCheck();
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialActive;
     iconDpi = 96;
     assert(windowProcedure(nullptr, WM_DPICHANGED, MAKEWPARAM(96, 96), 0) == 0);
     assert(loadImageCalls == 0 && destroyIconCalls == 0 && trayCalls.empty());
     assert(windowProcedure(nullptr, WM_DPICHANGED, MAKEWPARAM(144, 144), 0) == 0);
-    assert(loadImageCalls == 1 && lastIconWidth > 0 && lastIconHeight > 0);
-    assert(icon != initialIcon && iconDpi == 144);
+    assert(loadImageCalls == 2 && lastIconWidth > 0 && lastIconHeight > 0);
+    assert(loadedIconResources[0] == activeIconResource && loadedIconResources[1] == pausedIconResource);
+    assert(activeIcon != initialActive && pausedIcon != initialPaused && activeIcon != pausedIcon && iconDpi == 144);
     assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_MODIFY
-           && trayCalls[0].flags == NIF_ICON && trayCalls[0].icon == icon);
-    assert(destroyIconCalls == 1 && destroyedIcons.size() == 1 && destroyedIcons[0] == initialIcon);
+           && trayCalls[0].flags == NIF_ICON && trayCalls[0].icon == activeIcon && lastTrayIcon == activeIcon);
+    assert(destroyIconCalls == 2 && destroyedIcons.size() == 2
+           && destroyedIcons[0] == initialActive && destroyedIcons[1] == initialPaused);
 
-    HICON dpi144Icon = icon;
+    // DPI change while paused updates tray to the new paused icon.
+    HICON dpi144Active = activeIcon;
+    HICON dpi144Paused = pausedIcon;
+    enabled = false;
+    lastTrayStatus = L"Paused";
+    lastTrayIcon = dpi144Paused;
+    assert(windowProcedure(nullptr, WM_DPICHANGED, MAKEWPARAM(168, 168), 0) == 0);
+    assert(loadImageCalls == 4 && iconDpi == 168);
+    assert(activeIcon != dpi144Active && pausedIcon != dpi144Paused);
+    assert(trayCalls.size() == 2 && trayCalls[1].message == NIM_MODIFY
+           && trayCalls[1].flags == NIF_ICON && trayCalls[1].icon == pausedIcon && lastTrayIcon == pausedIcon);
+    assert(destroyIconCalls == 4 && destroyedIcons[2] == dpi144Active && destroyedIcons[3] == dpi144Paused);
+
+    // Active icon failure preserves both existing icons and skips resource 2.
+    HICON dpi168Active = activeIcon;
+    HICON dpi168Paused = pausedIcon;
     loadImageSucceeds = false;
     assert(windowProcedure(nullptr, WM_DPICHANGED, MAKEWPARAM(192, 192), 0) == 0);
-    assert(icon == dpi144Icon && iconDpi == 144 && destroyIconCalls == 1 && trayCalls.size() == 1);
+    assert(loadImageCalls == 5 && activeIcon == dpi168Active && pausedIcon == dpi168Paused && iconDpi == 168);
+    assert(destroyIconCalls == 4 && trayCalls.size() == 2);
 
+    // Paused icon failure on DPI change falls back to the new active icon and destroys both stale icons.
     loadImageSucceeds = true;
-    traySucceeds = false;
+    loadPausedImageSucceeds = false;
     assert(windowProcedure(nullptr, WM_DPICHANGED, MAKEWPARAM(192, 192), 0) == 0);
-    assert(icon != dpi144Icon && iconDpi == 192 && lastTrayStatus == nullptr);
-    assert(destroyIconCalls == 2 && destroyedIcons.back() == dpi144Icon);
+    assert(loadImageCalls == 7 && activeIcon != dpi168Active && pausedIcon == nullptr && iconDpi == 192);
+    assert(trayCalls.size() == 3 && trayCalls[2].message == NIM_MODIFY
+           && trayCalls[2].flags == NIF_ICON && trayCalls[2].icon == activeIcon && lastTrayIcon == activeIcon);
+    assert(destroyIconCalls == 6 && destroyedIcons[4] == dpi168Active && destroyedIcons[5] == dpi168Paused);
+
+    // NIM_MODIFY failure on DPI change clears tray state, arms slow retry timer, and destroys old icon once.
+    HICON dpi192Active = activeIcon;
+    loadPausedImageSucceeds = true;
+    traySucceeds = false;
+    assert(windowProcedure(nullptr, WM_DPICHANGED, MAKEWPARAM(240, 240), 0) == 0);
+    assert(activeIcon != dpi192Active && pausedIcon != nullptr && iconDpi == 240);
+    assert(lastTrayStatus == nullptr && lastTrayIcon == nullptr);
+    assert(destroyIconCalls == 7 && destroyedIcons.back() == dpi192Active);
     assert(safetyTimerRunning && safetyTimerInterval == slowSafetyInterval);
 
     resetCheck();
     hook = fakeKeyHook();
-    icon = initialIcon;
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialActive;
     iconDpi = 96;
     taskbarCreated = WM_APP + 100;
     assert(windowProcedure(nullptr, taskbarCreated, 0, 0) == 0);
-    assert(loadImageCalls == 1 && destroyIconCalls == 1 && destroyedIcons[0] == initialIcon);
-    assert(trayCalls.size() == 2 && trayCalls[0].message == NIM_ADD && trayCalls[0].icon == icon
+    assert(loadImageCalls == 2 && destroyIconCalls == 2
+           && destroyedIcons[0] == initialActive && destroyedIcons[1] == initialPaused);
+    assert(trayCalls.size() == 2 && trayCalls[0].message == NIM_ADD && trayCalls[0].icon == activeIcon
            && trayCalls[1].message == NIM_SETVERSION);
-    assert(lastTrayStatus != nullptr && workingSetTrims == 0);
+    assert(lastTrayStatus != nullptr && lastTrayIcon == activeIcon && workingSetTrims == 0);
+
+    // TaskbarCreated while paused re-adds with the reloaded paused icon.
+    HICON reloadedActive = activeIcon;
+    HICON reloadedPaused = pausedIcon;
+    enabled = false;
+    acceptingInput = false;
+    hook = nullptr;
+    trayCalls.clear();
+    assert(windowProcedure(nullptr, taskbarCreated, 0, 0) == 0);
+    assert(loadImageCalls == 4 && destroyIconCalls == 4
+           && destroyedIcons[2] == reloadedActive && destroyedIcons[3] == reloadedPaused);
+    assert(trayCalls.size() == 2 && trayCalls[0].message == NIM_ADD && trayCalls[0].icon == pausedIcon
+           && trayCalls[0].tip == std::wstring(appTitle) + L" - Paused"
+           && trayCalls[1].message == NIM_SETVERSION);
 
     // 6. Caps Lock toggle-state parity across launch, wake, unlock, desktop switch, toggleCommand, and active hook.
     resetCheck();
@@ -834,6 +1104,277 @@ int main() {
     assert(!interceptKey(altGrMenu, false));
     assert(interceptKey(caps, false) && !control.syntheticLeftDown && capturedInputs.size() == 1);
     expectKey(capturedInputs[0][0], VK_LCONTROL, true);
+
+    // 9. LaunchCommand, launchesAtLogin, toggleLogin, formatTrayTip, showMenu, and WM_DESTROY cleanup.
+    resetCheck();
+    {
+        LaunchCommand cmd;
+        assert(cmd.load());
+        assert(modulePathCalls == 1);
+        const std::wstring expectedQuoted = L"\"" + fakeModulePath + L"\"";
+        assert(wideStringsEqual(cmd.data(), expectedQuoted.c_str()));
+        assert(cmd.byteLength() == static_cast<DWORD>((expectedQuoted.size() + 1) * sizeof(wchar_t)));
+
+        // Exact MAX_PATH - 1 fits in shortBuffer_ without heap allocation.
+        modulePathCalls = 0;
+        fakeModulePath = std::wstring(MAX_PATH - 1, L'a');
+        assert(cmd.load() && modulePathCalls == 1);
+        const std::wstring expectedBoundary = L"\"" + fakeModulePath + L"\"";
+        assert(wideStringsEqual(cmd.data(), expectedBoundary.c_str()));
+        assert(cmd.byteLength() == static_cast<DWORD>((expectedBoundary.size() + 1) * sizeof(wchar_t)));
+
+        // Exact MAX_PATH and > MAX_PATH fall back to heap buffer.
+        modulePathCalls = 0;
+        fakeModulePath = std::wstring(MAX_PATH, L'b');
+        assert(cmd.load() && modulePathCalls == 2);
+        const std::wstring expectedExactMax = L"\"" + fakeModulePath + L"\"";
+        assert(wideStringsEqual(cmd.data(), expectedExactMax.c_str()));
+
+        modulePathCalls = 0;
+        fakeModulePath = L"\\\\?\\C:\\" + std::wstring(MAX_PATH + 80, L'x') + L"\\NoCaps.exe";
+        assert(cmd.load() && modulePathCalls == 2);
+        const std::wstring expectedLong = L"\"" + fakeModulePath + L"\"";
+        assert(wideStringsEqual(cmd.data(), expectedLong.c_str()));
+        assert(cmd.byteLength() == static_cast<DWORD>((expectedLong.size() + 1) * sizeof(wchar_t)));
+
+        // Reloading a short path resets cleanly.
+        modulePathCalls = 0;
+        fakeModulePath = L"C:\\NoCaps.exe";
+        assert(cmd.load() && modulePathCalls == 1 && wideStringsEqual(cmd.data(), L"\"C:\\NoCaps.exe\""));
+
+        // Empty path, API failure, and >= modulePathCapacity overflow all fail cleanly.
+        fakeModulePath.clear();
+        assert(!cmd.load() && cmd.data() == nullptr);
+        fakeModulePath = L"C:\\NoCaps.exe";
+        modulePathSucceeds = false;
+        assert(!cmd.load() && cmd.data() == nullptr);
+        modulePathSucceeds = true;
+        modulePathCalls = 0;
+        fakeModulePath = std::wstring(modulePathCapacity, L'z');
+        assert(!cmd.load() && cmd.data() == nullptr && modulePathCalls == 2);
+    }
+
+    // launchesAtLogin: missing key, short match/mismatch, ERROR_MORE_DATA long values, oversized rejection, error.
+    resetCheck();
+    {
+        LaunchCommand shortCmd;
+        assert(shortCmd.load());
+        assert(!launchesAtLogin(shortCmd) && regGetCalls == 1);
+        fakeLoginValuePresent = true;
+        fakeLoginValue = std::wstring(shortCmd.data());
+        assert(launchesAtLogin(shortCmd) && regGetCalls == 2);
+        fakeLoginValue = fakeModulePath; // unquoted mismatch
+        assert(!launchesAtLogin(shortCmd) && regGetCalls == 3);
+        fakeLoginValue = L"\"C:\\Other\\NoCaps.exe\"";
+        assert(!launchesAtLogin(shortCmd) && regGetCalls == 4);
+
+        // Long registry value triggers ERROR_MORE_DATA and heap read, returning false against shortCmd.
+        regGetCalls = 0;
+        fakeLoginValue = L"\"" + std::wstring(MAX_PATH + 60, L'q') + L"\"";
+        assert(!launchesAtLogin(shortCmd) && regGetCalls == 2);
+
+        // Long LaunchCommand matching and mismatching long registry value.
+        fakeModulePath = L"\\\\?\\C:\\" + std::wstring(MAX_PATH + 80, L'p') + L"\\NoCaps.exe";
+        LaunchCommand longCmd;
+        assert(longCmd.load());
+        regGetCalls = 0;
+        fakeLoginValue = std::wstring(longCmd.data());
+        assert(launchesAtLogin(longCmd) && regGetCalls == 2);
+        regGetCalls = 0;
+        fakeLoginValue[10] = L'Q';
+        assert(!launchesAtLogin(longCmd) && regGetCalls == 2);
+        // Short registry value against long command fails on first call without heap allocation.
+        regGetCalls = 0;
+        fakeLoginValue = L"\"C:\\NoCaps.exe\"";
+        assert(!launchesAtLogin(longCmd) && regGetCalls == 1);
+        // Oversized registry value (> modulePathCapacity + 3) is rejected without second RegGetValueW call.
+        regGetCalls = 0;
+        fakeLoginValue = std::wstring(modulePathCapacity + 10, L'w');
+        assert(!launchesAtLogin(longCmd) && regGetCalls == 1);
+        // Registry access error fails closed.
+        regGetCalls = 0;
+        regGetStatusOverride = ERROR_ACCESS_DENIED;
+        assert(!launchesAtLogin(shortCmd) && regGetCalls == 1);
+    }
+
+    // toggleLogin: enable, disable, error shows MessageBoxW without overwriting remapping's lastError.
+    resetCheck();
+    hook = fakeKeyHook();
+    assert(toggleLogin());
+    assert(regSetCalls == 1 && regDeleteCalls == 0 && fakeLoginValuePresent);
+    assert(fakeLoginValue == L"\"" + fakeModulePath + L"\"");
+    assert(messageBoxCalls == 0 && lastError == nullptr && enabled && acceptingInput);
+    assert(toggleLogin());
+    assert(regSetCalls == 1 && regDeleteCalls == 1 && !fakeLoginValuePresent);
+    assert(messageBoxCalls == 0 && lastError == nullptr && enabled && acceptingInput);
+
+    // Registry write failure warns user while leaving remapping active and lastError untouched.
+    regSetStatus = ERROR_ACCESS_DENIED;
+    assert(!toggleLogin());
+    assert(messageBoxCalls == 1 && lastMessageBoxText == L"Could not change Launch at Login.");
+    assert(lastError == nullptr && enabled && acceptingInput && !fakeLoginValuePresent);
+
+    // Registry delete failure while paused with an existing remapping error preserves lastError.
+    regSetStatus = ERROR_SUCCESS;
+    fakeLoginValuePresent = true;
+    fakeLoginValue = L"\"" + fakeModulePath + L"\"";
+    enabled = false;
+    acceptingInput = false;
+    hook = nullptr;
+    lastError = capsLockOnError;
+    regDeleteStatus = ERROR_ACCESS_DENIED;
+    assert(!toggleLogin());
+    assert(messageBoxCalls == 2 && lastMessageBoxText == L"Could not change Launch at Login.");
+    assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError) && !enabled);
+
+    // LaunchCommand failure inside toggleLogin warns without writing registry or overwriting lastError.
+    regDeleteStatus = ERROR_SUCCESS;
+    regSetCalls = regDeleteCalls = 0;
+    modulePathSucceeds = false;
+    assert(!toggleLogin());
+    assert(regSetCalls == 0 && regDeleteCalls == 0 && messageBoxCalls == 3);
+    assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError));
+
+    // WM_COMMAND loginCommand trims once on success while active, and does not double-trim on failure.
+    resetCheck();
+    hook = fakeKeyHook();
+    assert(windowProcedure(nullptr, WM_COMMAND, MAKEWPARAM(loginCommand, 0), 0) == 0);
+    assert(fakeLoginValuePresent && workingSetTrims == 1 && messageBoxCalls == 0);
+    regDeleteStatus = ERROR_ACCESS_DENIED;
+    assert(windowProcedure(nullptr, WM_COMMAND, MAKEWPARAM(loginCommand, 0), 0) == 0);
+    assert(messageBoxCalls == 1 && workingSetTrims == 2);
+
+    // formatTrayTip: normal formatting, exact-fit boundary, truncation boundary, and null status safety.
+    resetCheck();
+    {
+        wchar_t normal[128];
+        formatTrayTip(normal, L"Active");
+        const std::wstring expected = std::wstring(appTitle) + L" - Active";
+        assert(wideStringsEqual(normal, expected.c_str()));
+
+        wchar_t exact[sizeof(appTitle) / sizeof(wchar_t) + 3 + 6]; // appTitle + " - " + "Paused" (NUL counted in appTitle)
+        formatTrayTip(exact, L"Paused");
+        assert(wideStringsEqual(exact, (std::wstring(appTitle) + L" - Paused").c_str()));
+
+        wchar_t truncated[12];
+        formatTrayTip(truncated, L"Waiting for your desktop");
+        const std::wstring expectedPrefix = (std::wstring(appTitle) + L" - Waiting for your desktop").substr(0, 11);
+        assert(wideStringsEqual(truncated, expectedPrefix.c_str()) && truncated[11] == L'\0');
+
+        wchar_t single[1];
+        formatTrayTip(single, L"Active");
+        assert(single[0] == L'\0');
+
+        wchar_t nullStatus[64];
+        formatTrayTip(nullStatus, nullptr);
+        assert(wideStringsEqual(nullStatus, (std::wstring(appTitle) + L" - ").c_str()));
+    }
+
+    // showMenu: live status header text, WM_CONTEXTMENU keyboard anchor vs cursor fallback, command posting,
+    // modalUiOpen guard, and Show Error... visibility.
+    resetCheck();
+    fakeLoginValuePresent = true;
+    fakeLoginValue = L"\"" + fakeModulePath + L"\"";
+    fakeTrackCommand = static_cast<BOOL>(toggleCommand);
+    assert(windowProcedure(nullptr, trayMessage, packAnchor(-120, 40), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(createMenuCalls == 1 && destroyMenuCalls == 1 && setForegroundCalls == 1 && trackMenuCalls == 1);
+    assert(getCursorPosCalls == 0 && lastTrackPoint.x == -120 && lastTrackPoint.y == 40);
+    assert(lastTrackFlags == static_cast<UINT>(TPM_RETURNCMD | TPM_RIGHTBUTTON));
+    assert(modalUiOpenDuringTrack && !modalUiOpen);
+    assert(menuItems.size() == 6);
+    assert(menuItems[0].flags == static_cast<UINT>(MF_STRING | MF_DISABLED)
+           && menuItems[0].text == std::wstring(appTitle) + L" - Active");
+    assert(menuItems[2].id == toggleCommand && (menuItems[2].flags & static_cast<UINT>(MF_CHECKED)) != 0);
+    assert(menuItems[3].id == loginCommand && (menuItems[3].flags & static_cast<UINT>(MF_CHECKED)) != 0);
+    assert(menuItems[5].id == quitCommand && menuItems[5].text == L"Quit NoCaps");
+    assert(postedMessages.size() == 2 && postedMessages[0] == WM_NULL && postedWParams[0] == 0
+           && postedMessages[1] == WM_COMMAND && postedWParams[1] == toggleCommand);
+    assert(workingSetTrims == 0);
+
+    // Paused state + NIN_KEYSELECT anchor + cancelled menu trims working set when Caps is not pressed.
+    resetCheck();
+    enabled = false;
+    acceptingInput = false;
+    fakeTrackCommand = 0;
+    assert(windowProcedure(nullptr, trayMessage, packAnchor(900, 1040), MAKELPARAM(NIN_KEYSELECT, 1)) == 0);
+    assert(getCursorPosCalls == 0 && lastTrackPoint.x == 900 && lastTrackPoint.y == 1040);
+    assert(menuItems.size() == 6);
+    assert(menuItems[0].text == std::wstring(appTitle) + L" - Paused");
+    assert(menuItems[2].id == toggleCommand && (menuItems[2].flags & static_cast<UINT>(MF_CHECKED)) == 0);
+    assert(menuItems[3].id == loginCommand && (menuItems[3].flags & static_cast<UINT>(MF_CHECKED)) == 0);
+    assert(postedMessages.size() == 1 && postedMessages[0] == WM_NULL && workingSetTrims == 1);
+
+    // Waiting for your desktop + NIN_SELECT negative-Y anchor + Caps pressed skips working-set trim on cancel.
+    resetCheck();
+    acceptingInput = false;
+    behavior.press(1000);
+    assert(windowProcedure(nullptr, trayMessage, packAnchor(12, -34), MAKELPARAM(NIN_SELECT, 1)) == 0);
+    assert(getCursorPosCalls == 0 && lastTrackPoint.x == 12 && lastTrackPoint.y == -34);
+    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Waiting for your desktop");
+    assert(menuItems[2].id == toggleCommand && (menuItems[2].flags & static_cast<UINT>(MF_CHECKED)) != 0);
+    assert(workingSetTrims == 0);
+
+    // Needs attention state shows Show Error..., and anchor == 0 falls back to GetCursorPos for WM_CONTEXTMENU & NIN_SELECT.
+    resetCheck();
+    enabled = false;
+    acceptingInput = false;
+    lastError = capsLockOnError;
+    fakeCursorPos = {640, 480};
+    fakeTrackCommand = static_cast<BOOL>(errorCommand);
+    assert(windowProcedure(nullptr, trayMessage, 0, MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(getCursorPosCalls == 1 && lastTrackPoint.x == 640 && lastTrackPoint.y == 480);
+    assert(menuItems.size() == 7);
+    assert(menuItems[0].flags == static_cast<UINT>(MF_STRING | MF_DISABLED)
+           && menuItems[0].text == std::wstring(appTitle) + L" - Needs attention");
+    assert(menuItems[2].id == toggleCommand && (menuItems[2].flags & static_cast<UINT>(MF_CHECKED)) == 0);
+    assert(menuItems[4].id == errorCommand && menuItems[4].text == L"Show Error...");
+    assert(postedMessages.size() == 2 && postedMessages[1] == WM_COMMAND && postedWParams[1] == errorCommand);
+
+    fakeCursorPos = {111, 222};
+    assert(windowProcedure(nullptr, trayMessage, 0, MAKELPARAM(NIN_SELECT, 1)) == 0);
+    assert(getCursorPosCalls == 2 && lastTrackPoint.x == 111 && lastTrackPoint.y == 222);
+
+    // modalUiOpen guard and CreatePopupMenu failure both abort cleanly.
+    resetCheck();
+    modalUiOpen = true;
+    showMenu(packAnchor(10, 20));
+    assert(createMenuCalls == 0 && trackMenuCalls == 0 && postedMessages.empty());
+    modalUiOpen = false;
+    createPopupMenuSucceeds = false;
+    showMenu(packAnchor(10, 20));
+    assert(createMenuCalls == 1 && trackMenuCalls == 0 && destroyMenuCalls == 0 && postedMessages.empty());
+
+    // WM_DESTROY cleanup: tears down hook, Control, desktopHook, safetyTimer, session notification, tray, both icons, and quits.
+    resetCheck();
+    hook = fakeKeyHook();
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialActive;
+    iconDpi = 144;
+    sessionNotificationRegistered = true;
+    assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
+    assert(control.syntheticLeftDown && safetyTimerRunning);
+    assert(windowProcedure(nullptr, WM_DESTROY, 0, 0) == 0);
+    assert(hook == nullptr && hookUninstalls == 1 && !control.syntheticLeftDown);
+    assert(desktopHook == nullptr && unhookWinEventCalls == 1);
+    assert(!safetyTimerRunning && safetyTimerKills == 1);
+    assert(!sessionNotificationRegistered && wtsUnregisterCalls == 1);
+    assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_DELETE);
+    assert(lastTrayStatus == nullptr && lastTrayIcon == nullptr);
+    assert(activeIcon == nullptr && pausedIcon == nullptr && iconDpi == 0);
+    assert(destroyIconCalls == 2 && destroyedIcons.size() == 2
+           && destroyedIcons[0] == initialActive && destroyedIcons[1] == initialPaused);
+    assert(postQuitMessageCalls == 1 && lastQuitCode == 0);
+
+    // WM_DESTROY with pausedIcon fallback (nullptr) destroys only activeIcon once.
+    resetCheck();
+    activeIcon = initialActive;
+    pausedIcon = nullptr;
+    iconDpi = 96;
+    assert(windowProcedure(nullptr, WM_DESTROY, 0, 0) == 0);
+    assert(activeIcon == nullptr && pausedIcon == nullptr && iconDpi == 0);
+    assert(destroyIconCalls == 1 && destroyedIcons.size() == 1 && destroyedIcons[0] == initialActive);
+    assert(postQuitMessageCalls == 1 && lastQuitCode == 0);
 
     std::puts("Windows remapper checks passed");
 }
