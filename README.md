@@ -6,7 +6,7 @@ https://github.com/user-attachments/assets/44eed200-64a3-4cf2-9ce1-3c5b7e4020dc
 
 ## macOS
 
-Install via Homebrew or download [NoCaps.zip](https://github.com/phucisstupid/nocaps/releases/latest) and move `NoCaps.app` to Applications:
+Install via Homebrew or download [NoCaps.zip](https://github.com/phucisstupid/nocaps/releases/latest/download/NoCaps.zip) from [Releases](https://github.com/phucisstupid/nocaps/releases/latest) (with SHA-256 checksums) and move `NoCaps.app` to Applications:
 
 ```sh
 brew install --cask phucisstupid/tap/nocaps
@@ -14,7 +14,7 @@ brew install --cask phucisstupid/tap/nocaps
 
 Release builds are not notarized, so macOS may ask for approval on first launch. Open NoCaps (with Caps Lock off) and allow keyboard access in **System Settings → Privacy & Security**:
 
-- **macOS 27.3+:** Open **System & App Protection Override**, click **+**, pick **NoCaps** (*Recently Requested* or Applications), choose **Bypass System Protections** (not **Choose Apps** — macOS does not deliver global Caps Lock events under per-app access), and confirm the prompts. macOS 27.3 displays a system transparency indicator in the menu bar while NoCaps is active; NoCaps runs locally, never logs keystrokes, and makes no network requests.
+- **macOS 27.3+:** Open **System & App Protection Override**, click **+**, pick **NoCaps** (*Recently Requested* or Applications), choose **Bypass System Protections** (or **Override System Protections** — not **Choose Apps**, as macOS does not deliver global Caps Lock events under per-app access), and confirm the prompts. macOS 27.3 displays a system transparency indicator in the menu bar while NoCaps is active; NoCaps runs locally, never logs keystrokes, and makes no network requests.
 - **macOS 27.0–27.2:** Allow NoCaps in **Device Control and Data Access**.
 - **macOS 13–26:** Allow NoCaps in **Accessibility**.
 

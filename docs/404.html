@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
+  <meta name="robots" content="noindex">
   <title>404 — Page Not Found · NoCaps</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' fill='none'%3E%3Crect x='8.5' y='8.5' width='83' height='83' rx='22' fill='%231a1b1f' stroke='%23fff7f0' stroke-opacity='.45' stroke-width='2'/%3E%3Crect x='16' y='15.5' width='68' height='64.5' rx='16' fill='%232e3036' stroke='%23fffcf7' stroke-opacity='.38' stroke-width='1.8'/%3E%3Ccircle cx='32' cy='31' r='5' stroke='%23ffa340' stroke-width='2.6'/%3E%3Cpath d='M34 60.5L50 43.5L66 60.5' stroke='%23f5f7fc' stroke-width='9.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" type="image/svg+xml">
   <script>
@@ -12,6 +13,8 @@
         var saved = localStorage.getItem('nocaps-theme');
         if (saved === 'dark' || saved === 'light') {
           document.documentElement.dataset.theme = saved;
+          var meta = document.querySelector('meta[name="color-scheme"]');
+          if (meta) meta.content = saved;
         }
       } catch (e) {}
     })();
@@ -340,23 +343,24 @@
 
     <div class="actions">
       <a class="btn btn-primary" data-home-link href="/nocaps/">Back to NoCaps</a>
-      <a class="btn btn-secondary" href="https://github.com/phucisstupid/nocaps">View on GitHub</a>
+      <a class="btn btn-secondary" href="https://github.com/phucisstupid/nocaps" rel="noopener">View on GitHub</a>
     </div>
 
     <p class="fallback">
-      Tap <kbd>⎋ Esc</kbd> or open the <a href="./">site home</a>.
+      Tap <kbd>⎋ Esc</kbd> or open the <a data-home-link href="/nocaps/">site home</a>.
     </p>
   </main>
 
   <script>
     (function () {
-      var homeLink = document.querySelector('[data-home-link]');
-      if (homeLink && !location.pathname.startsWith('/nocaps/')) {
-        homeLink.setAttribute('href', './');
+      var homeLinks = document.querySelectorAll('[data-home-link]');
+      var homeHref = location.pathname.startsWith('/nocaps/') ? '/nocaps/' : './';
+      for (var i = 0; i < homeLinks.length; i += 1) {
+        homeLinks[i].setAttribute('href', homeHref);
       }
       document.addEventListener('keydown', function (event) {
         if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey) {
-          window.location.href = homeLink ? homeLink.getAttribute('href') : './';
+          window.location.href = homeHref;
         }
       });
     })();

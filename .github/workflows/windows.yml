@@ -18,6 +18,40 @@ jobs:
       - name: Build and test native Windows app
         shell: pwsh
         run: ./scripts/build-windows.ps1
+      - name: Verify Windows artifacts and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($asset in @('NoCaps.exe', 'NoCaps-Windows-x64.zip')) {
+            $path = Join-Path build $asset
+            $checksumPath = "$path.sha256"
+            if (-not (Test-Path -PathType Leaf $path) -or (Get-Item $path).Length -le 0) {
+              throw "Missing or empty Windows artifact: $path"
+            }
+            if (-not (Test-Path -PathType Leaf $checksumPath) -or (Get-Item $checksumPath).Length -le 0) {
+              throw "Missing or empty checksum file: $checksumPath"
+            }
+            $expected = "$((Get-FileHash -Algorithm SHA256 $path).Hash.ToLowerInvariant())  $asset`n"
+            $actual = [System.IO.File]::ReadAllText((Resolve-Path $checksumPath).Path, [System.Text.Encoding]::ASCII)
+            if ($actual -cne $expected) {
+              throw "Checksum format, line ending, or digest mismatch in $checksumPath"
+            }
+          }
+          $extractDir = Join-Path ([System.IO.Path]::GetTempPath()) ("nocaps-win-verify-" + [System.Guid]::NewGuid().ToString('N'))
+          try {
+            Expand-Archive -Path build/NoCaps-Windows-x64.zip -DestinationPath $extractDir -Force
+            $entries = @(Get-ChildItem -Path $extractDir -Recurse -Force)
+            if ($entries.Count -ne 1 -or $entries[0].PSIsContainer -or $entries[0].Name -cne 'NoCaps.exe') {
+              throw 'NoCaps-Windows-x64.zip must contain only NoCaps.exe.'
+            }
+            $zipExeHash = (Get-FileHash -Algorithm SHA256 $entries[0].FullName).Hash.ToLowerInvariant()
+            $rawExeHash = (Get-FileHash -Algorithm SHA256 build/NoCaps.exe).Hash.ToLowerInvariant()
+            if ($zipExeHash -cne $rawExeHash) {
+              throw 'Extracted NoCaps.exe does not match build/NoCaps.exe.'
+            }
+          } finally {
+            Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: NoCaps-Windows-x64

@@ -42,6 +42,7 @@
     content="Native macOS and Windows utility: tap Caps Lock for Escape, hold for Control, or press another key for an immediate Control chord."
   >
   <meta name="twitter:image" content="https://phucisstupid.github.io/nocaps/assets/og-image.png">
+  <meta name="twitter:image:alt" content="NoCaps Smoked Amber Liquid Glass keycap icon featuring amber Escape and luminous white Control glyphs">
 
   <link rel="stylesheet" href="./styles.css">
   <script type="module" src="./app.js"></script>
@@ -412,6 +413,7 @@
               role="tab"
               id="install-macos"
               data-os-tab="macos"
+              aria-controls="panel-macos"
               aria-selected="true"
             >
               <svg class="os-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
@@ -427,6 +429,7 @@
               role="tab"
               id="install-windows"
               data-os-tab="windows"
+              aria-controls="panel-windows"
               aria-selected="false"
               tabindex="-1"
             >
@@ -487,10 +490,17 @@
                     <div class="install-cta-row">
                       <a
                         class="btn btn-primary"
-                        href="https://github.com/phucisstupid/nocaps/releases/latest"
+                        href="https://github.com/phucisstupid/nocaps/releases/latest/download/NoCaps.zip"
                         rel="noopener"
                       >
                         Download NoCaps.zip (v2.2)
+                      </a>
+                      <a
+                        class="btn btn-secondary"
+                        href="https://github.com/phucisstupid/nocaps/releases/latest"
+                        rel="noopener"
+                      >
+                        Releases &amp; SHA-256
                       </a>
                     </div>
                   </div>
@@ -518,7 +528,9 @@
                       on <strong>macOS 27.3+</strong>, open
                       <strong>System &amp; App Protection Override</strong>, click
                       <strong>+</strong>, pick <strong>NoCaps</strong>, and choose
-                      <strong>Bypass System Protections</strong> (not <strong>Choose Apps</strong>).
+                      <strong>Bypass System Protections</strong> (or
+                      <strong>Override System Protections</strong> — not
+                      <strong>Choose Apps</strong>).
                       On <strong>macOS 27.0–27.2</strong>, use
                       <strong>Device Control and Data Access</strong>; on
                       <strong>macOS 13–26</strong>, use <strong>Accessibility</strong>.
@@ -881,7 +893,7 @@
         <ul class="footer-links">
           <li><a href="https://github.com/phucisstupid/nocaps" rel="noopener">GitHub</a></li>
           <li><a href="https://github.com/phucisstupid/nocaps/releases/latest" rel="noopener">Releases</a></li>
-          <li><a href="https://github.com/phucisstupid/nocaps/actions/workflows/windows.yml" rel="noopener">Windows CI</a></li>
+          <li><a href="https://github.com/phucisstupid/nocaps/actions/workflows/release.yml" rel="noopener">Build CI</a></li>
           <li><a href="https://github.com/phucisstupid/homebrew-tap" rel="noopener">Homebrew Tap</a></li>
         </ul>
       </nav>
