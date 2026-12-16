@@ -54,13 +54,17 @@ bool endingSession = false;
 bool modalUiOpen = false;
 bool sessionNotificationRegistered = false;
 
+constexpr std::size_t trayTipCapacity = sizeof(NOTIFYICONDATAW::szTip) / sizeof(wchar_t);
+static_assert(trayTipCapacity == 128, "NOTIFYICONDATAW::szTip must hold 128 wide characters");
+
 HWND window = nullptr;
 HHOOK hook = nullptr;
 HWINEVENTHOOK desktopHook = nullptr;
 HICON activeIcon = nullptr;
 HICON pausedIcon = nullptr;
 UINT iconDpi = 0;
-const wchar_t* lastTrayStatus = nullptr;
+bool trayRegistered = false;
+wchar_t lastTrayTip[trayTipCapacity];
 HICON lastTrayIcon = nullptr;
 const wchar_t* lastError = nullptr;
 UINT taskbarCreated = 0;
@@ -210,7 +214,7 @@ private:
     DWORD length_ = 0;
 };
 
-void refresh();
+void refresh(bool allowTrim = true);
 
 inline bool bytesEqual(const void* a, const void* b, std::size_t count) noexcept {
     const auto* lhs = static_cast<const unsigned char*>(a);
@@ -227,6 +231,20 @@ inline bool wideStringsEqual(const wchar_t* a, const wchar_t* b) noexcept {
         ++b;
     }
     return *a == *b;
+}
+
+inline bool wideStringsEqualIgnoreCase(const wchar_t* a, const wchar_t* b) noexcept {
+    return a && b && CompareStringOrdinal(a, -1, b, -1, TRUE) == CSTR_EQUAL;
+}
+
+template <std::size_t Capacity>
+void copyWideString(wchar_t (&destination)[Capacity], const wchar_t* source) noexcept {
+    static_assert(Capacity > 0);
+    std::size_t length = 0;
+    if (source) {
+        while (*source && length + 1 < Capacity) destination[length++] = *source++;
+    }
+    destination[length] = L'\0';
 }
 
 template <typename Target>
@@ -305,7 +323,7 @@ UINT safetyTimerIntervalNeeded() noexcept {
     if (behavior.isHoldingControl() || control.syntheticLeftDown || escapeReleasePending) return fastSafetyInterval;
     if (enabled && sessionActive && !sleeping && !endingSession && !acceptingInput) return fastSafetyInterval;
     // Poll less frequently when only retrying tray registration or when SetWinEventHook failed.
-    if (!endingSession && (!lastTrayStatus || (enabled && sessionActive && !sleeping && !desktopHook))) {
+    if (!endingSession && (!trayRegistered || (enabled && sessionActive && !sleeping && !desktopHook))) {
         return slowSafetyInterval;
     }
     return 0;
@@ -577,13 +595,15 @@ LRESULT CALLBACK keyboardHook(int code, WPARAM message, LPARAM data) {
 }
 
 bool launchesAtLogin(const LaunchCommand& command) {
+    if (!command.data()) return false;
     const DWORD expectedBytes = command.byteLength();
     wchar_t value[MAX_PATH + 3];
     DWORD bytes = sizeof(value);
     const LSTATUS result = regGetValue(HKEY_CURRENT_USER, loginKey, L"NoCaps", RRF_RT_REG_SZ,
                                        nullptr, value, &bytes);
     if (result == ERROR_SUCCESS) {
-        return bytes >= static_cast<DWORD>(sizeof(wchar_t)) && wideStringsEqual(value, command.data());
+        return bytes >= static_cast<DWORD>(sizeof(wchar_t))
+            && wideStringsEqualIgnoreCase(value, command.data());
     }
     if (result != ERROR_MORE_DATA || bytes < expectedBytes
         || bytes > (modulePathCapacity + 3) * static_cast<DWORD>(sizeof(wchar_t))) {
@@ -596,7 +616,8 @@ bool launchesAtLogin(const LaunchCommand& command) {
     bytes = capacity;
     return regGetValue(HKEY_CURRENT_USER, loginKey, L"NoCaps", RRF_RT_REG_SZ,
                        nullptr, longValue.get(), &bytes) == ERROR_SUCCESS
-        && bytes >= static_cast<DWORD>(sizeof(wchar_t)) && wideStringsEqual(longValue.get(), command.data());
+        && bytes >= static_cast<DWORD>(sizeof(wchar_t))
+        && wideStringsEqualIgnoreCase(longValue.get(), command.data());
 }
 
 bool toggleLogin() {
@@ -639,6 +660,12 @@ NOTIFYICONDATAW trayIcon(HWND owner) noexcept {
     return tray;
 }
 
+void resetTrayState() noexcept {
+    trayRegistered = false;
+    lastTrayTip[0] = L'\0';
+    lastTrayIcon = nullptr;
+}
+
 bool reloadTrayIcons(UINT dpi, HINSTANCE instance = nullptr, bool force = false) {
     if (!force && dpi && activeIcon && dpi == iconDpi) return true;
     int width = 0;
@@ -654,15 +681,14 @@ bool reloadTrayIcons(UINT dpi, HINSTANCE instance = nullptr, bool force = false)
     activeIcon = nextActive;
     pausedIcon = nextPaused;
     iconDpi = dpi;
-    if (lastTrayStatus) {
+    if (trayRegistered) {
         auto tray = trayIcon(window);
         tray.uFlags = NIF_ICON;
         tray.hIcon = currentTrayIcon();
         if (shellNotifyIcon(NIM_MODIFY, &tray) != FALSE) {
             lastTrayIcon = tray.hIcon;
         } else {
-            lastTrayStatus = nullptr;
-            lastTrayIcon = nullptr;
+            resetTrayState();
             updateSafetyTimer();
         }
     }
@@ -672,8 +698,13 @@ bool reloadTrayIcons(UINT dpi, HINSTANCE instance = nullptr, bool force = false)
 }
 
 template <std::size_t Capacity>
-void formatTrayTip(wchar_t (&destination)[Capacity], const wchar_t* status) noexcept {
+void formatTrayTip(wchar_t (&destination)[Capacity], const wchar_t* status,
+                   const wchar_t* error = nullptr) noexcept {
     static_assert(Capacity > 0);
+    if (error && *error) {
+        copyWideString(destination, error);
+        return;
+    }
     std::size_t length = 0;
     auto append = [&](const wchar_t* text) noexcept {
         if (!text) return;
@@ -686,23 +717,23 @@ void formatTrayTip(wchar_t (&destination)[Capacity], const wchar_t* status) noex
 }
 
 void updateTray() {
-    const wchar_t* status = trayStatusText();
+    wchar_t tip[trayTipCapacity];
+    formatTrayTip(tip, trayStatusText(), lastError);
     HICON desiredIcon = currentTrayIcon();
-    const bool adding = !lastTrayStatus;
-    const bool statusChanged = adding
-        || (lastTrayStatus != status && !wideStringsEqual(lastTrayStatus, status));
+    const bool adding = !trayRegistered;
+    const bool tipChanged = adding || !wideStringsEqual(lastTrayTip, tip);
     const bool iconChanged = adding || lastTrayIcon != desiredIcon;
-    if (!statusChanged && !iconChanged) return;
+    if (!tipChanged && !iconChanged) return;
     auto tray = trayIcon(window);
     if (adding) {
         tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
         tray.uCallbackMessage = trayMessage;
         tray.hIcon = desiredIcon;
-        formatTrayTip(tray.szTip, status);
+        copyWideString(tray.szTip, tip);
     } else {
-        if (statusChanged) {
+        if (tipChanged) {
             tray.uFlags |= NIF_TIP | NIF_SHOWTIP;
-            formatTrayTip(tray.szTip, status);
+            copyWideString(tray.szTip, tip);
         }
         if (iconChanged) {
             tray.uFlags |= NIF_ICON;
@@ -715,11 +746,11 @@ void updateTray() {
         shellNotifyIcon(NIM_SETVERSION, &tray);
     }
     if (notified) {
-        lastTrayStatus = status;
+        trayRegistered = true;
+        copyWideString(lastTrayTip, tip);
         lastTrayIcon = desiredIcon;
     } else {
-        lastTrayStatus = nullptr;
-        lastTrayIcon = nullptr;
+        resetTrayState();
     }
 }
 
@@ -731,14 +762,16 @@ void stopHook() {
     hook = nullptr;
 }
 
-void refresh() {
-    const bool canRemap = enabled && sessionActive && !sleeping && !endingSession && inputDesktopIsActive();
+void refresh(bool allowTrim) {
+    bool canRemap = enabled && sessionActive && !sleeping && !endingSession && inputDesktopIsActive();
+    if (canRemap && (getKeyState(VK_CAPITAL) & 1)) {
+        setFailure(capsLockOnError);
+        canRemap = false;
+    }
     if (!canRemap || !acceptingInput) stopHook();
-    // Finish pending releases, require Caps Lock off, and wait for Caps to come up before installing the hook.
+    // Finish pending releases and wait for Caps to come up before installing the hook.
     if (canRemap && !hook && releaseKeys()) {
-        if (getKeyState(VK_CAPITAL) & 1) {
-            setFailure(capsLockOnError);
-        } else if (!(getAsyncKeyState(VK_CAPITAL) & 0x8000)) {
+        if (!(getAsyncKeyState(VK_CAPITAL) & 0x8000)) {
             capsDown = false;
             control.physicalLeftDown = (getAsyncKeyState(VK_LCONTROL) & 0x8000) != 0;
             hook = setWindowsHookEx(WH_KEYBOARD_LL, keyboardHook, GetModuleHandleW(nullptr), 0);
@@ -754,14 +787,14 @@ void refresh() {
             updateTray();
             if (!safetyTimerIntervalNeeded()) {
                 stopSafetyTimer();
-                if (!acceptingInput && !hook) trimWorkingSet();
+                if (allowTrim && !acceptingInput && !hook) trimWorkingSet();
             }
         }
     } else {
         stopSafetyTimer();
         // Only trim during refresh when dormant (paused, locked, sleeping, or ending session)
         // so active hook pages are not evicted right before the next keystroke.
-        if (!acceptingInput && !hook) trimWorkingSet();
+        if (allowTrim && !acceptingInput && !hook) trimWorkingSet();
     }
 }
 
@@ -808,12 +841,16 @@ void showMenu(WPARAM anchor) {
     if (modalUiOpen) return;
     HMENU menu = createPopupMenu();
     if (!menu) return;
+    if (!behavior.isPressed() && !capsDown
+        && (enabled || hook || control.syntheticLeftDown || escapeReleasePending || !trayRegistered)) {
+        refresh(false);
+    }
     bool atLogin = false;
     {
         LaunchCommand command;
         atLogin = command.load() && launchesAtLogin(command);
     }
-    wchar_t header[128];
+    wchar_t header[trayTipCapacity];
     formatTrayTip(header, trayStatusText());
     appendMenu(menu, MF_STRING | MF_DISABLED, 0, header);
     appendMenu(menu, MF_SEPARATOR, 0, nullptr);
@@ -847,8 +884,7 @@ void showMenu(WPARAM anchor) {
 
 LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARAM lParam) {
     if (taskbarCreated && message == taskbarCreated) {
-        lastTrayStatus = nullptr;
-        lastTrayIcon = nullptr;
+        resetTrayState();
         reloadTrayIcons(windowDpi(handle), nullptr, true);
         refresh();
         return 0;
@@ -968,8 +1004,7 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
         }
         auto tray = trayIcon(handle);
         shellNotifyIcon(NIM_DELETE, &tray);
-        lastTrayStatus = nullptr;
-        lastTrayIcon = nullptr;
+        resetTrayState();
         destroyTrayIcons();
         postQuitMessage(0);
         return 0;

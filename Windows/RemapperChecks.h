@@ -274,7 +274,8 @@ void resetCheck() {
     sleeping = endingSession = modalUiOpen = sessionNotificationRegistered = capsDown = escapeReleasePending = safetyTimerRunning = false;
     safetyTimerInterval = 0;
     lastError = nullptr;
-    lastTrayStatus = L"Active";
+    trayRegistered = true;
+    formatTrayTip(lastTrayTip, L"Active");
     lastTrayIcon = nullptr;
     desktopHook = fakeDesktopHook();
     hook = nullptr;
@@ -403,9 +404,10 @@ int main() {
     assert(safetyTimerIntervalNeeded() == 0);
     endingSession = false;
     acceptingInput = true;
-    lastTrayStatus = nullptr;
+    resetTrayState();
     assert(safetyTimerIntervalNeeded() == slowSafetyInterval);
-    lastTrayStatus = L"Active";
+    trayRegistered = true;
+    formatTrayTip(lastTrayTip, L"Active");
     assert(startSafetyTimer(slowSafetyInterval) && safetyTimerInterval == slowSafetyInterval);
     assert(lastSafetyInterval == slowSafetyInterval && lastSafetyTolerance == slowSafetyTolerance);
     allowSafetyTimer = false;
@@ -708,7 +710,7 @@ int main() {
     HICON initialPaused = reinterpret_cast<HICON>(static_cast<std::uintptr_t>(2));
     activeIcon = initialActive;
     pausedIcon = initialPaused;
-    lastTrayStatus = nullptr;
+    resetTrayState();
     updateTray();
     updateTray();
     assert(trayCalls.size() == 2 && trayCalls[0].message == NIM_ADD && trayCalls[0].icon == initialActive
@@ -724,29 +726,80 @@ int main() {
     updateTray();
     assert(trayCalls.size() == 4 && trayCalls[3].message == NIM_MODIFY
            && trayCalls[3].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
-           && trayCalls[3].tip == std::wstring(appTitle) + L" - Needs attention");
+           && trayCalls[3].tip == capsLockOnError);
+    // Repeated updateTray with the same lastError text (even in a separate buffer) is a no-op.
+    const std::wstring sameErrorCopy(capsLockOnError);
+    lastError = sameErrorCopy.c_str();
+    updateTray();
+    assert(trayCalls.size() == 4);
+    // Changing from one lastError message to another must call NIM_MODIFY and update szTip.
+    constexpr wchar_t sendKeyError[] =
+        L"Windows could not send a key. NoCaps is paused. Elevated apps and secure desktops are not supported.";
+    lastError = sendKeyError;
+    updateTray();
+    assert(trayCalls.size() == 5 && trayCalls[4].message == NIM_MODIFY
+           && trayCalls[4].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[4].tip == sendKeyError);
+    // Clearing lastError while still paused updates szTip back to "<appTitle> - Paused".
+    lastError = nullptr;
+    updateTray();
+    assert(trayCalls.size() == 6 && trayCalls[5].message == NIM_MODIFY
+           && trayCalls[5].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[5].tip == std::wstring(appTitle) + L" - Paused");
+    // Error matching a status label ("Paused") still differs from "<appTitle> - Paused" and updates szTip.
+    lastError = L"Paused";
+    updateTray();
+    assert(trayCalls.size() == 7 && trayCalls[6].message == NIM_MODIFY
+           && trayCalls[6].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[6].tip == L"Paused");
+    // Empty error falls back to "<appTitle> - Needs attention" instead of a blank tooltip.
+    lastError = L"";
+    updateTray();
+    assert(trayCalls.size() == 8 && trayCalls[7].message == NIM_MODIFY
+           && trayCalls[7].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[7].tip == std::wstring(appTitle) + L" - Needs attention");
+    // Overlong error safely truncates to 127 wide chars, deduplicates identical truncated prefixes, and updates when visible prefix changes.
+    std::wstring longErrorA(140, L'E');
+    std::wstring longErrorB = longErrorA;
+    longErrorB[135] = L'Z';
+    lastError = longErrorA.c_str();
+    updateTray();
+    assert(trayCalls.size() == 9 && trayCalls[8].message == NIM_MODIFY
+           && trayCalls[8].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[8].tip.size() == trayTipCapacity - 1
+           && trayCalls[8].tip == longErrorA.substr(0, trayTipCapacity - 1));
+    lastError = longErrorB.c_str();
+    updateTray();
+    assert(trayCalls.size() == 9);
+    longErrorB[trayTipCapacity - 2] = L'X';
+    updateTray();
+    assert(trayCalls.size() == 10 && trayCalls[9].message == NIM_MODIFY
+           && trayCalls[9].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[9].tip.size() == trayTipCapacity - 1
+           && trayCalls[9].tip == longErrorB.substr(0, trayTipCapacity - 1));
     lastError = nullptr;
     enabled = true;
     acceptingInput = false;
     updateTray();
-    assert(trayCalls.size() == 5 && trayCalls[4].message == NIM_MODIFY
-           && trayCalls[4].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
-           && trayCalls[4].tip == std::wstring(appTitle) + L" - Waiting for your desktop");
+    assert(trayCalls.size() == 11 && trayCalls[10].message == NIM_MODIFY
+           && trayCalls[10].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[10].tip == std::wstring(appTitle) + L" - Waiting for your desktop");
     acceptingInput = true;
     updateTray();
-    assert(trayCalls.size() == 6 && trayCalls[5].message == NIM_MODIFY
-           && trayCalls[5].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
-           && trayCalls[5].icon == initialActive
-           && trayCalls[5].tip == std::wstring(appTitle) + L" - Active");
+    assert(trayCalls.size() == 12 && trayCalls[11].message == NIM_MODIFY
+           && trayCalls[11].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[11].icon == initialActive
+           && trayCalls[11].tip == std::wstring(appTitle) + L" - Active");
     lastError = capsLockOnError;
     updateTray();
-    assert(trayCalls.size() == 7 && trayCalls[6].message == NIM_MODIFY
-           && trayCalls[6].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
-           && trayCalls[6].icon == initialPaused);
+    assert(trayCalls.size() == 13 && trayCalls[12].message == NIM_MODIFY
+           && trayCalls[12].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[12].icon == initialPaused
+           && trayCalls[12].tip == capsLockOnError);
 
     // Fallback when paused icon failed to load: paused/waiting/error reuse active icon cleanly.
     resetCheck();
-    lastTrayStatus = nullptr;
+    resetTrayState();
     loadPausedImageSucceeds = false;
     assert(reloadTrayIcons(96) && activeIcon != nullptr && pausedIcon == nullptr && iconDpi == 96);
     assert(loadImageCalls == 2 && loadedIconResources.size() == 2
@@ -784,7 +837,7 @@ int main() {
     HICON dpi144Active = activeIcon;
     HICON dpi144Paused = pausedIcon;
     enabled = false;
-    lastTrayStatus = L"Paused";
+    formatTrayTip(lastTrayTip, L"Paused");
     lastTrayIcon = dpi144Paused;
     assert(windowProcedure(nullptr, WM_DPICHANGED, MAKEWPARAM(168, 168), 0) == 0);
     assert(loadImageCalls == 4 && iconDpi == 168);
@@ -816,7 +869,7 @@ int main() {
     traySucceeds = false;
     assert(windowProcedure(nullptr, WM_DPICHANGED, MAKEWPARAM(240, 240), 0) == 0);
     assert(activeIcon != dpi192Active && pausedIcon != nullptr && iconDpi == 240);
-    assert(lastTrayStatus == nullptr && lastTrayIcon == nullptr);
+    assert(!trayRegistered && lastTrayTip[0] == L'\0' && lastTrayIcon == nullptr);
     assert(destroyIconCalls == 7 && destroyedIcons.back() == dpi192Active);
     assert(safetyTimerRunning && safetyTimerInterval == slowSafetyInterval);
 
@@ -832,7 +885,7 @@ int main() {
            && destroyedIcons[0] == initialActive && destroyedIcons[1] == initialPaused);
     assert(trayCalls.size() == 2 && trayCalls[0].message == NIM_ADD && trayCalls[0].icon == activeIcon
            && trayCalls[1].message == NIM_SETVERSION);
-    assert(lastTrayStatus != nullptr && lastTrayIcon == activeIcon && workingSetTrims == 0);
+    assert(trayRegistered && lastTrayIcon == activeIcon && workingSetTrims == 0);
 
     // TaskbarCreated while paused re-adds with the reloaded paused icon.
     HICON reloadedActive = activeIcon;
@@ -851,13 +904,13 @@ int main() {
     // 6. Caps Lock toggle-state parity across launch, wake, unlock, desktop switch, toggleCommand, and active hook.
     resetCheck();
     acceptingInput = false;
-    lastTrayStatus = nullptr;
+    resetTrayState();
     fakeCapsKeyState = 1;
     refresh();
     assert(!enabled && !acceptingInput && hook == nullptr && hookInstalls == 0);
     assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError));
     assert(!safetyTimerRunning && workingSetTrims == 1 && messageBoxCalls == 0);
-    assert(!trayCalls.empty() && trayCalls[0].tip.find(L"Needs attention") != std::wstring::npos);
+    assert(!trayCalls.empty() && trayCalls[0].tip == capsLockOnError);
 
     // Caps Lock toggled ON while also physically held still fails immediately without installing the hook.
     resetCheck();
@@ -928,6 +981,20 @@ int main() {
     fakeCapsKeyState = 0;
     assert(windowProcedure(nullptr, WM_COMMAND, MAKEWPARAM(toggleCommand, 0), 0) == 0);
     assert(enabled && acceptingInput && hook == fakeKeyHook() && lastError == nullptr && messageBoxCalls == 1);
+
+    // Active hook seeing Caps Lock toggled ON externally during refresh() (e.g. safetyTimer tick) pauses and unhooks cleanly.
+    resetCheck();
+    hook = fakeKeyHook();
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialActive;
+    fakeCapsKeyState = 1;
+    refresh();
+    assert(!enabled && !acceptingInput && hook == nullptr && hookUninstalls == 1 && hookInstalls == 0);
+    assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError));
+    assert(!safetyTimerRunning && workingSetTrims == 1 && messageBoxCalls == 0);
+    assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_MODIFY
+           && trayCalls[0].icon == initialPaused && trayCalls[0].tip == capsLockOnError);
 
     // Active hook seeing Caps Lock toggled ON externally (e.g., elevated app) passes key through and pauses safely.
     resetCheck();
@@ -1048,7 +1115,7 @@ int main() {
     // WM_ENDSESSION(TRUE) marks endingSession and destroys window; endingSession suppresses tray-retry timer.
     resetCheck();
     endingSession = true;
-    lastTrayStatus = nullptr;
+    resetTrayState();
     assert(safetyTimerIntervalNeeded() == 0);
     endingSession = false;
     assert(windowProcedure(nullptr, WM_ENDSESSION, TRUE, 0) == 0);
@@ -1154,31 +1221,42 @@ int main() {
         assert(!cmd.load() && cmd.data() == nullptr && modulePathCalls == 2);
     }
 
-    // launchesAtLogin: missing key, short match/mismatch, ERROR_MORE_DATA long values, oversized rejection, error.
+    // launchesAtLogin: missing key, short match/case-insensitive match/mismatch, ERROR_MORE_DATA long values, oversized rejection, error.
     resetCheck();
     {
+        LaunchCommand unloadedCmd;
+        assert(!launchesAtLogin(unloadedCmd) && regGetCalls == 0);
+
         LaunchCommand shortCmd;
         assert(shortCmd.load());
         assert(!launchesAtLogin(shortCmd) && regGetCalls == 1);
         fakeLoginValuePresent = true;
         fakeLoginValue = std::wstring(shortCmd.data());
         assert(launchesAtLogin(shortCmd) && regGetCalls == 2);
+        // Case-insensitive match on drive, directories, and executable name.
+        fakeLoginValue = L"\"c:\\program files\\nocaps\\nocaps.exe\"";
+        assert(launchesAtLogin(shortCmd) && regGetCalls == 3);
+        fakeLoginValue = L"\"c:\\PROGRAM files\\NoCaps\\NOCAPS.EXE\"";
+        assert(launchesAtLogin(shortCmd) && regGetCalls == 4);
         fakeLoginValue = fakeModulePath; // unquoted mismatch
-        assert(!launchesAtLogin(shortCmd) && regGetCalls == 3);
+        assert(!launchesAtLogin(shortCmd) && regGetCalls == 5);
         fakeLoginValue = L"\"C:\\Other\\NoCaps.exe\"";
-        assert(!launchesAtLogin(shortCmd) && regGetCalls == 4);
+        assert(!launchesAtLogin(shortCmd) && regGetCalls == 6);
 
         // Long registry value triggers ERROR_MORE_DATA and heap read, returning false against shortCmd.
         regGetCalls = 0;
         fakeLoginValue = L"\"" + std::wstring(MAX_PATH + 60, L'q') + L"\"";
         assert(!launchesAtLogin(shortCmd) && regGetCalls == 2);
 
-        // Long LaunchCommand matching and mismatching long registry value.
+        // Long LaunchCommand matching (exact & mixed-case) and mismatching long registry value.
         fakeModulePath = L"\\\\?\\C:\\" + std::wstring(MAX_PATH + 80, L'p') + L"\\NoCaps.exe";
         LaunchCommand longCmd;
         assert(longCmd.load());
         regGetCalls = 0;
         fakeLoginValue = std::wstring(longCmd.data());
+        assert(launchesAtLogin(longCmd) && regGetCalls == 2);
+        regGetCalls = 0;
+        fakeLoginValue = L"\"\\\\?\\c:\\" + std::wstring(MAX_PATH + 80, L'P') + L"\\nocaps.exe\"";
         assert(launchesAtLogin(longCmd) && regGetCalls == 2);
         regGetCalls = 0;
         fakeLoginValue[10] = L'Q';
@@ -1197,7 +1275,7 @@ int main() {
         assert(!launchesAtLogin(shortCmd) && regGetCalls == 1);
     }
 
-    // toggleLogin: enable, disable, error shows MessageBoxW without overwriting remapping's lastError.
+    // toggleLogin: enable, disable, case-insensitive unregister (short & >MAX_PATH), error handling without overwriting lastError.
     resetCheck();
     hook = fakeKeyHook();
     assert(toggleLogin());
@@ -1207,6 +1285,24 @@ int main() {
     assert(toggleLogin());
     assert(regSetCalls == 1 && regDeleteCalls == 1 && !fakeLoginValuePresent);
     assert(messageBoxCalls == 0 && lastError == nullptr && enabled && acceptingInput);
+
+    // Differently-cased registered short path unregisters cleanly via RegDeleteKeyValueW instead of overwriting.
+    regSetCalls = regDeleteCalls = 0;
+    fakeLoginValuePresent = true;
+    fakeLoginValue = L"\"c:\\program files\\nocaps\\nocaps.exe\"";
+    assert(toggleLogin());
+    assert(regSetCalls == 0 && regDeleteCalls == 1 && !fakeLoginValuePresent);
+    assert(messageBoxCalls == 0 && lastError == nullptr && enabled && acceptingInput);
+
+    // Differently-cased registered >MAX_PATH path (ERROR_MORE_DATA) also unregisters cleanly.
+    regSetCalls = regDeleteCalls = 0;
+    fakeModulePath = L"\\\\?\\C:\\" + std::wstring(MAX_PATH + 80, L'p') + L"\\NoCaps.exe";
+    fakeLoginValuePresent = true;
+    fakeLoginValue = L"\"\\\\?\\c:\\" + std::wstring(MAX_PATH + 80, L'P') + L"\\nocaps.exe\"";
+    assert(toggleLogin());
+    assert(regSetCalls == 0 && regDeleteCalls == 1 && !fakeLoginValuePresent);
+    assert(messageBoxCalls == 0 && lastError == nullptr && enabled && acceptingInput);
+    fakeModulePath = L"C:\\Program Files\\NoCaps\\NoCaps.exe";
 
     // Registry write failure warns user while leaving remapping active and lastError untouched.
     regSetStatus = ERROR_ACCESS_DENIED;
@@ -1244,10 +1340,10 @@ int main() {
     assert(windowProcedure(nullptr, WM_COMMAND, MAKEWPARAM(loginCommand, 0), 0) == 0);
     assert(messageBoxCalls == 1 && workingSetTrims == 2);
 
-    // formatTrayTip: normal formatting, exact-fit boundary, truncation boundary, and null status safety.
+    // formatTrayTip: normal formatting, direct lastError formatting, exact-fit & truncation boundaries, and null/empty safety.
     resetCheck();
     {
-        wchar_t normal[128];
+        wchar_t normal[trayTipCapacity];
         formatTrayTip(normal, L"Active");
         const std::wstring expected = std::wstring(appTitle) + L" - Active";
         assert(wideStringsEqual(normal, expected.c_str()));
@@ -1264,17 +1360,48 @@ int main() {
         wchar_t single[1];
         formatTrayTip(single, L"Active");
         assert(single[0] == L'\0');
+        formatTrayTip(single, L"Needs attention", capsLockOnError);
+        assert(single[0] == L'\0');
 
         wchar_t nullStatus[64];
         formatTrayTip(nullStatus, nullptr);
         assert(wideStringsEqual(nullStatus, (std::wstring(appTitle) + L" - ").c_str()));
+
+        // Direct error formatting surfaces lastError verbatim up to Capacity - 1 chars.
+        wchar_t directError[trayTipCapacity];
+        formatTrayTip(directError, L"Needs attention", capsLockOnError);
+        assert(wideStringsEqual(directError, capsLockOnError));
+
+        constexpr wchar_t longestError[] =
+            L"Windows could not send a key. NoCaps is paused. Elevated apps and secure desktops are not supported.";
+        formatTrayTip(directError, L"Needs attention", longestError);
+        assert(wideStringsEqual(directError, longestError));
+
+        // Exact 127-char error fits completely; 128+ char error truncates cleanly to 127 chars + NUL.
+        const std::wstring exact127(trayTipCapacity - 1, L'A');
+        formatTrayTip(directError, L"Needs attention", exact127.c_str());
+        assert(wideStringsEqual(directError, exact127.c_str()) && directError[trayTipCapacity - 1] == L'\0');
+
+        const std::wstring overlongError = exact127 + L"BCD";
+        formatTrayTip(directError, L"Needs attention", overlongError.c_str());
+        assert(wideStringsEqual(directError, exact127.c_str()) && directError[trayTipCapacity - 1] == L'\0');
+
+        wchar_t truncatedError[12];
+        formatTrayTip(truncatedError, L"Needs attention", capsLockOnError);
+        const std::wstring expectedErrorPrefix = std::wstring(capsLockOnError).substr(0, 11);
+        assert(wideStringsEqual(truncatedError, expectedErrorPrefix.c_str()) && truncatedError[11] == L'\0');
+
+        // Empty error falls back to "<appTitle> - <status>".
+        wchar_t emptyError[trayTipCapacity];
+        formatTrayTip(emptyError, L"Needs attention", L"");
+        assert(wideStringsEqual(emptyError, (std::wstring(appTitle) + L" - Needs attention").c_str()));
     }
 
-    // showMenu: live status header text, WM_CONTEXTMENU keyboard anchor vs cursor fallback, command posting,
-    // modalUiOpen guard, and Show Error... visibility.
+    // showMenu: live status header text, case-insensitive Launch at Login check, WM_CONTEXTMENU keyboard anchor vs cursor fallback,
+    // command posting, modalUiOpen guard, Show Error... visibility, and stale-state / external Caps Lock refresh.
     resetCheck();
     fakeLoginValuePresent = true;
-    fakeLoginValue = L"\"" + fakeModulePath + L"\"";
+    fakeLoginValue = L"\"c:\\program files\\nocaps\\nocaps.exe\"";
     fakeTrackCommand = static_cast<BOOL>(toggleCommand);
     assert(windowProcedure(nullptr, trayMessage, packAnchor(-120, 40), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
     assert(createMenuCalls == 1 && destroyMenuCalls == 1 && setForegroundCalls == 1 && trackMenuCalls == 1);
@@ -1291,14 +1418,103 @@ int main() {
            && postedMessages[1] == WM_COMMAND && postedWParams[1] == toggleCommand);
     assert(workingSetTrims == 0);
 
-    // Paused state + NIN_KEYSELECT anchor + cancelled menu trims working set when Caps is not pressed.
+    // Opening the menu after an external Caps Lock toggle ON (e.g. in an elevated window) pauses immediately,
+    // updates the tray icon + tooltip to capsLockOnError, keeps the menu header concise, and shows Show Error....
+    resetCheck();
+    hook = fakeKeyHook();
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialActive;
+    fakeCapsKeyState = 1;
+    fakeTrackCommand = 0;
+    assert(windowProcedure(nullptr, trayMessage, packAnchor(200, 300), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(!enabled && !acceptingInput && hook == nullptr && hookUninstalls == 1 && hookInstalls == 0);
+    assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError));
+    assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_MODIFY
+           && trayCalls[0].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[0].icon == initialPaused && trayCalls[0].tip == capsLockOnError);
+    assert(menuItems.size() == 7);
+    assert(menuItems[0].flags == static_cast<UINT>(MF_STRING | MF_DISABLED)
+           && menuItems[0].text == std::wstring(appTitle) + L" - Needs attention");
+    assert(menuItems[2].id == toggleCommand && (menuItems[2].flags & static_cast<UINT>(MF_CHECKED)) == 0);
+    assert(menuItems[4].id == errorCommand && menuItems[4].text == L"Show Error...");
+    assert(workingSetTrims == 1);
+
+    // Opening the menu while waiting for desktop recovers cleanly to Active when desktop is available and Caps Lock is off.
+    resetCheck();
+    acceptingInput = false;
+    hook = nullptr;
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialPaused;
+    formatTrayTip(lastTrayTip, L"Waiting for your desktop");
+    assert(startSafetyTimer(fastSafetyInterval));
+    fakeTrackCommand = static_cast<BOOL>(toggleCommand);
+    assert(windowProcedure(nullptr, trayMessage, packAnchor(150, 250), MAKELPARAM(NIN_SELECT, 1)) == 0);
+    assert(enabled && acceptingInput && hook == fakeKeyHook() && hookInstalls == 1 && !safetyTimerRunning);
+    assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_MODIFY
+           && trayCalls[0].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[0].icon == initialActive && trayCalls[0].tip == std::wstring(appTitle) + L" - Active");
+    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Active");
+    assert(workingSetTrims == 0);
+
+    // Opening the menu while waiting for desktop with Caps Lock toggled ON transitions immediately to Needs attention.
+    resetCheck();
+    acceptingInput = false;
+    hook = nullptr;
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialPaused;
+    formatTrayTip(lastTrayTip, L"Waiting for your desktop");
+    fakeCapsKeyState = 1;
+    fakeTrackCommand = static_cast<BOOL>(errorCommand);
+    assert(windowProcedure(nullptr, trayMessage, packAnchor(160, 260), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(!enabled && !acceptingInput && hook == nullptr && hookInstalls == 0);
+    assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError));
+    assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_MODIFY
+           && trayCalls[0].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[0].tip == capsLockOnError);
+    assert(menuItems.size() == 7 && menuItems[0].text == std::wstring(appTitle) + L" - Needs attention");
+    assert(menuItems[4].id == errorCommand && menuItems[4].text == L"Show Error...");
+    assert(workingSetTrims == 0);
+
+    // Opening the menu while physically holding Caps Lock must not disrupt the active press or uninstall the hook.
+    resetCheck();
+    hook = fakeKeyHook();
+    assert(interceptKey(caps, true) && behavior.isPending() && capsDown);
+    fakeCapsKeyState = 1;
+    fakeTrackCommand = 0;
+    assert(windowProcedure(nullptr, trayMessage, packAnchor(50, 60), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(enabled && acceptingInput && hook == fakeKeyHook() && hookUninstalls == 0);
+    assert(behavior.isPending() && capsDown && lastError == nullptr && workingSetTrims == 0);
+    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Active");
+
+    // Opening the menu while active on a stale desktop switches cleanly to Waiting for your desktop.
+    resetCheck();
+    hook = fakeKeyHook();
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialActive;
+    fakeInputDesktop = L"Winlogon";
+    fakeTrackCommand = 0;
+    assert(windowProcedure(nullptr, trayMessage, packAnchor(70, 80), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(enabled && !acceptingInput && hook == nullptr && hookUninstalls == 1 && safetyTimerRunning);
+    assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_MODIFY
+           && trayCalls[0].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[0].icon == initialPaused
+           && trayCalls[0].tip == std::wstring(appTitle) + L" - Waiting for your desktop");
+    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Waiting for your desktop");
+    assert(workingSetTrims == 1);
+
+    // Paused state + NIN_KEYSELECT anchor + Caps Lock ON stays Paused (user intentionally paused) and trims working set on cancel.
     resetCheck();
     enabled = false;
     acceptingInput = false;
+    fakeCapsKeyState = 1;
     fakeTrackCommand = 0;
     assert(windowProcedure(nullptr, trayMessage, packAnchor(900, 1040), MAKELPARAM(NIN_KEYSELECT, 1)) == 0);
     assert(getCursorPosCalls == 0 && lastTrackPoint.x == 900 && lastTrackPoint.y == 1040);
-    assert(menuItems.size() == 6);
+    assert(lastError == nullptr && !enabled && menuItems.size() == 6);
     assert(menuItems[0].text == std::wstring(appTitle) + L" - Paused");
     assert(menuItems[2].id == toggleCommand && (menuItems[2].flags & static_cast<UINT>(MF_CHECKED)) == 0);
     assert(menuItems[3].id == loginCommand && (menuItems[3].flags & static_cast<UINT>(MF_CHECKED)) == 0);
@@ -1360,7 +1576,7 @@ int main() {
     assert(!safetyTimerRunning && safetyTimerKills == 1);
     assert(!sessionNotificationRegistered && wtsUnregisterCalls == 1);
     assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_DELETE);
-    assert(lastTrayStatus == nullptr && lastTrayIcon == nullptr);
+    assert(!trayRegistered && lastTrayTip[0] == L'\0' && lastTrayIcon == nullptr);
     assert(activeIcon == nullptr && pausedIcon == nullptr && iconDpi == 0);
     assert(destroyIconCalls == 2 && destroyedIcons.size() == 2
            && destroyedIcons[0] == initialActive && destroyedIcons[1] == initialPaused);
