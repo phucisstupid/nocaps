@@ -1087,6 +1087,7 @@ function initSimulator() {
     clearClickSuppressTimer();
     activePointerId = null;
     activeKeyboardHoldCode = null;
+    suppressNextCapslockClick = false;
     hadChordDuringPress = false;
     lastChordDisplay = '';
     lastChordStateText = '';
@@ -1406,12 +1407,9 @@ function initSimulator() {
     if (!focusInsideSimulator && !isLivePressed()) return;
     if (event.metaKey || event.altKey) return;
 
-    // Preserve native Shift+Tab reverse navigation inside the simulator.
+    // Preserve native Tab / Shift+Tab navigation inside the simulator.
     if (event.key === 'Tab') {
-      if (
-        activeKeyboardHoldCode === 'ShiftLeft' ||
-        activeKeyboardHoldCode === 'ShiftRight'
-      ) {
+      if (activeKeyboardHoldCode !== null) {
         safetyRelease();
       }
       return;
@@ -1419,7 +1417,15 @@ function initSimulator() {
 
     // Start simulated Caps Lock hold via Space/Enter when focused on the Caps Lock keycap.
     if (focusOnCapslock && (event.code === 'Space' || event.key === ' ' || event.key === 'Enter')) {
-      if (event.ctrlKey) return;
+      const matchesActiveHold =
+        activeKeyboardHoldCode !== null &&
+        ((event.code && event.code === activeKeyboardHoldCode) ||
+          event.key === activeKeyboardHoldCode);
+      if (matchesActiveHold) {
+        event.preventDefault();
+        return;
+      }
+      if (event.ctrlKey || event.shiftKey) return;
       event.preventDefault();
       if (event.repeat || activeKeyboardHoldCode !== null || activePointerId !== null) return;
       clearClickSuppressTimer();
@@ -1429,31 +1435,35 @@ function initSimulator() {
       return;
     }
 
-    // Support physical CapsLock or Shift as hold trigger while focus is inside the simulator.
-    if (focusInsideSimulator && activeKeyboardHoldCode === null && !isLivePressed()) {
-      if (event.code === 'CapsLock' || event.key === 'CapsLock') {
-        if (event.repeat) return;
-        activeKeyboardHoldCode = 'CapsLock';
-        beginLivePress('capslock');
-        return;
-      }
-      if (event.key === 'Shift' && !event.ctrlKey) {
-        if (event.repeat) return;
-        activeKeyboardHoldCode = event.code || 'ShiftLeft';
-        beginLivePress('shift');
-        return;
-      }
+    // Support physical CapsLock as hold trigger when focused on the Caps Lock keycap.
+    if (
+      focusOnCapslock &&
+      activeKeyboardHoldCode === null &&
+      activePointerId === null &&
+      !isLivePressed() &&
+      (event.code === 'CapsLock' || event.key === 'CapsLock')
+    ) {
+      if (event.repeat) return;
+      activeKeyboardHoldCode = 'CapsLock';
+      beginLivePress('capslock');
+      return;
     }
 
     // While holding Caps Lock (via pointer or keyboard), any companion key promotes immediately.
     if (isLivePressed()) {
+      const isActiveHoldKey =
+        activeKeyboardHoldCode !== null &&
+        ((event.code && event.code === activeKeyboardHoldCode) ||
+          event.key === activeKeyboardHoldCode ||
+          (activeKeyboardHoldCode === 'CapsLock' &&
+            (event.code === 'CapsLock' || event.key === 'CapsLock')));
       if (event.repeat) {
-        if (event.code === activeKeyboardHoldCode) {
+        if (isActiveHoldKey) {
           event.preventDefault();
         }
         return;
       }
-      if (event.code === activeKeyboardHoldCode) return;
+      if (isActiveHoldKey) return;
 
       const companionKey = normalizeCompanionKey(event);
       if (companionKey) {
@@ -1467,13 +1477,10 @@ function initSimulator() {
     if (activeKeyboardHoldCode === null) return;
 
     const matchesHold =
-      event.code === activeKeyboardHoldCode ||
+      (event.code && event.code === activeKeyboardHoldCode) ||
       event.key === activeKeyboardHoldCode ||
       (activeKeyboardHoldCode === 'CapsLock' &&
-        (event.code === 'CapsLock' || event.key === 'CapsLock')) ||
-      ((activeKeyboardHoldCode === 'ShiftLeft' ||
-        activeKeyboardHoldCode === 'ShiftRight') &&
-        event.key === 'Shift');
+        (event.code === 'CapsLock' || event.key === 'CapsLock'));
 
     if (!matchesHold) return;
 
@@ -1483,7 +1490,9 @@ function initSimulator() {
 
     activeKeyboardHoldCode = null;
     endLivePress();
-    scheduleClearClickSuppress();
+    if (suppressNextCapslockClick) {
+      scheduleClearClickSuppress();
+    }
   });
 
   /* -- Focus / visibility safety release (mirrors NoCaps safety model) -- */

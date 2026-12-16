@@ -10,7 +10,7 @@ Dependency-free native Swift menu bar app (macOS 13+, AppKit/CoreGraphics/IOKit/
 - `Sources/`: `main.swift` (AppKit menu/host), `AppLifecycle.swift` (lifecycle/session/safety-timer state machine), `KeyboardAccess.swift` (macOS permissions/27.3 scoped-access detection), `KeyBehavior.swift` (tap/hold), `KeyRemapper.swift` (event tap/session), `KeyboardMapping.swift` (per-keyboard mapping/recovery), `Icon.swift` (vector app/menu icon).
 - `Tests/`: assert-based checks (`main.swift`, `AppLifecycleChecks.swift`, `IconChecks.swift`, `KeyboardAccessChecks.swift`, `RemapperChecks.swift`, `SigningChecks.sh`).
 - `Windows/`: C++17 tray app, checks, active/paused multi-DPI icons (`NoCaps.ico`, `NoCapsPaused.ico`), manifest, and CMake build (`Info.plist` supplies the version).
-- `docs/`: GitHub Pages landing site (`index.html`, `styles.css`, `app.js`, `404.html`, SVG/OG assets); keep `docs/app.js`'s `KeyBehavior` aligned with `Sources/KeyBehavior.swift` and site version strings aligned with `Info.plist`.
+- `docs/`: GitHub Pages landing site (`index.html`, `styles.css`, `app.js`, `404.html`, SVG/OG assets); keep `docs/app.js`'s `KeyBehavior` aligned with `Sources/KeyBehavior.swift`, site version strings aligned with `Info.plist`, and run `bash scripts/lint-site.sh --render-og` on macOS after editing `docs/assets/og-image.svg`.
 - `scripts/`: macOS/Windows build, lint (`lint.sh`, shared `lint-site.sh`), and icon rendering (`render-icons.swift` for macOS `.iconset` and Windows `.ico` assets). Homebrew cask: `phucisstupid/homebrew-tap` (`Casks/nocaps.rb`).
 
 ## Commands
