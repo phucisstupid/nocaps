@@ -374,6 +374,10 @@ kbd {
   outline-offset: 3px;
 }
 
+:where([tabindex="-1"]):focus:not(:focus-visible) {
+  outline: none;
+}
+
 .visually-hidden:where(:not(:focus-within, :active)) {
   position: absolute !important;
   clip-path: inset(50%) !important;
@@ -1774,6 +1778,7 @@ kbd {
 
 .os-panel {
   min-width: 0;
+  border-radius: var(--radius-lg);
   /* Keep .os-tablist (~3.15rem) + .os-tabs gap (1.25rem) visible below the sticky header */
   scroll-margin-top: 4.75rem;
 }

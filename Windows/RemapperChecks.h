@@ -34,6 +34,7 @@ std::wstring fakeInputDesktop = L"Default", fakeThreadDesktop = L"Default";
 struct TrayCall { DWORD message; UINT flags; UINT version; HICON icon; std::wstring tip; };
 std::vector<TrayCall> trayCalls;
 bool traySucceeds = true;
+bool traySetVersionSucceeds = true;
 int hookInstalls = 0, hookUninstalls = 0, nextHookCalls = 0;
 bool hookInstallSucceeds = true;
 int mouseHookInstalls = 0, mouseHookUninstalls = 0;
@@ -231,6 +232,7 @@ BOOL WINAPI mockCloseDesktop(HDESK d) { assert(d == fakeInputDesk()); ++closeDes
 BOOL WINAPI mockShellNotify(DWORD msg, PNOTIFYICONDATAW d) {
     assert((msg != NIM_ADD && msg != NIM_MODIFY) || (d->uFlags & NIF_SHOWTIP) != 0);
     trayCalls.push_back({msg, d->uFlags, d->uVersion, d->hIcon, d->szTip});
+    if (msg == NIM_SETVERSION) return (traySucceeds && traySetVersionSucceeds) ? TRUE : FALSE;
     return traySucceeds ? TRUE : FALSE;
 }
 HHOOK WINAPI mockSetHook(int idHook, HOOKPROC proc, HINSTANCE, DWORD) {
@@ -685,7 +687,7 @@ void resetCheck() {
     postMessageSucceeds = true;
     fakeTicks = 1000;
     openDesktopCalls = closeDesktopCalls = threadDesktopQueries = 0;
-    openDesktopSucceeds = traySucceeds = true;
+    openDesktopSucceeds = traySucceeds = traySetVersionSucceeds = true;
     fakeInputDesktop = fakeThreadDesktop = L"Default";
     trayCalls.clear();
     hookInstalls = hookUninstalls = nextHookCalls = 0;
@@ -2065,6 +2067,8 @@ int main() {
     assert(!behavior.isPressed() && !capsDown && !control.physicalLeftDown && !control.syntheticLeftDown);
     assert(asyncKeyStateCalls == 1); // Only VK_LCONTROL resampled; no ineffective VK_CAPITAL check.
     // Next Caps Lock press after keyboard removal works immediately and presses synthetic Control.
+    // On real Windows, intercepted Caps Lock never sets gafAsyncKeyState, so a fresh press sees async state up.
+    fakeAsyncCapsState = 0;
     assert(interceptKey(caps, true) && capsDown && behavior.isPending());
     assert(windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0 && control.syntheticLeftDown);
 
@@ -4718,8 +4722,9 @@ int main() {
     assert(!interceptKey(leftCtrl, true) && control.physicalLeftDown && !control.syntheticLeftDown);
     // Physical VK_LCONTROL was released without the hook seeing WM_KEYUP (async key state is up).
     setAsyncKeyDown(VK_LCONTROL, false);
+    assert(interceptKey(caps, true));
     asyncKeyStateCalls = 0;
-    assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
+    assert(windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
     assert(behavior.isHoldingControl() && !control.physicalLeftDown && control.syntheticLeftDown);
     assert(asyncKeyStateCalls == 1 && capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
     expectKey(capturedInputs[0][0], VK_LCONTROL, false);
@@ -4788,7 +4793,9 @@ int main() {
     // and fresh VK_LCONTROL down while Caps Lock is pending is not falsely self-healed.
     resetCheck();
     asyncKeyStateCalls = 0;
-    assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
+    assert(interceptKey(caps, true) && asyncKeyStateCalls == 1); // Only the VK_CAPITAL autorepeat guard on key-down.
+    asyncKeyStateCalls = 0;
+    assert(windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
     assert(control.syntheticLeftDown && asyncKeyStateCalls == 0);
     assert(interceptKey(caps, false) && !control.syntheticLeftDown && asyncKeyStateCalls == 0);
 
@@ -4801,6 +4808,105 @@ int main() {
     assert(asyncKeyStateCalls == 1); // Only the chord-autorepeat check in interceptTrackedKey, no self-heal query.
     assert(interceptKey(caps, false) && control.physicalLeftDown && !control.syntheticLeftDown
            && capturedInputs.empty());
+
+    // 16. WH_KEYBOARD_LL autorepeat guard for un-intercepted VK_CAPITAL presses.
+    // 16a. Caps Lock ON passthrough -> Windows toggles Caps Lock OFF and marks VK_CAPITAL async-down ->
+    // holding past repeat delay passes autorepeats AND matching WM_KEYUP through cleanly without starting a press.
+    resetCheck();
+    window = fakeWindow();
+    hook = fakeKeyHook();
+    fakeCapsKeyState = 1;
+    fakeAsyncCapsState = 0;
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 0);
+    assert(enabled && acceptingInput && !capsDown && !behavior.isPressed() && !holdTimerRunning);
+    assert(capturedInputs.empty() && postedMessages.empty() && lastError == nullptr);
+    // Windows processes the passed-through keydown: toggles Caps Lock OFF and sets VK_CAPITAL down in gafAsyncKeyState.
+    fakeCapsKeyState = 0;
+    fakeAsyncCapsState = static_cast<SHORT>(0x8000);
+    for (int i = 0; i < 3; ++i) {
+        assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 0);
+    }
+    assert(enabled && acceptingInput && !capsDown && !behavior.isPressed() && !holdTimerRunning && !safetyTimerRunning);
+    assert(capturedInputs.empty() && postedMessages.empty() && lastError == nullptr);
+    // Physical release passes through to Windows so its original keydown is matched cleanly.
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 0);
+    assert(enabled && acceptingInput && !capsDown && !behavior.isPressed() && capturedInputs.empty());
+    // Windows clears MSB (0x8000) on key-up (LSB 0x0001 may remain set); next fresh tap emits Escape cleanly.
+    fakeAsyncCapsState = 0x0001;
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(behavior.isPending() && capsDown && holdTimerRunning);
+    fakeTicks = 1040;
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(!behavior.isPressed() && !capsDown && !holdTimerRunning && !safetyTimerRunning);
+    assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_ESCAPE, false);
+    expectKey(capturedInputs[0][1], VK_ESCAPE, true);
+
+    // 16b. Elevated-window passthrough -> focus switches to normal window while still holding Caps Lock ->
+    // hardware autorepeats and matching WM_KEYUP pass through cleanly without hijacking or swallowing key-up.
+    resetCheck();
+    window = fakeWindow();
+    hook = fakeKeyHook();
+    fakeForegroundWindow = fakeForegroundHwnd();
+    fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+    fakeCapsKeyState = 1;
+    fakeAsyncCapsState = 0;
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 0);
+    assert(enabled && acceptingInput && !capsDown && !behavior.isPressed() && capturedInputs.empty());
+    // Windows handles the passed-through keydown in the elevated window (toggle becomes OFF, async state down).
+    fakeCapsKeyState = 0;
+    fakeAsyncCapsState = static_cast<SHORT>(0x8000);
+    // Focus switches to a normal window while the user is still holding Caps Lock.
+    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    for (int i = 0; i < 3; ++i) {
+        assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 0);
+    }
+    assert(enabled && acceptingInput && !capsDown && !behavior.isPressed() && !holdTimerRunning && !safetyTimerRunning);
+    assert(capturedInputs.empty() && postedMessages.empty() && lastError == nullptr);
+    // Matching WM_KEYUP in the normal window passes through cleanly to Windows.
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 0);
+    assert(enabled && acceptingInput && !capsDown && !behavior.isPressed() && capturedInputs.empty());
+    // Once released, the next fresh Caps Lock tap in the normal window emits Escape immediately.
+    fakeAsyncCapsState = 0;
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(behavior.isPending() && capsDown && holdTimerRunning);
+    fakeTicks = 1045;
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(!behavior.isPressed() && !capsDown && !holdTimerRunning && !safetyTimerRunning);
+    assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_ESCAPE, false);
+    expectKey(capturedInputs[0][1], VK_ESCAPE, true);
+    assert(openHandleBalance == 0);
+
+    // 17. updateTray() handles NIM_SETVERSION failure by deleting the v0 icon, resetting tray state,
+    // keeping slowSafetyInterval scheduled, and recovering cleanly on a subsequent safety-timer retry.
+    resetCheck();
+    window = fakeWindow();
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    resetTrayState();
+    traySetVersionSucceeds = false;
+    refresh();
+    assert(trayCalls.size() == 3);
+    assert(trayCalls[0].message == NIM_ADD && trayCalls[0].icon == initialActive
+           && trayCalls[0].tip == std::wstring(appTitle) + L" - Active");
+    assert(trayCalls[1].message == NIM_SETVERSION && trayCalls[1].version == NOTIFYICON_VERSION_4);
+    assert(trayCalls[2].message == NIM_DELETE && trayCalls[2].flags == 0 && trayCalls[2].version == 0);
+    assert(!trayRegistered && lastTrayTip[0] == L'\0' && lastTrayIcon == nullptr);
+    assert(enabled && acceptingInput && hook == fakeKeyHook() && lastError == nullptr);
+    assert(safetyTimerRunning && safetyTimerInterval == slowSafetyInterval
+           && lastSafetyInterval == slowSafetyInterval && lastSafetyTolerance == slowSafetyTolerance);
+    // Later retry succeeds once Shell_NotifyIconW(NIM_SETVERSION) succeeds, registering v4 and stopping the timer.
+    traySetVersionSucceeds = true;
+    trayCalls.clear();
+    assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+    assert(trayCalls.size() == 2);
+    assert(trayCalls[0].message == NIM_ADD && trayCalls[0].icon == initialActive
+           && trayCalls[0].tip == std::wstring(appTitle) + L" - Active");
+    assert(trayCalls[1].message == NIM_SETVERSION && trayCalls[1].version == NOTIFYICON_VERSION_4);
+    assert(trayRegistered && lastTrayIcon == initialActive
+           && wideStringsEqual(lastTrayTip, (std::wstring(appTitle) + L" - Active").c_str()));
+    assert(!safetyTimerRunning && safetyTimerKills == 1);
 
     std::puts("Windows remapper checks passed");
 }

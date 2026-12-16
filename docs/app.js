@@ -261,6 +261,40 @@ function initOSTabs() {
     );
   }
 
+  function isNativelyFocusable(element) {
+    const tag = element.tagName?.toUpperCase();
+    if (tag === 'A' || tag === 'AREA') return element.hasAttribute('href');
+    return (
+      tag === 'BUTTON' ||
+      tag === 'INPUT' ||
+      tag === 'SELECT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'SUMMARY' ||
+      tag === 'IFRAME'
+    );
+  }
+
+  function focusHashTarget(element) {
+    if (!element || typeof element.focus !== 'function') return;
+    if (!element.hasAttribute('tabindex') && !isNativelyFocusable(element)) {
+      element.setAttribute('tabindex', '-1');
+      element.addEventListener(
+        'blur',
+        () => {
+          if (element.getAttribute('tabindex') === '-1') {
+            element.removeAttribute('tabindex');
+          }
+        },
+        { once: true },
+      );
+    }
+    try {
+      element.focus({ preventScroll: true });
+    } catch {
+      element.focus();
+    }
+  }
+
   function scrollHashTarget(element, { smooth = false } = {}) {
     if (!element || typeof element.scrollIntoView !== 'function') return;
     const behavior =
@@ -366,7 +400,10 @@ function initOSTabs() {
     controllers.push({ container, selectOS });
   }
 
-  function applyHashSelection(hash, { scroll = false, forceScroll = false } = {}) {
+  function applyHashSelection(
+    hash,
+    { scroll = false, forceScroll = false, focusTarget = false } = {},
+  ) {
     const { rawId, target } = resolveHashTarget(hash);
     const os = getOSForHash(hash, target);
     if (!os) return false;
@@ -377,15 +414,25 @@ function initOSTabs() {
       selectOS(os);
     }
 
-    if (scroll && rawId) {
+    let resolvedTarget = null;
+    if (rawId) {
       if (target) {
-        if (!isElementHiddenByPanel(target) && (forceScroll || wasHidden)) {
-          scrollHashTarget(target, { smooth: true });
+        if (!isElementHiddenByPanel(target)) {
+          resolvedTarget = target;
         }
       } else {
-        const fallbackTarget =
-          document.getElementById('install') || controllers[0]?.container;
-        scrollHashTarget(fallbackTarget, { smooth: true });
+        resolvedTarget =
+          document.getElementById('install') || controllers[0]?.container || null;
+      }
+    }
+
+    if (focusTarget && resolvedTarget) {
+      focusHashTarget(resolvedTarget);
+    }
+
+    if (scroll && resolvedTarget) {
+      if (!target || forceScroll || wasHidden) {
+        scrollHashTarget(resolvedTarget, { smooth: true });
       }
     }
     return true;
@@ -425,7 +472,7 @@ function initOSTabs() {
     if (!rawId || !getOSForHash(href, target)) return;
 
     event.preventDefault();
-    applyHashSelection(href, { scroll: true, forceScroll: true });
+    applyHashSelection(href, { scroll: true, forceScroll: true, focusTarget: true });
 
     const nextHash = `#${rawId}`;
     if (

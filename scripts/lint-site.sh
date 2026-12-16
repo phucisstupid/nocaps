@@ -414,6 +414,7 @@ class HTMLChecker(html.parser.HTMLParser):
         self.inline_svgs = []
         self.attrs_seen = set()
         self.attr_values = set()
+        self.os_panel_tabindex = {}
 
     def handle_starttag(self, tag, attrs):
         if tag == "head":
@@ -450,6 +451,8 @@ class HTMLChecker(html.parser.HTMLParser):
             if d["id"] in self.ids:
                 self.dup_ids.append(d["id"])
             self.ids.add(d["id"])
+            if "os-panel" in classes:
+                self.os_panel_tabindex[d["id"]] = d.get("tabindex")
         if tag == "svg":
             self.svg_depth += 1
             if self.svg_depth == 1:
@@ -773,6 +776,9 @@ for page, content in (("index.html", index_html), ("404.html", not_found_html)):
             assert required_noscript_target in checker.noscript_nav_fragments, (
                 f"docs/index.html: missing .os-noscript-link jump link to #{required_noscript_target}"
             )
+            assert checker.os_panel_tabindex.get(required_noscript_target) == "-1", (
+                f"docs/index.html: #{required_noscript_target} must declare tabindex=\"-1\" for fragment focus progression"
+            )
     if page == "404.html":
         assert checker.inline_svgs, "docs/404.html: expected inline <svg> block"
         for required_404_class in ("esc-hint", "fallback-noscript"):
@@ -823,14 +829,21 @@ check_css_theme_selectors("docs/styles.css", styles_css)
 top_level_css_blocks = parse_css_blocks(styles_css)
 base_noscript_nav_decls = {}
 base_os_panel_decls = {}
+has_programmatic_focus_suppress = False
 for prelude, body in top_level_css_blocks:
     if not prelude or prelude.startswith("@"):
         continue
     selectors = [s.strip() for s in prelude.split(",")]
+    decls = parse_css_declarations(body)
     if ".os-noscript-nav" in selectors:
-        base_noscript_nav_decls.update(parse_css_declarations(body))
+        base_noscript_nav_decls.update(decls)
     if ".os-panel" in selectors:
-        base_os_panel_decls.update(parse_css_declarations(body))
+        base_os_panel_decls.update(decls)
+    if any(":focus:not(:focus-visible)" in s and 'tabindex="-1"' in s for s in selectors) and decls.get("outline") in ("none", "0"):
+        has_programmatic_focus_suppress = True
+assert has_programmatic_focus_suppress, (
+    'docs/styles.css: must suppress pointer focus outline on [tabindex="-1"]:focus:not(:focus-visible)'
+)
 assert base_noscript_nav_decls.get("display") == "none", (
     f"docs/styles.css: .os-noscript-nav must default to display: none when JS is enabled (got {base_noscript_nav_decls!r})"
 )
@@ -1155,6 +1168,7 @@ class MockElement extends MockEventTarget {
     this.tabIndex = 0;
     this.offsetWidth = 100;
     this.focusCalls = [];
+    this.focusHiddenAtCall = [];
     this.scrollCalls = [];
     this.scrollHiddenAtCall = [];
     this.selectionRange = null;
@@ -1345,8 +1359,13 @@ class MockElement extends MockEventTarget {
   }
 
   focus(opts) {
-    this.ownerDocument.activeElement = this;
+    const prev = this.ownerDocument.activeElement;
     this.focusCalls.push(opts ?? null);
+    this.focusHiddenAtCall.push(this.hidden);
+    this.ownerDocument.activeElement = this;
+    if (prev && prev !== this && typeof prev.dispatchEvent === "function") {
+      prev.dispatchEvent(new MockEvent("blur", { bubbles: false }));
+    }
   }
 
   select() {
@@ -1591,11 +1610,13 @@ function createHarness(options = {}) {
   panelMac.id = "panel-macos";
   panelMac.setAttribute("role", "tabpanel");
   panelMac.setAttribute("data-os-panel", "macos");
+  panelMac.setAttribute("tabindex", "-1");
 
   const panelWin = doc.createElement("div");
   panelWin.id = "panel-windows";
   panelWin.setAttribute("role", "tabpanel");
   panelWin.setAttribute("data-os-panel", "windows");
+  panelWin.setAttribute("tabindex", "-1");
   panelWin.setAttribute("hidden", "until-found");
 
   const panelWinInner = doc.createElement("div");
@@ -1616,9 +1637,20 @@ function createHarness(options = {}) {
   innerWinLink.setAttribute("href", "#windows-details");
   const winHashLink = doc.createElement("a");
   winHashLink.setAttribute("href", "#install-windows");
+  const fallbackWinLink = doc.createElement("a");
+  fallbackWinLink.setAttribute("href", "#windows");
   const playgroundLink = doc.createElement("a");
   playgroundLink.setAttribute("href", "#playground");
-  doc.body.append(heroWinLink, panelMacLink, innerWinLink, winHashLink, playgroundLink, playgroundEl, installSection);
+  doc.body.append(
+    heroWinLink,
+    panelMacLink,
+    innerWinLink,
+    winHashLink,
+    fallbackWinLink,
+    playgroundLink,
+    playgroundEl,
+    installSection,
+  );
 
   // Simulator
   const simulator = doc.createElement("div");
@@ -1735,6 +1767,7 @@ function createHarness(options = {}) {
       panelMacLink,
       innerWinLink,
       winHashLink,
+      fallbackWinLink,
       playgroundEl,
       playgroundLink,
       simulator,
@@ -1912,16 +1945,24 @@ await withEnv({ platform: "MacIntel", initialHash: "" }, async ({ win, doc, hist
   assert.equal(els.panelWin.scrollHiddenAtCall.at(-1), false);
 
   // Hero CTA click to hidden #panel-windows prevents competing default navigation, activates Windows tab,
-  // scrolls #panel-windows ONCE after unhiding, updates location.hash via pushState, and resists duplicate hashchange.
+  // transfers keyboard focus with preventScroll after unhiding, scrolls #panel-windows ONCE, updates hash via pushState,
+  // and resists duplicate hashchange.
   els.tabMac.dispatchEvent(new MockEvent("click", { bubbles: true }));
   assert.equal(els.tabMac.getAttribute("aria-selected"), "true");
   assert.equal(els.panelWin.getAttribute("hidden"), "until-found");
   const panelWinScrollsBeforeHero = els.panelWin.scrollCalls.length;
+  const panelWinFocusBeforeHero = els.panelWin.focusCalls.length;
+  els.heroWinLink.focus();
   const heroClick = new MockEvent("click", { bubbles: true, button: 0 });
   els.heroWinLink.dispatchEvent(heroClick);
   assert.equal(heroClick.defaultPrevented, true);
   assert.equal(els.tabWin.getAttribute("aria-selected"), "true");
   assert.equal(els.panelWin.hidden, false);
+  assert.equal(doc.activeElement, els.panelWin);
+  assert.equal(els.panelWin.focusCalls.length, panelWinFocusBeforeHero + 1);
+  assert.deepEqual(els.panelWin.focusCalls.at(-1), { preventScroll: true });
+  assert.equal(els.panelWin.focusHiddenAtCall.at(-1), false);
+  assert.equal(els.panelWin.getAttribute("tabindex"), "-1");
   assert.equal(els.panelWin.scrollCalls.length, panelWinScrollsBeforeHero + 1);
   assert.deepEqual(els.panelWin.scrollCalls.at(-1), { behavior: "smooth" });
   assert.equal(els.panelWin.scrollHiddenAtCall.at(-1), false);
@@ -1930,52 +1971,99 @@ await withEnv({ platform: "MacIntel", initialHash: "" }, async ({ win, doc, hist
   win.dispatchEvent(new MockEvent("hashchange"));
   assert.equal(els.panelWin.scrollCalls.length, panelWinScrollsBeforeHero + 1);
 
-  // Clicking #panel-windows again when already active & at same hash scrolls once without pushing duplicate history.
+  // Clicking #panel-windows again when already active & at same hash focuses and scrolls once without pushing duplicate history.
   const historyCountBeforeRepeat = historyEntries.length;
+  els.heroWinLink.focus();
   const repeatHeroClick = new MockEvent("click", { bubbles: true, button: 0 });
   els.heroWinLink.dispatchEvent(repeatHeroClick);
   assert.equal(repeatHeroClick.defaultPrevented, true);
+  assert.equal(doc.activeElement, els.panelWin);
+  assert.deepEqual(els.panelWin.focusCalls.at(-1), { preventScroll: true });
   assert.equal(els.panelWin.scrollCalls.length, panelWinScrollsBeforeHero + 2);
   assert.equal(historyEntries.length, historyCountBeforeRepeat);
 
-  // Clicking #panel-macos while hidden switches to macOS, scrolls once, and updates hash.
+  // Clicking #panel-macos while hidden switches to macOS, focuses #panel-macos, scrolls once, and updates hash.
   const panelMacScrollsBeforeLink = els.panelMac.scrollCalls.length;
+  const panelMacFocusBeforeLink = els.panelMac.focusCalls.length;
+  els.panelMacLink.focus();
   const macLinkClick = new MockEvent("click", { bubbles: true, button: 0 });
   els.panelMacLink.dispatchEvent(macLinkClick);
   assert.equal(macLinkClick.defaultPrevented, true);
   assert.equal(els.tabMac.getAttribute("aria-selected"), "true");
   assert.equal(els.panelMac.hidden, false);
+  assert.equal(doc.activeElement, els.panelMac);
+  assert.equal(els.panelMac.focusCalls.length, panelMacFocusBeforeLink + 1);
+  assert.deepEqual(els.panelMac.focusCalls.at(-1), { preventScroll: true });
+  assert.equal(els.panelMac.focusHiddenAtCall.at(-1), false);
+  assert.equal(els.panelMac.getAttribute("tabindex"), "-1");
+  assert.equal(els.panelWin.getAttribute("tabindex"), "-1", "static tabindex=-1 on .os-panel persists across blur");
   assert.equal(els.panelMac.scrollCalls.length, panelMacScrollsBeforeLink + 1);
   assert.deepEqual(els.panelMac.scrollCalls.at(-1), { behavior: "smooth" });
   assert.equal(els.panelMac.scrollHiddenAtCall.at(-1), false);
   assert.equal(win.location.hash, "#panel-macos");
 
-  // Clicking an inner anchor (#windows-details) inside hidden #panel-windows reveals panel and scrolls inner target once.
+  // Clicking an inner anchor (#windows-details) inside hidden #panel-windows reveals panel, focuses inner target
+  // with transient tabindex="-1" + preventScroll, scrolls inner target once, and removes transient tabindex on blur.
   const innerScrollsBefore = els.panelWinInner.scrollCalls.length;
+  const innerFocusBefore = els.panelWinInner.focusCalls.length;
   const panelWinScrollsBeforeInner = els.panelWin.scrollCalls.length;
+  assert.equal(els.panelWinInner.hasAttribute("tabindex"), false);
+  els.innerWinLink.focus();
   const innerClick = new MockEvent("click", { bubbles: true, button: 0 });
   els.innerWinLink.dispatchEvent(innerClick);
   assert.equal(innerClick.defaultPrevented, true);
   assert.equal(els.tabWin.getAttribute("aria-selected"), "true");
   assert.equal(els.panelWin.hidden, false);
+  assert.equal(doc.activeElement, els.panelWinInner);
+  assert.equal(els.panelWinInner.focusCalls.length, innerFocusBefore + 1);
+  assert.deepEqual(els.panelWinInner.focusCalls.at(-1), { preventScroll: true });
+  assert.equal(els.panelWinInner.getAttribute("tabindex"), "-1");
   assert.equal(els.panelWinInner.scrollCalls.length, innerScrollsBefore + 1);
   assert.deepEqual(els.panelWinInner.scrollCalls.at(-1), { behavior: "smooth" });
   assert.equal(els.panelWin.scrollCalls.length, panelWinScrollsBeforeInner);
   assert.equal(win.location.hash, "#windows-details");
 
-  // Clicking visible tab anchor (#install-windows) selects tab, updates hash, and scrolls tab without redundantly scrolling panel.
+  // Clicking visible tab anchor (#install-windows) selects tab, transfers focus with preventScroll while preserving
+  // tabIndex=0 (natively focusable), cleans up previous transient tabindex, updates hash, and scrolls tab once.
   els.tabMac.dispatchEvent(new MockEvent("click", { bubbles: true }));
   assert.equal(els.tabMac.getAttribute("aria-selected"), "true");
   const winScrollsBeforeTabLink = els.panelWin.scrollCalls.length;
   const tabScrollsBeforeTabLink = els.tabWin.scrollCalls.length;
+  const tabFocusBeforeTabLink = els.tabWin.focusCalls.length;
+  els.winHashLink.focus();
+  assert.equal(els.panelWinInner.hasAttribute("tabindex"), false, "transient tabindex=-1 must be cleaned up on blur");
   const tabLinkClick = new MockEvent("click", { bubbles: true, button: 0 });
   els.winHashLink.dispatchEvent(tabLinkClick);
   assert.equal(tabLinkClick.defaultPrevented, true);
   assert.equal(els.tabWin.getAttribute("aria-selected"), "true");
+  assert.equal(els.tabWin.tabIndex, 0);
+  assert.equal(els.tabWin.getAttribute("tabindex"), null, "natively focusable button must not get tabindex=-1");
+  assert.equal(doc.activeElement, els.tabWin);
+  assert.equal(els.tabWin.focusCalls.length, tabFocusBeforeTabLink + 1);
+  assert.deepEqual(els.tabWin.focusCalls.at(-1), { preventScroll: true });
   assert.equal(els.panelWin.hidden, false);
   assert.equal(els.panelWin.scrollCalls.length, winScrollsBeforeTabLink);
   assert.equal(els.tabWin.scrollCalls.length, tabScrollsBeforeTabLink + 1);
   assert.equal(win.location.hash, "#install-windows");
+
+  // Clicking fallback OS hash (#windows, no matching id) activates Windows tab, focuses #install with preventScroll,
+  // scrolls #install once, and cleans up transient tabindex on blur.
+  els.tabMac.dispatchEvent(new MockEvent("click", { bubbles: true }));
+  const installScrollsBeforeFallback = els.installSection.scrollCalls.length;
+  const installFocusBeforeFallback = els.installSection.focusCalls.length;
+  els.fallbackWinLink.focus();
+  const fallbackClick = new MockEvent("click", { bubbles: true, button: 0 });
+  els.fallbackWinLink.dispatchEvent(fallbackClick);
+  assert.equal(fallbackClick.defaultPrevented, true);
+  assert.equal(els.tabWin.getAttribute("aria-selected"), "true");
+  assert.equal(doc.activeElement, els.installSection);
+  assert.equal(els.installSection.focusCalls.length, installFocusBeforeFallback + 1);
+  assert.deepEqual(els.installSection.focusCalls.at(-1), { preventScroll: true });
+  assert.equal(els.installSection.getAttribute("tabindex"), "-1");
+  assert.equal(els.installSection.scrollCalls.length, installScrollsBeforeFallback + 1);
+  assert.equal(win.location.hash, "#windows");
+  els.tabWin.focus();
+  assert.equal(els.installSection.hasAttribute("tabindex"), false);
 
   // Modifier-key clicks on OS links and unrelated #playground links are left to native browser navigation.
   const metaHeroClick = new MockEvent("click", { bubbles: true, button: 0, metaKey: true });
@@ -2001,16 +2089,22 @@ await withEnv({ platform: "MacIntel", initialHash: "" }, async ({ win, doc, hist
   assert.equal(els.panelMac.getAttribute("hidden"), "until-found");
 });
 
-// Fresh Mac page load: clicking hero #panel-windows updates history once, switches tab, single scroll, no double scroll.
-await withEnv({ platform: "MacIntel", initialHash: "" }, async ({ win, historyEntries, els }) => {
+// Fresh Mac page load: clicking hero #panel-windows updates history once, switches tab, focuses #panel-windows,
+// single scroll, no double scroll.
+await withEnv({ platform: "MacIntel", initialHash: "" }, async ({ win, doc, historyEntries, els }) => {
   assert.equal(els.tabMac.getAttribute("aria-selected"), "true");
   assert.equal(els.panelWin.getAttribute("hidden"), "until-found");
   assert.equal(els.panelWin.scrollCalls.length, 0);
+  els.heroWinLink.focus();
   const click = new MockEvent("click", { bubbles: true, button: 0 });
   els.heroWinLink.dispatchEvent(click);
   assert.equal(click.defaultPrevented, true);
   assert.equal(els.tabWin.getAttribute("aria-selected"), "true");
   assert.equal(els.panelWin.hidden, false);
+  assert.equal(doc.activeElement, els.panelWin);
+  assert.equal(els.panelWin.focusCalls.length, 1);
+  assert.deepEqual(els.panelWin.focusCalls[0], { preventScroll: true });
+  assert.equal(els.panelWin.focusHiddenAtCall[0], false);
   assert.equal(els.panelWin.scrollCalls.length, 1);
   assert.deepEqual(els.panelWin.scrollCalls[0], { behavior: "smooth" });
   assert.equal(els.panelWin.scrollHiddenAtCall[0], false);
@@ -2019,6 +2113,7 @@ await withEnv({ platform: "MacIntel", initialHash: "" }, async ({ win, historyEn
   // Repeat click at same hash scrolls once more without adding a duplicate history entry.
   els.heroWinLink.dispatchEvent(new MockEvent("click", { bubbles: true, button: 0 }));
   assert.equal(els.panelWin.scrollCalls.length, 2);
+  assert.equal(els.panelWin.focusCalls.length, 2);
   assert.deepEqual(historyEntries, ["", "#panel-windows"]);
 });
 // Initial hash #panel-windows unhides #panel-windows and scrolls it into view (for browsers without hidden="until-found").

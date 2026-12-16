@@ -817,7 +817,10 @@ bool interceptTrackedKey(const KBDLLHOOKSTRUCT& key, bool down) {
             updateSafetyTimer();
             disarmMouseHookAsync();
         } else {
-            if (getKeyState(VK_CAPITAL) & 1) {
+            // Pass through when Caps Lock is toggled on or already physically down from an earlier
+            // un-intercepted press (e.g., turning Caps Lock off or holding across elevated focus),
+            // so hardware autorepeat cannot start a fresh press or swallow the matching key-up.
+            if ((getKeyState(VK_CAPITAL) & 1) || (getAsyncKeyState(VK_CAPITAL) & 0x8000)) {
                 capsDown = false;
                 cancelPress(false);
                 disarmMouseHookAsync();
@@ -1062,10 +1065,14 @@ void updateTray() {
             tray.hIcon = desiredIcon;
         }
     }
-    const bool notified = shellNotifyIcon(adding ? NIM_ADD : NIM_MODIFY, &tray) != FALSE;
+    bool notified = shellNotifyIcon(adding ? NIM_ADD : NIM_MODIFY, &tray) != FALSE;
     if (notified && adding) {
         tray.uVersion = NOTIFYICON_VERSION_4;
-        shellNotifyIcon(NIM_SETVERSION, &tray);
+        if (shellNotifyIcon(NIM_SETVERSION, &tray) == FALSE) {
+            auto remove = trayIcon(window);
+            shellNotifyIcon(NIM_DELETE, &remove);
+            notified = false;
+        }
     }
     if (notified) {
         trayRegistered = true;
