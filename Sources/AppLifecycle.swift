@@ -6,6 +6,7 @@ protocol AppLifecycleHost: AnyObject {
     var hasRemapperEventTap: Bool { get }
     var isRemapperIdle: Bool { get }
     var isRemapperKeyPressed: Bool { get }
+    var hasModalWindow: Bool { get }
 
     func isConsoleSession() -> Bool
     func isScreenLocked() -> Bool
@@ -26,6 +27,7 @@ protocol AppLifecycleHost: AnyObject {
     func cancelSafetyTimer()
     func reclaimMemory()
     func statusDidChange(_ snapshot: AppLifecycle.StatusSnapshot)
+    func focusModalWindow()
 }
 
 final class AppLifecycle {
@@ -100,10 +102,16 @@ final class AppLifecycle {
     private(set) var hasKeyboard = false
     private(set) var enabled = true
     private(set) var lastError: String?
+    private(set) var modalAlertOpen = false
+    private var permissionPromptActive = false
 
     init(appTitle: String, host: AppLifecycleHost) {
         self.appTitle = appTitle
         self.host = host
+    }
+
+    var isModalAlertOpen: Bool {
+        modalAlertOpen || host.hasModalWindow
     }
 
     var trusted: Bool {
@@ -218,7 +226,26 @@ final class AppLifecycle {
     }
 
     @discardableResult
+    func focusExistingModalAlert() -> Bool {
+        guard isModalAlertOpen || permissionPromptActive else { return false }
+        host.focusModalWindow()
+        return true
+    }
+
+    @discardableResult
+    func performModalAlert<T>(fallback: T, _ present: () -> T) -> T {
+        guard !isModalAlertOpen else {
+            host.focusModalWindow()
+            return fallback
+        }
+        modalAlertOpen = true
+        defer { modalAlertOpen = false }
+        return present()
+    }
+
+    @discardableResult
     func toggleEnabled() -> Bool {
+        guard !focusExistingModalAlert() else { return false }
         enabled.toggle()
         lastError = nil
         if enabled {
@@ -242,6 +269,11 @@ final class AppLifecycle {
         confirmGuidance: (KeyboardAccess.AccessStatus) -> Bool,
         requestAccess: () -> KeyboardAccess.AccessStatus
     ) -> PermissionPromptResult {
+        guard !focusExistingModalAlert() else {
+            return PermissionPromptResult(shouldOpenSettings: false, errorToShow: nil)
+        }
+        permissionPromptActive = true
+        defer { permissionPromptActive = false }
         let wasEnabled = enabled
         refresh(checkPermission: checkPermission)
         if trusted {

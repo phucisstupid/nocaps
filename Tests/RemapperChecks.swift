@@ -70,6 +70,7 @@ func runKeyRemapperChecks() throws {
     try withTestDirectory("idle-mouse", checkIdleMouseTapAndThrottledVerify)
     try withTestDirectory("disconnect-verify", checkDisconnectedKeyboardVerify)
     try withTestDirectory("tap-recovery", checkEventTapValidationAndRecovery)
+    try withTestDirectory("caps-toggle", checkActiveSessionCapsLockToggle)
 }
 
 private func checkInactiveSessionCleanup(in directory: URL) throws {
@@ -1320,6 +1321,181 @@ private func checkEventTapValidationAndRecovery(in directory: URL) throws {
             && current == [caps] && !FileManager.default.fileExists(atPath: journalURL.path))
     check(controller.createdByKind.values.flatMap { $0 }.allSatisfy { !CFMachPortIsValid($0) })
     check(mouseController.createdByKind.values.flatMap { $0 }.allSatisfy { !CFMachPortIsValid($0) })
+}
+
+private func checkActiveSessionCapsLockToggle(in directory: URL) throws {
+    let expectedError = "Turn Caps Lock off before enabling NoCaps."
+    var current: [KeyboardMapping.Entry] = []
+    var reads = 0
+    let kbd = KeyboardMapping.Keyboard(
+        id: "caps-toggle",
+        readProperty: {
+            reads += 1
+            return current as CFArray
+        },
+        writeMappings: { current = $0 })
+    let mapping = KeyboardMapping(journalURL: directory.appendingPathComponent("ct.plist"), keyboards: { [kbd] })
+    _ = try mapping.apply()
+
+    // (a) Normal F20 keyDown without .maskAlphaShift and autorepeat F20 keyDown work identically with zero physicalFlags() calls;
+    // initial F20 keyDown with .maskAlphaShift suspends with the exact NoCapsError, forwards the event, and skips physicalFlags().
+    var actions: [KeyAction] = []
+    var delivered: [CGEvent] = []
+    var heldTapStates: [Bool] = []
+    var suspendedErrors: [Error?] = []
+    var physicalFlagsCalls = 0
+    var nowNs: UInt64 = 50_000_000_000
+    let remapper = KeyRemapper(
+        mapping: mapping,
+        eventCollector: {
+            actions.append($0)
+            delivered.append($1)
+        },
+        acceptingInput: true,
+        secureInputEnabled: { false },
+        uptimeNanoseconds: { nowNs },
+        physicalFlags: {
+            physicalFlagsCalls += 1
+            return []
+        },
+        heldMouseTapEnable: { heldTapStates.append($0) })
+    remapper.onInputSuspended = { suspendedErrors.append($0) }
+    try remapper.updateSession(isActive: true)
+
+    reads = 0
+    check(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 1.0)) == nil)
+    check(remapper.isKeyPressed && heldTapStates == [true] && physicalFlagsCalls == 0)
+    check(
+        remapper.handle(
+            proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 1.01, autorepeat: true))
+            == nil)
+    check(
+        remapper.handle(
+            proxy: nil, type: .keyDown,
+            event: keyboardEvent(kVK_F20, type: .keyDown, flags: .maskAlphaShift, at: 1.02, autorepeat: true)) == nil)
+    check(remapper.isKeyPressed && suspendedErrors.isEmpty && physicalFlagsCalls == 0)
+    check(remapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 1.03)) == nil)
+    check(
+        !remapper.isKeyPressed && actions == [.escape, .escape] && heldTapStates == [true, false]
+            && physicalFlagsCalls == 0 && suspendedErrors.isEmpty)
+
+    // Initial F20 keyDown with .maskAlphaShift suspends cleanly, forwards the event, and avoids physicalFlags()/verify reads.
+    actions.removeAll()
+    delivered.removeAll()
+    heldTapStates.removeAll()
+    nowNs += KeyRemapper.activeVerifyIntervalNanoseconds
+    let capsOnDown = keyboardEvent(kVK_F20, type: .keyDown, flags: [.maskAlphaShift, .maskSecondaryFn], at: 2.0)
+    check(remapper.handle(proxy: nil, type: .keyDown, event: capsOnDown)?.takeUnretainedValue() === capsOnDown)
+    check(
+        !remapper.isKeyPressed && actions.isEmpty && heldTapStates.isEmpty && physicalFlagsCalls == 0
+            && !remapper.enterIdle())
+    waitOnMainRunLoop { suspendedErrors.count == 1 }
+    check(suspendedErrors.count == 1 && reads == 0)
+    guard let reported = suspendedErrors[0] as? NoCapsError else {
+        failCheck("Expected NoCapsError when .maskAlphaShift is set on F20 keyDown")
+    }
+    check(reported.errorDescription == expectedError)
+    let capsOnUp = keyboardEvent(kVK_F20, type: .keyUp, flags: .maskAlphaShift, at: 2.02)
+    check(remapper.handle(proxy: nil, type: .keyUp, event: capsOnUp)?.takeUnretainedValue() === capsOnUp)
+    try remapper.stop()
+
+    // (b) Initial F20 keyDown with .maskAlphaShift while Control is already held releases Control, disables heldMouseTap, and suspends.
+    current = []
+    _ = try mapping.apply()
+    actions.removeAll()
+    delivered.removeAll()
+    heldTapStates.removeAll()
+    suspendedErrors.removeAll()
+    let heldRemapper = KeyRemapper(
+        mapping: mapping,
+        eventCollector: {
+            actions.append($0)
+            delivered.append($1)
+        },
+        acceptingInput: true,
+        secureInputEnabled: { false },
+        physicalFlags: { [] },
+        heldMouseTapEnable: { heldTapStates.append($0) })
+    heldRemapper.onInputSuspended = { suspendedErrors.append($0) }
+    try heldRemapper.updateSession(isActive: true)
+
+    check(
+        heldRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 3.0)) == nil)
+    _ = heldRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_ANSI_A, type: .keyDown, at: 3.01))
+    check(heldRemapper.isKeyPressed && actions == [.controlDown] && heldTapStates == [true])
+    let heldCapsOn = keyboardEvent(kVK_F20, type: .keyDown, flags: .maskAlphaShift, at: 3.02)
+    check(heldRemapper.handle(proxy: nil, type: .keyDown, event: heldCapsOn)?.takeUnretainedValue() === heldCapsOn)
+    check(!heldRemapper.isKeyPressed && actions == [.controlDown, .controlUp] && heldTapStates == [true, false])
+    checkControlEvents(delivered)
+    waitOnMainRunLoop { suspendedErrors.count == 1 }
+    guard let heldError = suspendedErrors[0] as? NoCapsError else {
+        failCheck("Expected NoCapsError when .maskAlphaShift arrives during held Control")
+    }
+    check(heldError.errorDescription == expectedError)
+    try heldRemapper.stop()
+
+    // (c) Initial F20 keyDown with .maskAlphaShift during a pending (unpromoted) press cancels hold timer without emitting Control.
+    current = []
+    _ = try mapping.apply()
+    actions.removeAll()
+    delivered.removeAll()
+    heldTapStates.removeAll()
+    suspendedErrors.removeAll()
+    let pendingRemapper = KeyRemapper(
+        mapping: mapping,
+        eventCollector: {
+            actions.append($0)
+            delivered.append($1)
+        },
+        acceptingInput: true,
+        secureInputEnabled: { false },
+        physicalFlags: { [] },
+        heldMouseTapEnable: { heldTapStates.append($0) })
+    pendingRemapper.onInputSuspended = { suspendedErrors.append($0) }
+    try pendingRemapper.updateSession(isActive: true)
+
+    check(
+        pendingRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 4.0))
+            == nil)
+    check(pendingRemapper.isKeyPressed && heldTapStates == [true])
+    let pendingCapsOn = keyboardEvent(kVK_F20, type: .keyDown, flags: .maskAlphaShift, at: 4.01)
+    check(
+        pendingRemapper.handle(proxy: nil, type: .keyDown, event: pendingCapsOn)?.takeUnretainedValue()
+            === pendingCapsOn)
+    check(!pendingRemapper.isKeyPressed && actions.isEmpty && heldTapStates == [true, false])
+    waitOnMainRunLoop { suspendedErrors.count == 1 }
+    guard let pendingError = suspendedErrors[0] as? NoCapsError else {
+        failCheck("Expected NoCapsError when .maskAlphaShift arrives during pending press")
+    }
+    check(pendingError.errorDescription == expectedError)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: KeyBehavior.holdDelay + 0.05))
+    check(actions.isEmpty && !pendingRemapper.isKeyPressed)
+    try pendingRemapper.stop()
+
+    // (d) Waking from Deep Idle on initial F20 keyDown with .maskAlphaShift disables idleMouseTap and suspends with error.
+    current = []
+    _ = try mapping.apply()
+    var idleTapStates: [Bool] = []
+    suspendedErrors.removeAll()
+    let idleRemapper = KeyRemapper(
+        mapping: mapping,
+        acceptingInput: true,
+        secureInputEnabled: { false },
+        physicalFlags: { [] },
+        idleMouseTapEnable: { idleTapStates.append($0) })
+    idleRemapper.onInputSuspended = { suspendedErrors.append($0) }
+    try idleRemapper.updateSession(isActive: true)
+    check(idleRemapper.enterIdle() && idleRemapper.isIdle && idleTapStates == [true])
+    let idleCapsOn = keyboardEvent(kVK_F20, type: .keyDown, flags: .maskAlphaShift, at: 5.0)
+    check(idleRemapper.handle(proxy: nil, type: .keyDown, event: idleCapsOn)?.takeUnretainedValue() === idleCapsOn)
+    check(!idleRemapper.isIdle && !idleRemapper.isKeyPressed)
+    waitOnMainRunLoop { suspendedErrors.count == 1 && idleTapStates == [true, false] }
+    check(idleTapStates == [true, false])
+    guard let idleError = suspendedErrors[0] as? NoCapsError else {
+        failCheck("Expected NoCapsError when .maskAlphaShift wakes Deep Idle")
+    }
+    check(idleError.errorDescription == expectedError)
+    try idleRemapper.stop()
 }
 
 private func checkControlEvents(_ events: [CGEvent]) {

@@ -10,6 +10,7 @@ private final class MockLifecycleHost: AppLifecycleHost {
     var hasRemapperEventTap = false
     var isRemapperIdle = false
     var isRemapperKeyPressed = false
+    var hasModalWindow = false
 
     var secureInputEnabled = false
     var accessStatus: KeyboardAccess.AccessStatus = .granted
@@ -42,6 +43,7 @@ private final class MockLifecycleHost: AppLifecycleHost {
     var disableIdleMouseTapCount = 0
     var rearmIdleMouseTapCount = 0
     var enterIdleCount = 0
+    var focusModalCount = 0
     var snapshots: [AppLifecycle.StatusSnapshot] = []
     var callOrder: [String] = []
 
@@ -155,6 +157,10 @@ private final class MockLifecycleHost: AppLifecycleHost {
     func statusDidChange(_ snapshot: AppLifecycle.StatusSnapshot) {
         snapshots.append(snapshot)
     }
+
+    func focusModalWindow() {
+        focusModalCount += 1
+    }
 }
 
 func checkAppLifecycle() {
@@ -167,8 +173,9 @@ func checkAppLifecycle() {
     checkScreenSleepSessionAndMenu()
     checkToggleSuspendedTapAndTerminate()
     checkPermissionPromptFlows()
+    checkModalReentrancyGuards()
     print(
-        "App lifecycle: launch, status derivation, 6-mode SafetyMode transitions, backoff, probes, sleep/session, permissions, and termination passed"
+        "App lifecycle: launch, status derivation, 6-mode SafetyMode transitions, backoff, probes, sleep/session, permissions, modals, and termination passed"
     )
 }
 
@@ -1098,4 +1105,182 @@ private func checkPermissionPromptFlows() {
     check(
         toggleResult == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: capsOnError)
             && toggleLifecycle.trusted && !toggleLifecycle.enabled && toggleLifecycle.lastError == capsOnError)
+}
+
+private func checkModalReentrancyGuards() {
+    let capsOnError = "Turn Caps Lock off before enabling NoCaps."
+
+    // 1. Nested performModalAlert focuses the existing modal without stacking; sequential alerts still work.
+    let host = MockLifecycleHost()
+    let lifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: host)
+    check(!lifecycle.launch(preflightedStatus: { .granted }))
+    check(!lifecycle.modalAlertOpen && !lifecycle.isModalAlertOpen && !lifecycle.focusExistingModalAlert())
+    var outerRan = false
+    var innerRan = false
+    let outerResult = lifecycle.performModalAlert(fallback: "fallback") {
+        outerRan = true
+        check(lifecycle.modalAlertOpen && lifecycle.isModalAlertOpen)
+        let nestedResult = lifecycle.performModalAlert(fallback: "suppressed") {
+            innerRan = true
+            return "nested"
+        }
+        check(nestedResult == "suppressed" && !innerRan && host.focusModalCount == 1)
+        check(lifecycle.focusExistingModalAlert() && host.focusModalCount == 2)
+        return "outer"
+    }
+    check(
+        outerRan && !innerRan && outerResult == "outer"
+            && !lifecycle.modalAlertOpen && !lifecycle.isModalAlertOpen && host.focusModalCount == 2)
+    let nextResult = lifecycle.performModalAlert(fallback: 0) { 42 }
+    check(nextResult == 42 && host.focusModalCount == 2)
+
+    // 2. External system modal window (NSApp.modalWindow != nil) suppresses modals, toggleEnabled, and permission prompts.
+    host.hasModalWindow = true
+    check(!lifecycle.modalAlertOpen && lifecycle.isModalAlertOpen)
+    let enabledBefore = lifecycle.enabled
+    let accessChecksBefore = host.checkAccessCount
+    let startsBefore = host.startCount
+    let stopsBefore = host.stopCount
+    check(lifecycle.focusExistingModalAlert() && host.focusModalCount == 3)
+    check(!lifecycle.performModalAlert(fallback: false) { true } && host.focusModalCount == 4)
+    check(!lifecycle.toggleEnabled() && lifecycle.enabled == enabledBefore && host.focusModalCount == 5)
+    var blockedGuidanceCalls = 0
+    var blockedRequestCalls = 0
+    let blockedPrompt = lifecycle.runPermissionPrompt(
+        checkPermission: true,
+        showActivationError: true,
+        confirmGuidance: { _ in
+            blockedGuidanceCalls += 1
+            return true
+        },
+        requestAccess: {
+            blockedRequestCalls += 1
+            return .granted
+        })
+    check(
+        blockedPrompt == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: nil)
+            && blockedGuidanceCalls == 0 && blockedRequestCalls == 0
+            && host.checkAccessCount == accessChecksBefore
+            && host.startCount == startsBefore && host.stopCount == stopsBefore
+            && host.focusModalCount == 6)
+    host.hasModalWindow = false
+    check(!lifecycle.isModalAlertOpen)
+
+    // 3. Clicking menu actions while guidance modal is open focuses the open modal and never nests or calls requestAccess.
+    let permHost = MockLifecycleHost()
+    permHost.accessStatus = .denied
+    let permLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: permHost)
+    check(permLifecycle.launch(preflightedStatus: { .denied }))
+    permHost.startError = NoCapsError(capsOnError)
+    var nestedGuidanceCalls = 0
+    var nestedRequestCalls = 0
+    var outerRequestCalls = 0
+    let promptResult = permLifecycle.runPermissionPrompt(
+        checkPermission: false,
+        showActivationError: true,
+        confirmGuidance: { status in
+            check(status == .denied)
+            return permLifecycle.performModalAlert(fallback: false) {
+                check(permLifecycle.modalAlertOpen && permLifecycle.isModalAlertOpen)
+                // Re-entrant "Allow Keyboard Access…" focuses existing modal and skips requestAccess().
+                let reentrantPrompt = permLifecycle.runPermissionPrompt(
+                    checkPermission: true,
+                    showActivationError: true,
+                    confirmGuidance: { _ in
+                        nestedGuidanceCalls += 1
+                        return true
+                    },
+                    requestAccess: {
+                        nestedRequestCalls += 1
+                        return .granted
+                    })
+                check(
+                    reentrantPrompt == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: nil)
+                        && nestedGuidanceCalls == 0 && nestedRequestCalls == 0 && permHost.focusModalCount == 1)
+                // Re-entrant "Enable NoCaps" focuses existing modal without toggling enabled.
+                check(!permLifecycle.toggleEnabled() && permLifecycle.enabled && permHost.focusModalCount == 2)
+                // Re-entrant "Show Error…" / Launch at Login error focuses existing modal without nesting.
+                var nestedAlertRan = false
+                permLifecycle.performModalAlert(fallback: ()) { nestedAlertRan = true }
+                check(!nestedAlertRan && permHost.focusModalCount == 3)
+                // Guard check for menu actions returns true and focuses existing modal.
+                check(permLifecycle.focusExistingModalAlert() && permHost.focusModalCount == 4)
+                return true
+            }
+        },
+        requestAccess: {
+            outerRequestCalls += 1
+            permHost.accessStatus = .granted
+            return .granted
+        })
+    check(
+        outerRequestCalls == 1
+            && promptResult == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: capsOnError)
+            && !permLifecycle.modalAlertOpen && !permLifecycle.isModalAlertOpen && permHost.focusModalCount == 4)
+    // Sequential error alert after guidance closes is NOT suppressed.
+    var followUpErrorShown = false
+    permLifecycle.performModalAlert(fallback: ()) {
+        followUpErrorShown = true
+    }
+    check(followUpErrorShown && permHost.focusModalCount == 4)
+
+    // 4. Re-entrant prompt/toggle during requestAccess() (when no guidance alert is open) is also suppressed.
+    let reqHost = MockLifecycleHost()
+    reqHost.accessStatus = .denied
+    let reqLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: reqHost)
+    check(reqLifecycle.launch(preflightedStatus: { .denied }))
+    var concurrentRequests = 0
+    let reqResult = reqLifecycle.runPermissionPrompt(
+        checkPermission: false,
+        showActivationError: true,
+        confirmGuidance: { _ in true },
+        requestAccess: {
+            check(reqLifecycle.focusExistingModalAlert() && reqHost.focusModalCount == 1)
+            check(!reqLifecycle.toggleEnabled() && reqLifecycle.enabled && reqHost.focusModalCount == 2)
+            let nested = reqLifecycle.runPermissionPrompt(
+                checkPermission: true,
+                showActivationError: true,
+                confirmGuidance: { _ in true },
+                requestAccess: {
+                    concurrentRequests += 1
+                    return .granted
+                })
+            check(
+                nested == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: nil)
+                    && concurrentRequests == 0 && reqHost.focusModalCount == 3)
+            return .denied
+        })
+    check(
+        reqResult == AppLifecycle.PermissionPromptResult(shouldOpenSettings: true, errorToShow: nil)
+            && !reqLifecycle.focusExistingModalAlert())
+
+    // 5. Termination while a modal is open still restores Caps Lock cleanly; restore failure focuses existing modal.
+    let termHost = MockLifecycleHost()
+    let termLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: termHost)
+    check(!termLifecycle.launch(preflightedStatus: { .granted }))
+    termLifecycle.performModalAlert(fallback: ()) {
+        termHost.stopError = NoCapsError("Restore blocked")
+        let failMessage = termLifecycle.handleTerminate()
+        check(
+            failMessage != nil && termLifecycle.cleanupPending
+                && termLifecycle.safetyMode == .cleanupRetry(step: 0))
+        var stackedErrorRan = false
+        termLifecycle.performModalAlert(fallback: ()) { stackedErrorRan = true }
+        check(!stackedErrorRan && termHost.focusModalCount == 1)
+
+        termHost.stopError = nil
+        check(termLifecycle.handleTerminate() == nil)
+        check(!termHost.isRemapperRunning && !termLifecycle.cleanupPending && termLifecycle.safetyMode == .off)
+    }
+
+    // 6. Signal termination while a modal is open still stops remapper and cancels safety timer immediately.
+    let sigModalHost = MockLifecycleHost()
+    let sigModalLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: sigModalHost)
+    check(!sigModalLifecycle.launch(preflightedStatus: { .granted }))
+    sigModalHost.hasModalWindow = true
+    check(sigModalLifecycle.isModalAlertOpen)
+    check(sigModalLifecycle.handleSignalTerminate())
+    check(
+        !sigModalHost.isRemapperRunning && !sigModalLifecycle.cleanupPending
+            && sigModalLifecycle.safetyMode == .off && !sigModalLifecycle.safetyTimerArmed)
 }

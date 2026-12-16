@@ -76,6 +76,7 @@ final class KeyRemapper {
     private static let onConsoleKey: CFString = kCGSessionOnConsoleKey as CFString
     private static let screenLockedKey: CFString = "CGSSessionScreenIsLocked" as CFString
     static let activeVerifyIntervalNanoseconds: UInt64 = 10_000_000_000
+    private static let capsLockOnError = "Turn Caps Lock off before enabling NoCaps."
     private(set) var sessionIsActive = false
     private var accessRefreshPending = false
     private var suspendGeneration: UInt64 = 0
@@ -267,7 +268,7 @@ final class KeyRemapper {
             throw NoCapsError("NoCaps cannot remap a keyboard while its session is inactive.")
         }
         guard !physicalFlags().contains(.maskAlphaShift) else {
-            throw NoCapsError("Turn Caps Lock off before enabling NoCaps.")
+            throw NoCapsError(Self.capsLockOnError)
         }
         var hadInvalidTap = false
         if let existingTap = eventTap, !isTapValid(existingTap) {
@@ -809,6 +810,10 @@ final class KeyRemapper {
             }
             send(actions, flags: event.flags, location: event.location, proxy: proxy)
         } else if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+            if event.flags.contains(.maskAlphaShift) {
+                suspendInput(NoCapsError(Self.capsLockOnError))
+                return forwarded
+            }
             let now = currentUptimeNs()
             if needsMappingVerify || now < lastVerifyNs || now - lastVerifyNs >= Self.activeVerifyIntervalNanoseconds {
                 scheduleMappingVerify()

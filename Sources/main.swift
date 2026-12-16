@@ -68,11 +68,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
         cancelSignalHandlers()
         _ = lifecycle.handleSignalTerminate()
         _ = joinAccessPreflight()
-        if NSApp.modalWindow != nil {
-            NSApp.abortModal()
-            exit(0)
-        }
-        if !NSApp.isRunning {
+        if lifecycle.isModalAlertOpen || !NSApp.isRunning {
             exit(0)
         }
         statusItem?.menu?.cancelTrackingWithoutAnimation()
@@ -166,6 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
     var hasRemapperEventTap: Bool { remapper.hasEventTap }
     var isRemapperIdle: Bool { remapper.isIdle }
     var isRemapperKeyPressed: Bool { remapper.isKeyPressed }
+    var hasModalWindow: Bool { NSApp.modalWindow != nil }
 
     func isConsoleSession() -> Bool { KeyRemapper.isConsoleSession() }
     func isScreenLocked() -> Bool { KeyRemapper.isScreenLocked() }
@@ -183,6 +180,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
     func stopRemapper() throws -> Bool { try remapper.stop() }
     func updateSession(isActive: Bool) throws { try remapper.updateSession(isActive: isActive) }
     func reclaimMemory() { malloc_zone_pressure_relief(nil, 0) }
+
+    func focusModalWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.modalWindow?.makeKeyAndOrderFront(nil)
+    }
 
     func scheduleSafetyTimer(_ schedule: AppLifecycle.TimerSchedule) -> Bool {
         let fireDate = CFAbsoluteTimeGetCurrent() + schedule.delay
@@ -297,6 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
     }
 
     @objc private func toggleEnabled() {
+        guard !lifecycle.focusExistingModalAlert() else { return }
         if lifecycle.toggleEnabled() {
             promptForPermissions(checkPermission: false, showActivationError: true)
             return
@@ -309,6 +312,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
     }
 
     private func promptForPermissions(checkPermission: Bool, showActivationError: Bool) {
+        guard !lifecycle.focusExistingModalAlert() else { return }
         NSApp.activate(ignoringOtherApps: true)
         let result = lifecycle.runPermissionPrompt(
             checkPermission: checkPermission,
@@ -328,6 +332,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
     }
 
     @objc private func toggleLaunchAtLogin() {
+        guard !lifecycle.focusExistingModalAlert() else { return }
         let service = SMAppService.mainApp
         do {
             switch service.status {
@@ -377,6 +382,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
     }
 
     @objc private func showLastError() {
+        guard !lifecycle.focusExistingModalAlert() else { return }
         if let lastError = lifecycle.lastError { showError(lastError) }
     }
 
@@ -392,30 +398,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
     }
 
     private func showPermissionGuidance(_ guidance: KeyboardAccess.PermissionGuidance) -> Bool {
-        NSApp.activate(ignoringOtherApps: true)
-        let shouldOpen = autoreleasepool {
-            let alert = NSAlert()
-            alert.messageText = guidance.title
-            alert.informativeText = guidance.message
-            alert.alertStyle = .informational
-            alert.addButton(withTitle: guidance.openButtonTitle)
-            alert.addButton(withTitle: "Later")
-            return alert.runModal() == .alertFirstButtonReturn
+        lifecycle.performModalAlert(fallback: false) {
+            NSApp.activate(ignoringOtherApps: true)
+            let shouldOpen = autoreleasepool {
+                let alert = NSAlert()
+                alert.messageText = guidance.title
+                alert.informativeText = guidance.message
+                alert.alertStyle = .informational
+                alert.addButton(withTitle: guidance.openButtonTitle)
+                alert.addButton(withTitle: "Later")
+                return alert.runModal() == .alertFirstButtonReturn
+            }
+            malloc_zone_pressure_relief(nil, 0)
+            return shouldOpen
         }
-        malloc_zone_pressure_relief(nil, 0)
-        return shouldOpen
     }
 
     private func showError(_ message: String) {
-        NSApp.activate(ignoringOtherApps: true)
-        autoreleasepool {
-            let alert = NSAlert()
-            alert.messageText = "NoCaps needs attention"
-            alert.informativeText = message
-            alert.alertStyle = .warning
-            alert.runModal()
+        lifecycle.performModalAlert(fallback: ()) {
+            NSApp.activate(ignoringOtherApps: true)
+            autoreleasepool {
+                let alert = NSAlert()
+                alert.messageText = "NoCaps needs attention"
+                alert.informativeText = message
+                alert.alertStyle = .warning
+                alert.runModal()
+            }
+            malloc_zone_pressure_relief(nil, 0)
         }
-        malloc_zone_pressure_relief(nil, 0)
     }
 }
 
