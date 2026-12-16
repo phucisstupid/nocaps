@@ -1,7 +1,7 @@
 # NoCaps contributor instructions
 
 Use this file for development guidance (`README.md` is user docs).
-On the owner's machine, also read `/Users/wow/.codex/RTK.md` when available.
+On the owner's machine, also read `~/.codex/RTK.md` when available.
 
 ## Project
 
@@ -9,9 +9,9 @@ Dependency-free native Swift menu bar app (macOS 13+, AppKit/CoreGraphics/IOKit/
 
 - `Sources/`: `main.swift` (AppKit menu/host), `AppLifecycle.swift` (lifecycle/session/safety-timer state machine), `KeyboardAccess.swift` (macOS permissions/27.3 scoped-access detection), `KeyBehavior.swift` (tap/hold), `KeyRemapper.swift` (event tap/session), `KeyboardMapping.swift` (per-keyboard mapping/recovery), `Icon.swift` (vector app/menu icon).
 - `Tests/`: assert-based checks (`main.swift`, `AppLifecycleChecks.swift`, `KeyboardAccessChecks.swift`, `RemapperChecks.swift`, `SigningChecks.sh`).
-- `Windows/`: C++17 tray app, checks, icon, manifest, and CMake build (`Info.plist` supplies the version).
+- `Windows/`: C++17 tray app, checks, active/paused multi-DPI icons (`NoCaps.ico`, `NoCapsPaused.ico`), manifest, and CMake build (`Info.plist` supplies the version).
 - `docs/`: GitHub Pages landing site (`index.html`, `styles.css`, `app.js`, `404.html`, SVG/OG assets); keep `docs/app.js`'s `KeyBehavior` aligned with `Sources/KeyBehavior.swift` and site version strings aligned with `Info.plist`.
-- `scripts/`: macOS/Windows build, lint, and icon rendering. Homebrew cask: `phucisstupid/homebrew-tap` (`Casks/nocaps.rb`).
+- `scripts/`: macOS/Windows build, lint (`lint.sh`, shared `lint-site.sh`), and icon rendering (`render-icons.swift` for macOS `.iconset` and Windows `.ico` assets). Homebrew cask: `phucisstupid/homebrew-tap` (`Casks/nocaps.rb`).
 
 ## Commands
 
@@ -23,13 +23,13 @@ bash scripts/build.sh
 
 Build bundles in a local temp directory (cloud metadata breaks signatures). Use Xcode 27.0 matching CI. On Windows, run `powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1` (Visual Studio C++ workload, Windows SDK, CMake 3.21+).
 
-Manually verify hardware behavior on keyboard/permission/menu changes (tap, hold, chords, physical Control, pause/quit, keyboard reconnect, Secure Input, Launch at Login; on macOS 27.3+, fresh onboarding, rejecting Choose Apps safely, and granting Bypass System Protections; plus lock/unlock, sleep/wake, Explorer restart on Windows). Never claim hardware checks passed without running them.
+Manually verify hardware behavior on keyboard/permission/menu changes (tap, hold, key/mouse chords, physical Control, pause/quit, keyboard reconnect, Secure Input, Launch at Login; on macOS 27.3+, fresh onboarding, rejecting Choose Apps safely, and granting Bypass System Protections; plus lock/unlock, sleep/wake, Explorer restart on Windows). Never claim hardware checks passed without running them.
 
 ## Safety
 
 - Use public macOS permission APIs; never bypass consent, UAC, or secure desktops.
 - Preserve unrelated macOS keyboard mappings; write-ahead journal originals before editing and recover after crashes (F20 is reserved while active).
-- Release synthetic Control and restore Caps Lock on pause, quit, sleep, suspend, inactive sessions, and Secure Input; retain recovery state if restoration fails.
+- Release synthetic Control and restore Caps Lock on pause, quit/termination signals, lock, sleep, suspend, inactive sessions, and Secure Input; retain recovery state if restoration fails.
 - No keystroke logging or network requests. Quit the running app before replacing it; keep bundle ID `app.nocaps.NoCaps` stable.
 - On Windows, use normal user privileges, never modify system scancode mappings, and limit registry writes to the app's Launch at Login entry.
 

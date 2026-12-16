@@ -357,7 +357,8 @@
             <h3>Hold for Control</h3>
             <p>
               Keep Caps Lock held for 180&nbsp;ms or longer and it transitions cleanly into
-              <strong>Control</strong> until you release. Your physical Control keys keep working normally.
+              <strong>Control</strong> until you release — including Control+Click, Drag, and
+              Scroll. Your physical Control keys keep working normally.
             </p>
             <div class="timing-diagram" aria-hidden="true">
               <div class="timing-bar">
@@ -542,8 +543,8 @@
                   </ol>
 
                   <p class="install-note-text">
-                    Use the menu bar icon to pause NoCaps, enable <strong>Launch at Login</strong>,
-                    or quit (restoring Caps Lock; reopening after a crash also restores it).
+                    Use the menu bar icon to view status, pause NoCaps, enable <strong>Launch at Login</strong>,
+                    or quit (restoring Caps Lock cleanly on quit or termination signals; reopening after a crash also restores it).
                   </p>
 
                   <div class="callout callout-subtle">
@@ -595,7 +596,7 @@
                     </li>
                     <li>
                       <strong>Turn Caps Lock off</strong> and run it (NoCaps pauses safely if Caps Lock
-                      is toggled on). Right-click the tray icon to pause, enable
+                      is toggled on). Click or right-click the tray icon to view status, pause, enable
                       <strong>Launch at Login</strong>, or quit.
                     </li>
                   </ol>
@@ -730,9 +731,10 @@
             </div>
             <h3>Automatic safe release</h3>
             <p>
-              Releases synthetic Control and restores Caps Lock automatically on pause, quit, sleep
-              or suspend, inactive user sessions, Windows lock or secure desktop, and macOS Secure
-              Input (password fields). Retains recovery state if restoration fails.
+              Releases synthetic Control and restores Caps Lock automatically on pause, quit or
+              termination signals, lock, sleep or suspend, inactive user sessions, Windows secure
+              desktops, and macOS Secure Input (password fields). Retains recovery state if
+              restoration fails.
             </p>
           </article>
         </div>

@@ -20,131 +20,14 @@ fi
 
 plutil -lint Info.plist
 
+bash scripts/lint-site.sh
+
 xcrun python3 -c '
-import html.parser, json, pathlib, plistlib, re, struct, sys, xml.etree.ElementTree as ET
+import json, pathlib, xml.etree.ElementTree as ET
 
 json.loads(pathlib.Path(".swift-format").read_text(encoding="utf-8"))
-
-license_path = pathlib.Path("LICENSE")
-assert license_path.is_file(), "Missing LICENSE file"
-license_text = license_path.read_text(encoding="utf-8")
-assert license_text.startswith("MIT License\n"), "LICENSE must start with MIT License"
-assert "Permission is hereby granted, free of charge" in license_text, "Incomplete MIT LICENSE text"
-
-plist = plistlib.loads(pathlib.Path("Info.plist").read_bytes())
-bundle_id = plist.get("CFBundleIdentifier")
-assert bundle_id == "app.nocaps.NoCaps", f"Unexpected CFBundleIdentifier: {bundle_id!r}"
-version = plist.get("CFBundleShortVersionString")
-assert isinstance(version, str) and re.fullmatch(r"\d+\.\d+(?:\.\d+)?", version), f"Invalid version: {version!r}"
-
-docs = pathlib.Path("docs")
-assert (docs / ".nojekyll").is_file(), "Missing docs/.nojekyll"
-required_assets = [
-    "index.html",
-    "404.html",
-    "app.js",
-    "styles.css",
-    "favicon.svg",
-    "assets/nocaps-icon.svg",
-    "assets/nocaps-mark.svg",
-    "assets/og-image.png",
-    "assets/og-image.svg",
-]
-for asset in required_assets:
-    p = docs / asset
-    assert p.is_file() and p.stat().st_size > 0, f"Missing or empty site asset: docs/{asset}"
-
-png = (docs / "assets/og-image.png").read_bytes()
-assert png[:8] == b"\x89PNG\r\n\x1a\n" and png[12:16] == b"IHDR", "Invalid docs/assets/og-image.png"
-width, height = struct.unpack(">II", png[16:24])
-assert (width, height) == (1200, 630), f"Unexpected og-image.png dimensions: {width}x{height}"
-
-for path in sys.argv[1:]:
-    root = ET.parse(path).getroot()
-    if path.endswith(".svg"):
-        ids = {el.attrib["id"] for el in root.iter() if "id" in el.attrib}
-        text = pathlib.Path(path).read_text(encoding="utf-8")
-        for ref in re.findall(r"""(?:href|xlink:href)=["'\'']#([^"'\'']+)["'\'']|url\(#([^)]+)\)""", text):
-            target = ref[0] or ref[1]
-            assert target in ids, f"{path}: unresolved SVG reference #{target}"
-
-index_html = (docs / "index.html").read_text(encoding="utf-8")
-og_svg = (docs / "assets/og-image.svg").read_text(encoding="utf-8")
-for label, content in [("docs/index.html", index_html), ("docs/assets/og-image.svg", og_svg)]:
-    found_v = re.findall(r"\bv(\d+\.\d+(?:\.\d+)?)\b", content)
-    assert found_v, f"{label}: missing version string"
-    assert all(v == version for v in found_v), f"{label}: version drift {found_v} != {version}"
-found_ver = re.findall(r"\bVersion\s+(\d+\.\d+(?:\.\d+)?)\b", index_html)
-assert found_ver and all(v == version for v in found_ver), f"docs/index.html: Version label drift {found_ver} != {version}"
-
-class HTMLChecker(html.parser.HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.ids = set()
-        self.dup_ids = []
-        self.fragments = []
-        self.aria_refs = []
-        self.local_refs = []
-        self.in_style = False
-        self.styles = []
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "style":
-            self.in_style = True
-        d = dict(attrs)
-        if "id" in d:
-            if d["id"] in self.ids:
-                self.dup_ids.append(d["id"])
-            self.ids.add(d["id"])
-        for attr in ("href", "src"):
-            val = d.get(attr, "")
-            if val.startswith("#") and len(val) > 1:
-                self.fragments.append(val[1:])
-            elif val.startswith("./"):
-                self.local_refs.append(val[2:].split("#", 1)[0].split("?", 1)[0])
-        for attr in ("aria-controls", "aria-labelledby", "aria-describedby"):
-            for ref in d.get(attr, "").split():
-                self.aria_refs.append((attr, ref))
-
-    def handle_endtag(self, tag):
-        if tag == "style":
-            self.in_style = False
-
-    def handle_data(self, data):
-        if self.in_style:
-            self.styles.append(data)
-
-def check_css_braces(label, css_text):
-    stripped = re.sub(r"/\*.*?\*/", "", css_text, flags=re.DOTALL)
-    stripped = re.sub(r"\"(?:\\.|[^\"\\])*\"|'\''(?:\\.|[^'\''\\])*'\''", "", stripped)
-    depth = 0
-    for ch in stripped:
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            assert depth >= 0, f"{label}: unmatched closing brace"
-    assert depth == 0, f"{label}: unclosed CSS block (depth={depth})"
-
-for page in ("index.html", "404.html"):
-    checker = HTMLChecker()
-    checker.feed((docs / page).read_text(encoding="utf-8"))
-    assert not checker.dup_ids, f"docs/{page}: duplicate IDs {checker.dup_ids}"
-    if checker.styles:
-        check_css_braces(f"docs/{page} <style>", "\n".join(checker.styles))
-    if page == "index.html":
-        for frag in checker.fragments:
-            assert frag in checker.ids, f"docs/index.html: broken fragment link #{frag}"
-        for attr, ref in checker.aria_refs:
-            assert ref in checker.ids, f"docs/index.html: broken {attr} reference #{ref}"
-        for rel in checker.local_refs:
-            assert (docs / rel).is_file(), f"docs/index.html: missing local asset docs/{rel}"
-
-styles_css = (docs / "styles.css").read_text(encoding="utf-8")
-check_css_braces("docs/styles.css", styles_css)
-for rel in re.findall(r"""url\(\s*["'\'']?\./([^"'\'')\s]+)["'\'']?\s*\)""", styles_css):
-    assert (docs / rel).is_file(), f"docs/styles.css: missing local asset docs/{rel}"
-' Windows/NoCaps.manifest docs/favicon.svg docs/assets/*.svg
+ET.parse("Windows/NoCaps.manifest")
+'
 
 if command -v ruby >/dev/null 2>&1; then
     ruby -ryaml -e '
@@ -163,112 +46,11 @@ ARGV.each do |path|
   end
 end
 ' .github/workflows/*.yml .github/workflows/*.yaml
-fi
-
-if command -v node >/dev/null 2>&1; then
-    node --input-type=module --check < docs/app.js
-    node --input-type=module -e '
-import assert from "node:assert/strict";
-import fs from "node:fs";
-
-const source = fs.readFileSync("docs/app.js", "utf8");
-const { HOLD_DELAY_MS, KeyBehavior } = await import(
-  `data:text/javascript;base64,${Buffer.from(source, "utf8").toString("base64")}`
-);
-
-assert.equal(HOLD_DELAY_MS, 180);
-assert.equal(KeyBehavior.HOLD_DELAY_MS, 180);
-
-const key = new KeyBehavior();
-assert.equal(key.isPressed, false);
-assert.equal(key.isPending, false);
-assert.equal(key.isHoldingControl, false);
-assert.equal(key.pendingSinceMs, 0);
-assert.equal(key.release(0), "none");
-assert.equal(key.promote(), "none");
-assert.equal(key.reset(), "none");
-
-// Tap under 180 ms emits escape; threshold or longer emits controlTap.
-assert.equal(key.press(0), true);
-assert.equal(key.isPressed, true);
-assert.equal(key.isPending, true);
-assert.equal(key.isHoldingControl, false);
-assert.equal(key.release(50), "escape");
-assert.equal(key.isPressed, false);
-assert.equal(key.isPending, false);
-
-assert.equal(key.press(0), true);
-assert.equal(key.release(HOLD_DELAY_MS), "controlTap");
-assert.equal(key.isPressed, false);
-
-assert.equal(key.press(1000), true);
-assert.equal(key.pendingSinceMs, 1000);
-assert.equal(key.release(1000 + HOLD_DELAY_MS - 1), "escape");
-
-assert.equal(key.press(1000), true);
-assert.equal(key.release(1000 + HOLD_DELAY_MS), "controlTap");
-
-// Backwards, zero, negative, and non-finite timestamps fall back safely to escape.
-assert.equal(key.press(500), true);
-assert.equal(key.release(100), "escape");
-
-assert.equal(key.press(-1), true);
-assert.equal(key.pendingSinceMs, 0);
-assert.equal(key.release(Number.NaN), "escape");
-
-assert.equal(key.press(0), true);
-assert.equal(key.release(Number.POSITIVE_INFINITY), "escape");
-
-assert.equal(key.press(0), true);
-assert.equal(key.release(undefined), "escape");
-
-assert.equal(key.press(0), true);
-assert.equal(key.release(0), "escape");
-
-assert.equal(key.press(Number.NaN), true);
-assert.equal(key.release(HOLD_DELAY_MS), "controlTap");
-
-// Promotion, overlapping multi-keyboard presses, and reset recovery.
-assert.equal(key.press(0), true);
-assert.equal(key.promote(), "controlDown");
-assert.equal(key.isPressed, true);
-assert.equal(key.isPending, false);
-assert.equal(key.isHoldingControl, true);
-assert.equal(key.promote(), "none");
-assert.equal(key.press(100), false);
-assert.equal(key.release(150), "none");
-assert.equal(key.isHoldingControl, true);
-assert.equal(key.release(200), "controlUp");
-assert.equal(key.isPressed, false);
-assert.equal(key.isHoldingControl, false);
-
-// Overlapping presses while pending measure from the first press timestamp.
-assert.equal(key.press(100), true);
-assert.equal(key.press(150), false);
-assert.equal(key.release(200), "none");
-assert.equal(key.isPending, true);
-assert.equal(key.release(280), "controlTap");
-assert.equal(key.isPressed, false);
-
-// Reset while holding emits controlUp; reset while pending or idle emits none.
-assert.equal(key.press(0), true);
-assert.equal(key.press(10), false);
-assert.equal(key.promote(), "controlDown");
-assert.equal(key.reset(), "controlUp");
-assert.equal(key.isPressed, false);
-assert.equal(key.isPending, false);
-assert.equal(key.isHoldingControl, false);
-assert.equal(key.pendingSinceMs, 0);
-assert.equal(key.reset(), "none");
-
-assert.equal(key.press(50), true);
-assert.equal(key.reset(), "none");
-assert.equal(key.isPressed, false);
-assert.equal(key.isPending, false);
-assert.equal(key.pendingSinceMs, 0);
-
-console.log("Web KeyBehavior self-checks passed");
-'
+elif [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
+    echo "Error: ruby is required in CI to validate workflow YAML files." >&2
+    exit 1
+else
+    echo "Warning: ruby not found; skipping workflow YAML checks." >&2
 fi
 
 if xcrun --find clang++ >/dev/null 2>&1; then
@@ -276,4 +58,137 @@ if xcrun --find clang++ >/dev/null 2>&1; then
     trap 'rm -f "$win_tests_bin"' EXIT
     xcrun clang++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -UNDEBUG Windows/Tests.cpp -o "$win_tests_bin"
     "$win_tests_bin"
+elif [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
+    echo "Error: clang++ is required in CI to run Windows/Tests.cpp checks." >&2
+    exit 1
+else
+    echo "Warning: clang++ not found; skipping Windows/Tests.cpp checks." >&2
 fi
+
+xcrun python3 -c '
+import pathlib, struct, sys, zlib
+
+REQUIRED_SIZES = [16, 20, 24, 28, 32, 40, 48, 64, 128, 256]
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+def validate_png(payload, expected_size, label):
+    assert payload.startswith(PNG_SIG), f"{label}: invalid PNG signature"
+    pos = 8
+    saw_ihdr = False
+    saw_idat = False
+    saw_iend = False
+    while pos < len(payload):
+        assert pos + 12 <= len(payload), f"{label}: truncated PNG chunk header"
+        length, chunk_type = struct.unpack_from(">I4s", payload, pos)
+        pos += 8
+        assert pos + length + 4 <= len(payload), f"{label}: truncated PNG chunk {chunk_type!r}"
+        chunk_data = payload[pos : pos + length]
+        pos += length
+        (expected_crc,) = struct.unpack_from(">I", payload, pos)
+        pos += 4
+        actual_crc = zlib.crc32(chunk_type + chunk_data) & 0xFFFFFFFF
+        assert actual_crc == expected_crc, f"{label}: CRC mismatch in PNG chunk {chunk_type!r}"
+        if not saw_ihdr:
+            assert chunk_type == b"IHDR" and length == 13, f"{label}: first PNG chunk must be 13-byte IHDR"
+            w, h, bit_depth, color_type, comp, flt, interlace = struct.unpack(">IIBBBBB", chunk_data)
+            assert (w, h) == (expected_size, expected_size), (
+                f"{label}: PNG dimensions {w}x{h} != {expected_size}x{expected_size}"
+            )
+            assert bit_depth in (1, 2, 4, 8, 16), f"{label}: invalid PNG bit depth {bit_depth}"
+            assert color_type in (0, 2, 3, 4, 6), f"{label}: invalid PNG color type {color_type}"
+            assert comp == 0 and flt == 0 and interlace in (0, 1), f"{label}: invalid PNG IHDR flags"
+            saw_ihdr = True
+        elif chunk_type == b"IHDR":
+            raise AssertionError(f"{label}: duplicate PNG IHDR chunk")
+        elif chunk_type == b"IDAT":
+            saw_idat = True
+        elif chunk_type == b"IEND":
+            assert length == 0, f"{label}: non-empty PNG IEND chunk"
+            assert pos == len(payload), f"{label}: trailing bytes after PNG IEND"
+            saw_iend = True
+    assert saw_ihdr and saw_idat and saw_iend, f"{label}: incomplete PNG (IHDR={saw_ihdr}, IDAT={saw_idat}, IEND={saw_iend})"
+
+def validate_dib(payload, expected_size, label):
+    assert len(payload) >= 40, f"{label}: truncated BITMAPINFOHEADER ({len(payload)} bytes)"
+    (
+        bi_size,
+        bi_width,
+        bi_height,
+        bi_planes,
+        bi_bit_count,
+        bi_compression,
+        bi_size_image,
+        _xppm,
+        _yppm,
+        bi_clr_used,
+        _clr_important,
+    ) = struct.unpack_from("<IiiHHIIiiII", payload, 0)
+    assert bi_size == 40, f"{label}: unexpected DIB header size {bi_size} (expected 40)"
+    assert bi_width == expected_size, f"{label}: DIB width {bi_width} != {expected_size}"
+    assert bi_height == expected_size * 2, f"{label}: DIB height {bi_height} != {expected_size * 2}"
+    assert bi_planes == 1, f"{label}: DIB planes {bi_planes} != 1"
+    assert bi_bit_count == 32, f"{label}: DIB bit count {bi_bit_count} != 32"
+    assert bi_compression == 0, f"{label}: DIB compression {bi_compression} != 0 (BI_RGB)"
+    assert bi_clr_used == 0, f"{label}: unexpected DIB palette count {bi_clr_used} for 32bpp"
+    xor_bytes = expected_size * expected_size * 4
+    and_stride = ((expected_size + 31) // 32) * 4
+    and_bytes = and_stride * expected_size
+    expected_len = bi_size + xor_bytes + and_bytes
+    assert len(payload) == expected_len, (
+        f"{label}: DIB payload size {len(payload)} != {expected_len} (header=40, xor={xor_bytes}, and={and_bytes})"
+    )
+    assert bi_size_image in (0, xor_bytes, xor_bytes + and_bytes), (
+        f"{label}: unexpected biSizeImage {bi_size_image}"
+    )
+
+def validate_ico(path_str):
+    path = pathlib.Path(path_str)
+    assert path.is_file(), f"Missing Windows icon: {path}"
+    data = path.read_bytes()
+    assert len(data) >= 6, f"{path}: truncated ICONDIR header ({len(data)} bytes)"
+    reserved, image_type, count = struct.unpack_from("<HHH", data, 0)
+    assert reserved == 0, f"{path}: ICONDIR reserved={reserved} != 0"
+    assert image_type == 1, f"{path}: ICONDIR type={image_type} != 1 (.ico)"
+    assert count > 0, f"{path}: ICONDIR entry count must be positive"
+    dir_end = 6 + count * 16
+    assert len(data) >= dir_end, f"{path}: truncated ICONDIRENTRY table"
+    seen_sizes = set()
+    entries = []
+    for i in range(count):
+        raw_w, raw_h, color_count, entry_reserved, planes, bit_count, bytes_in_res, offset = (
+            struct.unpack_from("<BBBBHHII", data, 6 + i * 16)
+        )
+        w = 256 if raw_w == 0 else raw_w
+        h = 256 if raw_h == 0 else raw_h
+        label = f"{path}[{i}] ({w}x{h})"
+        assert w == h, f"{label}: non-square icon frame"
+        assert entry_reserved == 0, f"{label}: ICONDIRENTRY reserved={entry_reserved} != 0"
+        assert color_count == 0, f"{label}: ICONDIRENTRY colorCount={color_count} != 0"
+        assert planes in (0, 1), f"{label}: ICONDIRENTRY planes={planes} invalid"
+        assert bit_count in (0, 32), f"{label}: ICONDIRENTRY bitCount={bit_count} invalid"
+        assert bytes_in_res > 0, f"{label}: empty image payload"
+        assert offset >= dir_end, f"{label}: payload offset {offset} overlaps ICONDIR table (end={dir_end})"
+        assert offset + bytes_in_res <= len(data), (
+            f"{label}: payload [{offset}:{offset + bytes_in_res}] exceeds file length {len(data)}"
+        )
+        assert w not in seen_sizes, f"{path}: duplicate icon size {w}px"
+        seen_sizes.add(w)
+        entries.append((offset, offset + bytes_in_res, w, label))
+    entries.sort()
+    for (s1, e1, _, l1), (s2, e2, _, l2) in zip(entries, entries[1:]):
+        assert e1 <= s2, f"{path}: overlapping payloads {l1} [{s1}:{e1}] and {l2} [{s2}:{e2}]"
+    for offset, end, w, label in entries:
+        payload = data[offset:end]
+        if payload.startswith(PNG_SIG):
+            validate_png(payload, w, label)
+        else:
+            validate_dib(payload, w, label)
+    assert count == len(REQUIRED_SIZES) and sorted(seen_sizes) == REQUIRED_SIZES, (
+        f"{path}: expected sizes {REQUIRED_SIZES}, got {sorted(seen_sizes)} (count={count})"
+    )
+    return data
+
+icons = [validate_ico(p) for p in sys.argv[1:]]
+if len(icons) == 2:
+    assert icons[0] != icons[1], f"{sys.argv[1]} and {sys.argv[2]} must be visually distinct"
+' Windows/NoCaps.ico Windows/NoCapsPaused.ico

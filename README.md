@@ -18,13 +18,13 @@ Release builds are not notarized, so macOS may ask for approval on first launch.
 - **macOS 27.0–27.2:** Allow NoCaps in **Device Control and Data Access**.
 - **macOS 13–26:** Allow NoCaps in **Accessibility**.
 
-After granting access, quit and reopen NoCaps once (permissions granted before upgrading to macOS 27.3 carry over automatically). Use the menu bar icon to pause, enable **Launch at Login**, or quit (restoring Caps Lock; reopening after a crash also restores it).
+After granting access, quit and reopen NoCaps once (permissions granted before upgrading to macOS 27.3 carry over automatically). Holding Caps Lock also supports Control+Click, Drag, and Scroll. Use the menu bar icon to view status, pause, enable **Launch at Login**, or quit (restoring Caps Lock cleanly on quit, termination signals, lock, or Secure Input; reopening after a crash also restores it).
 
 ## Windows
 
 Download [NoCaps.exe](https://github.com/phucisstupid/nocaps/releases/latest/download/NoCaps.exe) (or extract `NoCaps.exe` from [NoCaps-Windows-x64.zip](https://github.com/phucisstupid/nocaps/releases/latest/download/NoCaps-Windows-x64.zip)) to a permanent folder before enabling **Launch at Login**, turn Caps Lock off, and run it — no installer or runtime required (unsigned).
 
-Right-click the tray icon to pause, enable **Launch at Login**, or quit. NoCaps uses a user-mode keyboard hook without modifying system scancode mappings, pauses if Caps Lock is toggled on or on lock/sleep/secure desktops, and cannot remap elevated apps, UAC, or raw-input games. After a crash, tap and release Left Control before reopening NoCaps if Control stays held.
+Click or right-click the tray icon to view status, pause, enable **Launch at Login**, or quit. NoCaps uses a user-mode keyboard hook without modifying system scancode mappings, pauses if Caps Lock is toggled on or on lock/sleep/secure desktops, and cannot remap elevated apps, UAC, or raw-input games. After a crash, tap and release Left Control before reopening NoCaps if Control stays held.
 
 ## Build
 
