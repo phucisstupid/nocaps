@@ -25,6 +25,7 @@ try {
             [System.Text.Encoding]::ASCII
         )
     }
+    & (Join-Path $PSScriptRoot 'verify-windows.ps1')
     Write-Output "Built $(Join-Path $repoRoot $archive)"
 } finally {
     Pop-Location

@@ -47,6 +47,23 @@
   <link rel="stylesheet" href="./styles.css">
   <noscript>
     <style>
+      .theme-toggle,
+      .copy-btn,
+      .sim-presets,
+      .sim-log-section,
+      .sim-hint {
+        display: none;
+      }
+
+      .command-bar {
+        padding-inline-end: 0.9rem;
+      }
+
+      .simulator .keycap {
+        pointer-events: none;
+        cursor: default;
+      }
+
       .os-tabs {
         position: relative;
       }
@@ -360,6 +377,14 @@
             <p id="sim-instructions" class="sim-hint">
               Tap or hold Caps Lock with your pointer, or focus it, hold <kbd>Space</kbd> / <kbd>Enter</kbd>, and tap <kbd>C</kbd>, <kbd>W</kbd>, <kbd>A</kbd>, <kbd>E</kbd>, or <kbd>[</kbd>.
             </p>
+
+            <noscript>
+              <p class="sim-noscript-note">
+                JavaScript enables the live interactive keycap playground. See
+                <a href="#how-it-works">How it works</a> below for the exact 180&nbsp;ms tap, hold,
+                and instant-chord rules.
+              </p>
+            </noscript>
           </div>
         </div>
       </div>

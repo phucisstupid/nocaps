@@ -398,8 +398,14 @@ class HTMLChecker(html.parser.HTMLParser):
         self.in_style = False
         self.noscript_depth = 0
         self.styles = []
+        self.regular_styles = []
         self.head_noscript_styles = []
         self.noscript_nav_fragments = []
+        self.classes_seen = set()
+        self.sim_div_depth = 0
+        self.sim_noscript_note_tag = None
+        self.has_sim_noscript_note = False
+        self.sim_noscript_note_text = []
         self.svg_depth = 0
         self.current_svg = None
         self.inline_svgs = []
@@ -414,6 +420,16 @@ class HTMLChecker(html.parser.HTMLParser):
         elif tag == "style":
             self.in_style = True
         d = dict(attrs)
+        classes = (d.get("class") or "").split()
+        self.classes_seen.update(classes)
+        if tag == "div":
+            if self.sim_div_depth > 0:
+                self.sim_div_depth += 1
+            elif "simulator" in classes:
+                self.sim_div_depth = 1
+        if self.sim_div_depth > 0 and self.noscript_depth > 0 and "sim-noscript-note" in classes:
+            self.has_sim_noscript_note = True
+            self.sim_noscript_note_tag = tag
         for k, val in attrs:
             self.attrs_seen.add(k)
             if val is not None:
@@ -461,15 +477,23 @@ class HTMLChecker(html.parser.HTMLParser):
             self.noscript_depth -= 1
         elif tag == "style":
             self.in_style = False
+        elif tag == "div" and self.sim_div_depth > 0:
+            self.sim_div_depth -= 1
         elif tag == "svg" and self.svg_depth > 0:
             self.svg_depth -= 1
             if self.svg_depth == 0 and self.current_svg is not None:
                 self.inline_svgs.append(self.current_svg)
                 self.current_svg = None
+        if self.sim_noscript_note_tag is not None and tag == self.sim_noscript_note_tag:
+            self.sim_noscript_note_tag = None
 
     def handle_data(self, data):
+        if self.sim_noscript_note_tag is not None:
+            self.sim_noscript_note_text.append(data)
         if self.in_style:
             self.styles.append(data)
+            if self.noscript_depth == 0:
+                self.regular_styles.append(data)
             if self.in_head and self.noscript_depth > 0:
                 self.head_noscript_styles.append(data)
             if self.svg_depth > 0 and self.current_svg is not None:
@@ -576,11 +600,21 @@ def parse_css_declarations(body):
             decls[prop] = val
     return decls
 
-def check_no_js_os_panel_fallback(label, css_text):
+SCRIPTING_NONE_RE = re.compile(r"^@media\s*\(\s*scripting\s*:\s*none\s*\)$", re.IGNORECASE)
+
+def check_no_js_index_fallback(label, css_text):
     panel_hidden_decls = {}
     panels_decls = {}
     tablist_decls = {}
     noscript_nav_decls = {}
+    hidden_control_decls = {
+        ".theme-toggle": {},
+        ".copy-btn": {},
+        ".sim-presets": {},
+        ".sim-log-section": {},
+        ".sim-hint": {},
+    }
+    keycap_decls = {}
     for prelude, body in parse_css_blocks(css_text):
         if not prelude or prelude.startswith("@"):
             continue
@@ -595,6 +629,11 @@ def check_no_js_os_panel_fallback(label, css_text):
                 tablist_decls.update(decls)
             if sel == ".os-noscript-nav" or sel.endswith(" .os-noscript-nav") or sel.endswith(">.os-noscript-nav"):
                 noscript_nav_decls.update(decls)
+            for ctrl in hidden_control_decls:
+                if sel == ctrl or sel.endswith(f" {ctrl}") or sel.endswith(f">{ctrl}"):
+                    hidden_control_decls[ctrl].update(decls)
+            if sel == ".keycap" or sel.endswith(" .keycap") or sel.endswith(">.keycap"):
+                keycap_decls.update(decls)
     assert panel_hidden_decls.get("display") == "block", (
         f"{label}: .os-panel[hidden] must set display: block (got {panel_hidden_decls!r})"
     )
@@ -615,6 +654,36 @@ def check_no_js_os_panel_fallback(label, css_text):
     )
     assert noscript_nav_decls.get("display") in ("flex", "grid", "block"), (
         f"{label}: .os-noscript-nav must reveal jump links in no-JS mode (got {noscript_nav_decls!r})"
+    )
+    for ctrl, decls in hidden_control_decls.items():
+        assert decls.get("display") == "none", (
+            f"{label}: {ctrl} must be hidden with display: none in no-JS mode (got {decls!r})"
+        )
+    assert keycap_decls.get("pointer-events") == "none", (
+        f"{label}: .keycap must set pointer-events: none in no-JS mode (got {keycap_decls!r})"
+    )
+    assert keycap_decls.get("cursor") == "default", (
+        f"{label}: .keycap must set cursor: default in no-JS mode (got {keycap_decls!r})"
+    )
+
+def check_no_js_404_fallback(label, css_text):
+    esc_hint_decls = {}
+    fallback_noscript_decls = {}
+    for prelude, body in parse_css_blocks(css_text):
+        if not prelude or prelude.startswith("@"):
+            continue
+        decls = parse_css_declarations(body)
+        selectors = [s.strip() for s in prelude.split(",") if s.strip()]
+        for sel in selectors:
+            if sel == ".esc-hint" or sel.endswith(" .esc-hint") or sel.endswith(">.esc-hint"):
+                esc_hint_decls.update(decls)
+            if sel == ".fallback-noscript" or sel.endswith(" .fallback-noscript") or sel.endswith(">.fallback-noscript"):
+                fallback_noscript_decls.update(decls)
+    assert esc_hint_decls.get("display") == "none", (
+        f"{label}: .esc-hint must be hidden with display: none in no-JS mode (got {esc_hint_decls!r})"
+    )
+    assert fallback_noscript_decls.get("display") in ("inline", "inline-block", "block"), (
+        f"{label}: .fallback-noscript must be revealed in no-JS mode (got {fallback_noscript_decls!r})"
     )
 
 for page, content in (("index.html", index_html), ("404.html", not_found_html)):
@@ -660,13 +729,44 @@ for page, content in (("index.html", index_html), ("404.html", not_found_html)):
         head_noscript_css = "\n".join(checker.head_noscript_styles)
         check_css_braces("docs/index.html <noscript><style>", head_noscript_css)
         check_css_theme_selectors("docs/index.html <noscript><style>", head_noscript_css)
-        check_no_js_os_panel_fallback("docs/index.html <noscript><style>", head_noscript_css)
+        check_no_js_index_fallback("docs/index.html <noscript><style>", head_noscript_css)
+        assert checker.has_sim_noscript_note, "docs/index.html: missing <noscript> .sim-noscript-note notice inside .simulator"
+        sim_note_text = " ".join("".join(checker.sim_noscript_note_text).split())
+        assert "JavaScript" in sim_note_text and "180" in sim_note_text, (
+            f"docs/index.html: .sim-noscript-note should explain JavaScript playground and 180 ms rules (got {sim_note_text!r})"
+        )
         for required_noscript_target in ("panel-macos", "panel-windows"):
             assert required_noscript_target in checker.noscript_nav_fragments, (
                 f"docs/index.html: missing .os-noscript-link jump link to #{required_noscript_target}"
             )
     if page == "404.html":
         assert checker.inline_svgs, "docs/404.html: expected inline <svg> block"
+        for required_404_class in ("esc-hint", "fallback-noscript"):
+            assert required_404_class in checker.classes_seen, (
+                f"docs/404.html: missing expected .{required_404_class} element"
+            )
+        assert checker.head_noscript_styles, "docs/404.html: missing <noscript><style> fallback in <head>"
+        head_noscript_404_css = "\n".join(checker.head_noscript_styles)
+        check_css_braces("docs/404.html <noscript><style>", head_noscript_404_css)
+        check_css_theme_selectors("docs/404.html <noscript><style>", head_noscript_404_css)
+        check_no_js_404_fallback("docs/404.html <noscript><style>", head_noscript_404_css)
+        regular_404_blocks = parse_css_blocks("\n".join(checker.regular_styles))
+        base_404_noscript_decls = {}
+        for prelude, body in regular_404_blocks:
+            if not prelude or prelude.startswith("@"):
+                continue
+            if any(s.strip() == ".fallback-noscript" for s in prelude.split(",")):
+                base_404_noscript_decls.update(parse_css_declarations(body))
+        assert base_404_noscript_decls.get("display") == "none", (
+            f"docs/404.html: .fallback-noscript must default to display: none when JS is enabled (got {base_404_noscript_decls!r})"
+        )
+        scripting_none_404_blocks = [
+            body for prelude, body in regular_404_blocks if SCRIPTING_NONE_RE.fullmatch(prelude)
+        ]
+        assert scripting_none_404_blocks, "docs/404.html: missing @media (scripting: none) fallback"
+        check_no_js_404_fallback(
+            "docs/404.html @media (scripting: none)", "\n".join(scripting_none_404_blocks)
+        )
     for idx, svg in enumerate(checker.inline_svgs, 1):
         for ref in svg["refs"]:
             assert ref and ref in svg["ids"], f"docs/{page} inline <svg> #{idx}: unresolved SVG reference #{ref}"
@@ -696,10 +796,9 @@ for prelude, body in top_level_css_blocks:
 assert base_noscript_nav_decls.get("display") == "none", (
     f"docs/styles.css: .os-noscript-nav must default to display: none when JS is enabled (got {base_noscript_nav_decls!r})"
 )
-scripting_none_re = re.compile(r"^@media\s*\(\s*scripting\s*:\s*none\s*\)$", re.IGNORECASE)
-scripting_none_blocks = [body for prelude, body in top_level_css_blocks if scripting_none_re.fullmatch(prelude)]
+scripting_none_blocks = [body for prelude, body in top_level_css_blocks if SCRIPTING_NONE_RE.fullmatch(prelude)]
 assert scripting_none_blocks, "docs/styles.css: missing @media (scripting: none) fallback"
-check_no_js_os_panel_fallback("docs/styles.css @media (scripting: none)", "\n".join(scripting_none_blocks))
+check_no_js_index_fallback("docs/styles.css @media (scripting: none)", "\n".join(scripting_none_blocks))
 for rel in CSS_URL_RE.findall(styles_css):
     assert (docs / rel).is_file(), f"docs/styles.css: missing local asset docs/{rel}"
 PY
@@ -1801,11 +1900,17 @@ await withEnv({ readyState: "loading" }, async ({ win, doc, setNow, advance, flu
   els.capslockBtn.dispatchEvent(new MockEvent("click", { bubbles: true }));
   assert.equal(els.logEl.children.length, 1);
 
-  // (b) Hold >= 180 ms -> Control.
+  // (b) Hold >= 180 ms -> Control (including sub-threshold 179.6 ms floor check).
   advance(200);
   els.capslockBtn.dispatchEvent(
     new MockEvent("pointerdown", { bubbles: true, pointerId: 2, pointerType: "mouse", button: 0 }),
   );
+  setNow(1000 + 75 + 200 + 179.6);
+  flushRaf();
+  assert.equal(els.simulator.dataset.state, "pending");
+  assert.equal(els.timerEl.textContent, "179 ms");
+  assert.equal(els.progressEl.getAttribute("aria-valuenow"), "179");
+  setNow(1000 + 75 + 200);
   advance(180);
   assert.equal(els.simulator.dataset.state, "control");
   assert.equal(els.stateEl.textContent, "Control held");
@@ -1882,6 +1987,90 @@ await withEnv({ readyState: "loading" }, async ({ win, doc, setNow, advance, flu
   advance(500);
   assert.equal(els.logEl.children.length, 1);
   assert.equal(els.simulator.dataset.state, "escape");
+
+  // (d2) Animated Hold >=180 ms preset demo stays synced across 179.6 ms -> 180 ms / 185 ms rAF before timeout.
+  els.clearBtn.dispatchEvent(new MockEvent("click", { bubbles: true }));
+  setNow(60000);
+  els.demoButtons.get("hold").dispatchEvent(new MockEvent("click", { bubbles: true }));
+  assert.equal(els.demoButtons.get("hold").dataset.running, "true");
+  assert.equal(els.simulator.dataset.state, "pending");
+  assert.equal(els.timerEl.textContent, "0 ms");
+  assert.equal(els.progressEl.getAttribute("aria-valuenow"), "0");
+
+  // Sub-threshold rAF at 179.6 ms must floor to 179 ms and never show aria-valuenow="180" while pending.
+  setNow(60179.6);
+  flushRaf();
+  assert.equal(els.simulator.dataset.state, "pending");
+  assert.equal(els.stateEl.textContent, "Pending");
+  assert.equal(els.outputEl.textContent, "Pending…");
+  assert.equal(els.timerEl.textContent, "179 ms");
+  assert.equal(els.progressEl.getAttribute("aria-valuenow"), "179");
+
+  // rAF crossing 180 ms BEFORE the 180 ms timeout fires promotes cleanly in-frame.
+  setNow(60180);
+  flushRaf();
+  assert.equal(els.simulator.dataset.state, "control");
+  assert.equal(els.stateEl.textContent, "Control held");
+  assert.equal(els.outputEl.textContent, "⌃ Control");
+  assert.equal(els.timerEl.textContent, "180 ms");
+  assert.equal(els.progressEl.getAttribute("aria-valuenow"), "180");
+  assert.equal(els.logEl.children.length, 0);
+
+  // Subsequent rAF at 185 ms (still before clamped 180 ms timeout) stays in control state.
+  setNow(60185);
+  flushRaf();
+  assert.equal(els.simulator.dataset.state, "control");
+  assert.equal(els.stateEl.textContent, "Control held");
+  assert.equal(els.outputEl.textContent, "⌃ Control");
+  assert.equal(els.timerEl.textContent, "185 ms");
+  assert.equal(els.progressEl.getAttribute("aria-valuenow"), "180");
+  assert.equal(els.logEl.children.length, 0);
+
+  // Delayed 180 ms promotion timeout fires idempotently (no double-promotion, no timer regression).
+  advance(0);
+  assert.equal(els.simulator.dataset.state, "control");
+  assert.equal(els.stateEl.textContent, "Control held");
+  assert.equal(els.outputEl.textContent, "⌃ Control");
+  assert.equal(els.timerEl.textContent, "185 ms");
+  assert.equal(els.progressEl.getAttribute("aria-valuenow"), "180");
+  assert.equal(els.logEl.children.length, 0);
+
+  // Release timeout at 320 ms emits a single clean Control log entry.
+  advance(135);
+  assert.equal(els.demoButtons.get("hold").dataset.running, undefined);
+  assert.equal(els.capslockBtn.getAttribute("aria-pressed"), "false");
+  assert.equal(els.simulator.dataset.state, "control");
+  assert.equal(els.stateEl.textContent, "Held Control");
+  assert.equal(els.outputEl.textContent, "⌃ Control");
+  assert.equal(els.timerEl.textContent, "320 ms");
+  assert.equal(els.progressEl.getAttribute("aria-valuenow"), "180");
+  assert.equal(els.logEl.children.length, 1);
+  assert.equal(els.logEl.children[0].dataset.simKind, "control");
+  assert.match(els.logEl.children[0].textContent, /⌃ Control.*held 320 ms/);
+
+  // Direct jump from 179.6 ms to 185 ms before 180 ms timeout also promotes cleanly once.
+  els.clearBtn.dispatchEvent(new MockEvent("click", { bubbles: true }));
+  setNow(70000);
+  els.demoButtons.get("hold").dispatchEvent(new MockEvent("click", { bubbles: true }));
+  setNow(70179.6);
+  flushRaf();
+  assert.equal(els.simulator.dataset.state, "pending");
+  assert.equal(els.timerEl.textContent, "179 ms");
+  assert.equal(els.progressEl.getAttribute("aria-valuenow"), "179");
+  setNow(70185);
+  flushRaf();
+  assert.equal(els.simulator.dataset.state, "control");
+  assert.equal(els.stateEl.textContent, "Control held");
+  assert.equal(els.outputEl.textContent, "⌃ Control");
+  assert.equal(els.timerEl.textContent, "185 ms");
+  assert.equal(els.progressEl.getAttribute("aria-valuenow"), "180");
+  advance(135);
+  assert.equal(els.demoButtons.get("hold").dataset.running, undefined);
+  assert.equal(els.simulator.dataset.state, "control");
+  assert.equal(els.stateEl.textContent, "Held Control");
+  assert.equal(els.timerEl.textContent, "320 ms");
+  assert.equal(els.logEl.children.length, 1);
+  assert.match(els.logEl.children[0].textContent, /⌃ Control.*held 320 ms/);
 
   // (e) Bare Shift and Shift+Tab inside .simulator MUST NOT trigger a Caps Lock press.
   els.clearBtn.dispatchEvent(new MockEvent("click", { bubbles: true }));

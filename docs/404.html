@@ -221,6 +221,10 @@
       text-underline-offset: 3px;
     }
 
+    .fallback-noscript {
+      display: none;
+    }
+
     kbd {
       display: inline-block;
       padding: 1px 6px;
@@ -237,7 +241,28 @@
         transition: none;
       }
     }
+
+    @media (scripting: none) {
+      .esc-hint {
+        display: none;
+      }
+
+      .fallback-noscript {
+        display: inline;
+      }
+    }
   </style>
+  <noscript>
+    <style>
+      .esc-hint {
+        display: none;
+      }
+
+      .fallback-noscript {
+        display: inline;
+      }
+    </style>
+  </noscript>
 </head>
 <body>
   <main>
@@ -347,7 +372,8 @@
     </div>
 
     <p class="fallback">
-      Tap <kbd>⎋ Esc</kbd> or open the <a data-home-link href="/nocaps/">site home</a>.
+      <span class="esc-hint">Tap <kbd>⎋ Esc</kbd> or open the <a data-home-link href="/nocaps/">site home</a>.</span>
+      <span class="fallback-noscript"><a data-home-link href="/nocaps/">Return to NoCaps</a>.</span>
     </p>
   </main>
 

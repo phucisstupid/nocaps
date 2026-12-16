@@ -835,9 +835,10 @@ function initSimulator() {
       setTimer(elapsed);
       promoteFromHoldTimer();
     } else if (behavior.isPending) {
-      // Floor sub-threshold timing so the readout never shows 180 ms before promotion.
-      setTimer(Math.floor(elapsed));
-      setProgress(elapsed / HOLD_DELAY_MS);
+      // Floor sub-threshold timing so neither readout nor progressbar shows 180 ms before promotion.
+      const displayMs = Math.min(HOLD_DELAY_MS - 1, Math.floor(elapsed));
+      setTimer(displayMs);
+      setProgress(displayMs / HOLD_DELAY_MS);
     } else {
       setTimer(elapsed);
       setProgress(1);
@@ -1059,6 +1060,18 @@ function initSimulator() {
     demoTimers.push(id);
   }
 
+  function promoteDemoToControl(runId) {
+    if (runId !== activeDemoRunId || !behavior.isPending) return false;
+    if (behavior.promote() !== 'controlDown') return false;
+    setProgress(1);
+    setReadout({
+      state: 'control',
+      stateText: 'Control held',
+      outputText: '⌃ Control',
+    });
+    return true;
+  }
+
   function startDemoAnimation(runId, startPerfMs, durationMs, { freezeAtControl = false } = {}) {
     function step() {
       if (runId !== activeDemoRunId) {
@@ -1066,11 +1079,21 @@ function initSimulator() {
         return;
       }
       const elapsed = Math.min(durationMs, Math.max(0, performance.now() - startPerfMs));
-      setTimer(elapsed);
-      if (freezeAtControl && !behavior.isPending) {
+      if (freezeAtControl && behavior.isPending && elapsed >= HOLD_DELAY_MS) {
+        setTimer(elapsed);
+        promoteDemoToControl(runId);
+      } else if (freezeAtControl && behavior.isPending) {
+        // Mirror tickElapsed(): floor sub-threshold display so pending never reads 180 ms.
+        const displayMs = Math.min(HOLD_DELAY_MS - 1, Math.floor(elapsed));
+        setTimer(displayMs);
+        setProgress(displayMs / HOLD_DELAY_MS);
+      } else if (freezeAtControl) {
+        setTimer(elapsed);
         setProgress(1);
       } else {
-        setProgress(elapsed / HOLD_DELAY_MS);
+        const displayMs = Math.min(HOLD_DELAY_MS - 1, Math.floor(elapsed));
+        setTimer(displayMs);
+        setProgress(displayMs / HOLD_DELAY_MS);
       }
       if (elapsed < durationMs) {
         demoRafId = window.requestAnimationFrame(step);
@@ -1182,6 +1205,7 @@ function initSimulator() {
         return;
       }
 
+      const holdStartMs = performance.now();
       behavior.press(0);
       setCapslockPressed(true);
       setTimer(0);
@@ -1191,16 +1215,12 @@ function initSimulator() {
         stateText: 'Pending',
         outputText: 'Pending…',
       });
-      startDemoAnimation(runId, performance.now(), holdMs, { freezeAtControl: true });
+      startDemoAnimation(runId, holdStartMs, holdMs, { freezeAtControl: true });
 
       scheduleDemoStep(runId, HOLD_DELAY_MS, () => {
-        if (behavior.promote() === 'controlDown') {
-          setProgress(1);
-          setReadout({
-            state: 'control',
-            stateText: 'Control held',
-            outputText: '⌃ Control',
-          });
+        if (promoteDemoToControl(runId)) {
+          const elapsed = Math.min(holdMs, Math.max(HOLD_DELAY_MS, performance.now() - holdStartMs));
+          setTimer(elapsed);
         }
       });
 

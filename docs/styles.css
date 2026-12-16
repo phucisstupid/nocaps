@@ -1436,6 +1436,18 @@ kbd {
   color: var(--text-muted);
 }
 
+.sim-noscript-note {
+  margin: 0;
+  padding: 0.72rem 0.9rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  border-inline-start: 3px solid var(--accent);
+  background: var(--surface-well);
+  font-size: 0.84rem;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
 /* Container-responsive playground layout */
 @container simulator (max-width: 505px) {
   .sim-key-row {
@@ -1800,9 +1812,26 @@ kbd {
   color: var(--accent);
 }
 
-/* Progressive no-JS fallback: keep #install-macos/#install-windows anchors scrollable
-   while collapsing JS-only tab buttons and stacking both platform panels visibly. */
+/* Progressive no-JS fallback: hide JS-only utility/playground controls, keep
+   #install-macos/#install-windows anchors scrollable, and stack both platform panels visibly. */
 @media (scripting: none) {
+  .theme-toggle,
+  .copy-btn,
+  .sim-presets,
+  .sim-log-section,
+  .sim-hint {
+    display: none;
+  }
+
+  .command-bar {
+    padding-inline-end: 0.9rem;
+  }
+
+  .simulator .keycap {
+    pointer-events: none;
+    cursor: default;
+  }
+
   .os-tabs {
     position: relative;
   }
@@ -2351,6 +2380,7 @@ kbd {
   .faq-item,
   .command-bar,
   .callout,
+  .sim-noscript-note,
   .sim-progress-track {
     border: 1px solid ButtonBorder;
     box-shadow: none;

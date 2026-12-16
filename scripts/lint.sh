@@ -30,6 +30,33 @@ for path in sys.argv[1:]:
 ' "${py_scripts[@]}"
 fi
 
+ps_scripts=(scripts/*.ps1)
+if ((${#ps_scripts[@]} > 0)); then
+    if command -v pwsh >/dev/null 2>&1; then
+        pwsh -NoLogo -NoProfile -NonInteractive -Command '
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+$psScripts = @(Get-ChildItem -Path "scripts" -Filter "*.ps1" -File | Sort-Object Name)
+if ($psScripts.Count -eq 0) {
+    throw "No PowerShell scripts found under scripts/."
+}
+foreach ($script in $psScripts) {
+    $tokens = $null
+    $errors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$errors)
+    if ($null -ne $errors -and $errors.Count -gt 0) {
+        foreach ($err in $errors) {
+            [Console]::Error.WriteLine("$($script.Name):$($err.Extent.StartLineNumber):$($err.Extent.StartColumnNumber): $($err.Message)")
+        }
+        exit 1
+    }
+}
+'
+    else
+        echo "Note: pwsh not found; skipping PowerShell AST syntax checks (enforced in .github/workflows/windows.yml)." >&2
+    fi
+fi
+
 plutil -lint Info.plist
 
 bash scripts/lint-site.sh
