@@ -14,8 +14,12 @@
 namespace {
 std::vector<std::vector<INPUT>> capturedInputs;
 UINT acceptedCount = std::numeric_limits<UINT>::max();
+bool allowSafetyTimer = true;
 bool holdTimerRunning = false;
 int holdTimerKills = 0, safetyTimerSets = 0, safetyTimerKills = 0;
+UINT lastSafetyInterval = 0;
+ULONG lastSafetyTolerance = 0;
+int workingSetTrims = 0;
 std::vector<UINT> postedMessages;
 ULONGLONG fakeTicks = 1000;
 int openDesktopCalls = 0, closeDesktopCalls = 0, threadDesktopQueries = 0;
@@ -37,9 +41,23 @@ UINT WINAPI mockSendInput(UINT count, LPINPUT inputs, int size) {
     return count < acceptedCount ? count : acceptedCount;
 }
 UINT_PTR WINAPI mockSetTimer(HWND, UINT_PTR id, UINT, TIMERPROC) {
-    if (id == holdTimer) holdTimerRunning = true;
-    if (id == safetyTimer) ++safetyTimerSets;
+    assert(id == holdTimer);
+    holdTimerRunning = true;
     return id;
+}
+UINT_PTR WINAPI mockSetCoalescableTimer(HWND, UINT_PTR id, UINT interval, TIMERPROC, ULONG tolerance) {
+    assert(id == safetyTimer);
+    if (!allowSafetyTimer) return 0;
+    ++safetyTimerSets;
+    lastSafetyInterval = interval;
+    lastSafetyTolerance = tolerance;
+    return id;
+}
+BOOL WINAPI mockSetProcessWorkingSetSizeEx(HANDLE process, SIZE_T minSize, SIZE_T maxSize, DWORD flags) {
+    assert(process == GetCurrentProcess());
+    assert(minSize == static_cast<SIZE_T>(-1) && maxSize == static_cast<SIZE_T>(-1) && flags == 0);
+    ++workingSetTrims;
+    return TRUE;
 }
 BOOL WINAPI mockKillTimer(HWND, UINT_PTR id) {
     if (id == holdTimer) { holdTimerRunning = false; ++holdTimerKills; }
@@ -79,6 +97,7 @@ void resetCheck() {
     control = ControlState{};
     acceptingInput = enabled = sessionActive = true;
     sleeping = capsDown = escapeReleasePending = safetyTimerRunning = false;
+    safetyTimerInterval = 0;
     lastError = nullptr;
     lastTrayStatus = L"Active";
     desktopHook = fakeDesktopHook();
@@ -86,8 +105,12 @@ void resetCheck() {
     threadDesktopNameBytes = 0;
     capturedInputs.clear();
     acceptedCount = std::numeric_limits<UINT>::max();
+    allowSafetyTimer = true;
     holdTimerRunning = false;
     holdTimerKills = safetyTimerSets = safetyTimerKills = 0;
+    lastSafetyInterval = 0;
+    lastSafetyTolerance = 0;
+    workingSetTrims = 0;
     postedMessages.clear();
     fakeTicks = 1000;
     openDesktopCalls = closeDesktopCalls = threadDesktopQueries = 0;
@@ -112,6 +135,7 @@ void expectKey(const INPUT& input, WORD key, bool up) {
 int main() {
     sendInput = mockSendInput;
     setTimer = mockSetTimer;
+    setCoalescableTimer = mockSetCoalescableTimer;
     killTimer = mockKillTimer;
     postMessage = mockPostMessage;
     tickCount = mockTickCount;
@@ -124,17 +148,39 @@ int main() {
     unhookWindowsHookEx = mockUnhook;
     getAsyncKeyState = mockKeyState;
     callNextHookEx = mockNextHook;
+    setProcessWorkingSetSizeEx = mockSetProcessWorkingSetSizeEx;
 
-    // 1. Desktop cache, secure-desktop rejection, and safety timer conditions.
+    // 1. Desktop cache, secure-desktop rejection, and dual-rate coalescable safety timer.
     resetCheck();
-    assert(!needsSafetyTimer() && inputDesktopIsActive() && inputDesktopIsActive());
+    assert(!needsSafetyTimer() && safetyTimerIntervalNeeded() == 0);
+    assert(inputDesktopIsActive() && inputDesktopIsActive());
     assert(openDesktopCalls == 2 && closeDesktopCalls == 2 && threadDesktopQueries == 1);
     fakeInputDesktop = L"Winlogon";
     assert(!inputDesktopIsActive());
     openDesktopSucceeds = false;
     assert(!inputDesktopIsActive() && closeDesktopCalls == 3);
 
-    // 2. Fast-path ordinary keystrokes skip desktop checks; injected/marker Caps ignored.
+    resetCheck();
+    desktopHook = nullptr;
+    assert(needsSafetyTimer() && safetyTimerIntervalNeeded() == slowSafetyInterval);
+    desktopHook = fakeDesktopHook();
+    acceptingInput = false;
+    assert(safetyTimerIntervalNeeded() == fastSafetyInterval);
+    acceptingInput = true;
+    lastTrayStatus = nullptr;
+    assert(safetyTimerIntervalNeeded() == slowSafetyInterval);
+    lastTrayStatus = L"Active";
+    assert(startSafetyTimer(slowSafetyInterval) && safetyTimerInterval == slowSafetyInterval);
+    assert(lastSafetyInterval == slowSafetyInterval && lastSafetyTolerance == slowSafetyTolerance);
+    allowSafetyTimer = false;
+    assert(!startSafetyTimer(fastSafetyInterval));
+    allowSafetyTimer = true;
+    assert(startSafetyTimer(fastSafetyInterval) && safetyTimerInterval == fastSafetyInterval);
+    assert(lastSafetyTolerance == fastSafetyTolerance);
+    allowSafetyTimer = false;
+    assert(startSafetyTimer(slowSafetyInterval) && safetyTimerInterval == fastSafetyInterval);
+
+    // 2. Tighter hook fast path: ordinary keys, rolling key-ups while pending, and chorded keys while holding Control.
     resetCheck();
     auto keyA = makeKey('A', 0x1E);
     assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&keyA)) == 0);
@@ -142,9 +188,25 @@ int main() {
     assert(!interceptKey(makeKey(VK_CAPITAL, 0x3A, LLKHF_INJECTED), true));
     assert(!interceptKey(makeKey(VK_CAPITAL, 0x3A, 0, marker), true));
 
-    // 3. Caps tap, fast chord batch replay, and safetyTimer stop on release.
-    resetCheck();
     auto caps = makeKey(VK_CAPITAL, 0x3A);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(behavior.isPending() && openDesktopCalls == 1);
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&keyA)) == 0);
+    assert(keyboardHook(HC_ACTION, WM_SYSKEYUP, reinterpret_cast<LPARAM>(&keyA)) == 0);
+    assert(behavior.isPending() && openDesktopCalls == 1 && nextHookCalls == 3);
+    auto keyJ = makeKey('J', 0x24);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&keyJ)) == 1);
+    assert(behavior.isHoldingControl() && openDesktopCalls == 2);
+    auto keyK = makeKey('K', 0x25);
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&keyJ)) == 0);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&keyK)) == 0);
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&keyK)) == 0);
+    assert(openDesktopCalls == 2 && nextHookCalls == 6);
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(!behavior.isPressed() && !control.syntheticLeftDown && openDesktopCalls == 3);
+
+    // 3. Caps tap, fast chord batch replay, and safetyTimer stop/relaxation on release & cancelPress.
+    resetCheck();
     assert(interceptKey(caps, true) && safetyTimerRunning && holdTimerRunning);
     fakeTicks = 1050;
     assert(interceptKey(caps, false) && !safetyTimerRunning && !holdTimerRunning);
@@ -165,7 +227,33 @@ int main() {
     assert(capturedInputs.size() == 2 && capturedInputs[1].size() == 1);
     expectKey(capturedInputs[1][0], VK_LCONTROL, true);
 
-    // 4. Partial SendInput failure pauses safely and keeps retry state until release succeeds.
+    // Missing desktopHook relaxes fast -> slow after Caps tap or WM_DEVICECHANGE cancelPress.
+    resetCheck();
+    desktopHook = nullptr;
+    assert(interceptKey(caps, true) && safetyTimerInterval == fastSafetyInterval);
+    fakeTicks = 1020;
+    assert(interceptKey(caps, false) && safetyTimerRunning && safetyTimerInterval == slowSafetyInterval);
+    assert(safetyTimerKills == 0 && lastSafetyTolerance == slowSafetyTolerance);
+
+    resetCheck();
+    desktopHook = nullptr;
+    assert(interceptKey(caps, true) && safetyTimerInterval == fastSafetyInterval);
+    assert(windowProcedure(nullptr, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0) == TRUE);
+    assert(!behavior.isPressed() && !holdTimerRunning && safetyTimerRunning);
+    assert(safetyTimerInterval == slowSafetyInterval && safetyTimerKills == 0);
+
+    // WM_QUERYENDSESSION while idle and refreshMessage round-trip never spuriously start safetyTimer.
+    resetCheck();
+    assert(windowProcedure(nullptr, WM_QUERYENDSESSION, 0, 0) == TRUE);
+    assert(!acceptingInput && !safetyTimerRunning && safetyTimerSets == 0 && safetyTimerKills == 0);
+
+    resetCheck();
+    hook = fakeKeyHook();
+    assert(windowProcedure(nullptr, refreshMessage, 0, 0) == 0);
+    assert(acceptingInput && hook == fakeKeyHook() && !safetyTimerRunning);
+    assert(safetyTimerSets == 0 && safetyTimerKills == 0 && workingSetTrims == 1);
+
+    // 4. Partial SendInput failure & failed cancelPress release keep fast retry state until release succeeds.
     resetCheck();
     assert(interceptKey(caps, true));
     acceptedCount = 1;
@@ -175,14 +263,55 @@ int main() {
     assert(capturedInputs.size() == 2 && capturedInputs[1].size() == 1);
     expectKey(capturedInputs[1][0], VK_ESCAPE, true);
 
-    // 5. Power/session no-op filtering and tray state transitions.
+    resetCheck();
+    behavior.press(6000);
+    assert(!sendAction(behavior.promote()));
+    acceptedCount = 0;
+    cancelPress();
+    assert(!acceptingInput && !behavior.isPressed() && control.syntheticLeftDown);
+    assert(safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
+    acceptedCount = 1;
+    assert(releaseKeys() && !control.syntheticLeftDown);
+
+    // 5. Power/session no-op filtering, working-set trim lifecycle, desktopSwitched filtering, and tray updates.
     resetCheck();
     hook = fakeKeyHook();
     assert(!handlePowerBroadcast(PBT_APMPOWERSTATUSCHANGE) && !handlePowerBroadcast(PBT_APMRESUMEAUTOMATIC));
-    assert(handlePowerBroadcast(PBT_APMSUSPEND) && hook == nullptr && hookUninstalls == 1);
-    assert(handlePowerBroadcast(PBT_APMRESUMEAUTOMATIC) && hook == fakeKeyHook() && hookInstalls == 1);
-    assert(!handleSessionChange(WTS_SESSION_UNLOCK) && handleSessionChange(WTS_SESSION_LOCK) && hook == nullptr);
-    assert(handleSessionChange(WTS_SESSION_UNLOCK) && hook == fakeKeyHook());
+    assert(handlePowerBroadcast(PBT_APMSUSPEND) && hook == nullptr && hookUninstalls == 1 && workingSetTrims == 1);
+    assert(handlePowerBroadcast(PBT_APMRESUMEAUTOMATIC) && hook == fakeKeyHook() && hookInstalls == 1
+           && workingSetTrims == 2);
+    assert(!handleSessionChange(WTS_SESSION_UNLOCK) && handleSessionChange(WTS_SESSION_LOCK) && hook == nullptr
+           && workingSetTrims == 3);
+    assert(handleSessionChange(WTS_SESSION_UNLOCK) && hook == fakeKeyHook() && workingSetTrims == 4);
+
+    resetCheck();
+    refresh();
+    assert(acceptingInput && !safetyTimerRunning && workingSetTrims == 1);
+    fakeInputDesktop = L"Winlogon";
+    refresh();
+    assert(!acceptingInput && safetyTimerRunning && safetyTimerInterval == fastSafetyInterval && workingSetTrims == 1);
+    fakeInputDesktop = L"Default";
+    refresh();
+    assert(acceptingInput && !safetyTimerRunning && workingSetTrims == 2);
+    behavior.press(1000);
+    refresh();
+    assert(safetyTimerRunning && workingSetTrims == 2);
+    behavior.reset();
+    enabled = false;
+    refresh();
+    assert(!acceptingInput && !safetyTimerRunning && workingSetTrims == 3);
+
+    postedMessages.clear();
+    desktopSwitched(nullptr, EVENT_SYSTEM_DESKTOPSWITCH, nullptr, 0, 0, 0, 0);
+    assert(postedMessages.empty());
+    control.syntheticLeftDown = true;
+    desktopSwitched(nullptr, EVENT_SYSTEM_DESKTOPSWITCH, nullptr, 0, 0, 0, 0);
+    assert(postedMessages.size() == 1 && postedMessages.back() == refreshMessage);
+    control.released();
+    enabled = true;
+    postedMessages.clear();
+    desktopSwitched(nullptr, EVENT_SYSTEM_DESKTOPSWITCH, nullptr, 0, 0, 0, 0);
+    assert(postedMessages.size() == 1 && postedMessages.back() == refreshMessage);
 
     resetCheck();
     lastTrayStatus = nullptr;
