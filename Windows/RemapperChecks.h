@@ -39,6 +39,7 @@ bool hookInstallSucceeds = true;
 int mouseHookInstalls = 0, mouseHookUninstalls = 0;
 bool mouseHookInstallSucceeds = true;
 bool inMouseHookCallback = false;
+bool inKeyboardHookCallback = false;
 int syncMouseUnhooksInCallback = 0;
 std::size_t capturedInputsAtNextHook = 0;
 SHORT fakeAsyncKeyStates[256]{};
@@ -252,7 +253,7 @@ BOOL WINAPI mockUnhook(HHOOK h) {
         return TRUE;
     }
     if (h == fakeMouseHook()) {
-        if (inMouseHookCallback) ++syncMouseUnhooksInCallback;
+        if (inMouseHookCallback || inKeyboardHookCallback) ++syncMouseUnhooksInCallback;
         ++mouseHookUninstalls;
         return TRUE;
     }
@@ -692,6 +693,7 @@ void resetCheck() {
     mouseHookInstalls = mouseHookUninstalls = 0;
     mouseHookInstallSucceeds = true;
     inMouseHookCallback = false;
+    inKeyboardHookCallback = false;
     syncMouseUnhooksInCallback = 0;
     capturedInputsAtNextHook = 0;
     std::memset(fakeAsyncKeyStates, 0, sizeof(fakeAsyncKeyStates));
@@ -830,6 +832,15 @@ LRESULT callMouseHook(int code, WPARAM msg, LPARAM data) {
     inMouseHookCallback = true;
     const LRESULT result = mouseHookProc(code, msg, data);
     inMouseHookCallback = false;
+    assert(syncMouseUnhooksInCallback == before);
+    return result;
+}
+
+LRESULT callKeyboardHook(int code, WPARAM msg, LPARAM data) {
+    const int before = syncMouseUnhooksInCallback;
+    inKeyboardHookCallback = true;
+    const LRESULT result = keyboardHook(code, msg, data);
+    inKeyboardHookCallback = false;
     assert(syncMouseUnhooksInCallback == before);
     return result;
 }
@@ -3858,7 +3869,8 @@ int main() {
         assert(openHandleBalance == 0);
     }
 
-    // Active pending press (chord key down or Caps Lock up) seeing elevated foreground cancels cleanly.
+    // Active pending press (chord key down or Caps Lock up) seeing elevated foreground cancels cleanly
+    // and disarms mouseHook off-callback (zero synchronous UnhookWindowsHookEx inside WH_KEYBOARD_LL).
     resetCheck();
     window = fakeWindow();
     fakeForegroundWindow = fakeForegroundHwnd();
@@ -3867,10 +3879,14 @@ int main() {
     assert(windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0 && mouseHook == fakeMouseHook());
     fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
     postedMessages.clear();
-    assert(!interceptKey(keyA, true));
-    assert(!acceptingInput && !behavior.isPressed() && !capsDown && !holdTimerRunning && mouseHook == nullptr);
-    assert(mouseHookUninstalls == 1 && capturedInputs.empty() && enabled && lastError == nullptr);
-    assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
+    assert(callKeyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&keyA)) == 0);
+    assert(!acceptingInput && !behavior.isPressed() && !capsDown && !holdTimerRunning);
+    assert(mouseHook == fakeMouseHook() && mouseHookUninstalls == 0 && syncMouseUnhooksInCallback == 0);
+    assert(capturedInputs.empty() && enabled && lastError == nullptr);
+    assert(postedMessages.size() == 2 && postedMessages[0] == refreshMessage
+           && postedMessages[1] == disarmMouseHookMessage);
+    assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
+    assert(mouseHook == nullptr && mouseHookUninstalls == 1);
 
     resetCheck();
     window = fakeWindow();
@@ -3880,10 +3896,14 @@ int main() {
     assert(windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0 && mouseHook == fakeMouseHook());
     fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
     postedMessages.clear();
-    assert(!interceptKey(caps, false));
-    assert(!acceptingInput && !behavior.isPressed() && !capsDown && !holdTimerRunning && mouseHook == nullptr);
-    assert(mouseHookUninstalls == 1 && capturedInputs.empty() && enabled && lastError == nullptr);
-    assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
+    assert(callKeyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 0);
+    assert(!acceptingInput && !behavior.isPressed() && !capsDown && !holdTimerRunning);
+    assert(mouseHook == fakeMouseHook() && mouseHookUninstalls == 0 && syncMouseUnhooksInCallback == 0);
+    assert(capturedInputs.empty() && enabled && lastError == nullptr);
+    assert(postedMessages.size() == 2 && postedMessages[0] == refreshMessage
+           && postedMessages[1] == disarmMouseHookMessage);
+    assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
+    assert(mouseHook == nullptr && mouseHookUninstalls == 1);
 
     // Holding Control when elevated foreground arrives and Caps Lock up reaches interceptTrackedKey before foregroundChanged:
     // refuses doomed VK_LCONTROL key-up while elevated, preserves control.syntheticLeftDown, and releases on normal focus.
@@ -4169,9 +4189,28 @@ int main() {
     // Stale disarmMouseHookMessage while a press is still pending & acceptingInput must NOT unhook the active mouseHook.
     assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
     assert(mouseHook == fakeMouseHook() && mouseHookUninstalls == 0);
-    // Releasing Caps Lock synchronously disarms mouseHook.
+    // Releasing Caps Lock disarms mouseHook asynchronously (zero sync UnhookWindowsHookEx in WH_KEYBOARD_LL).
+    postedMessages.clear();
     fakeTicks = 1120;
-    assert(interceptKey(caps, false) && mouseHook == nullptr && mouseHookUninstalls == 1);
+    assert(callKeyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(!behavior.isPressed() && mouseHook == fakeMouseHook() && mouseHookUninstalls == 0
+           && syncMouseUnhooksInCallback == 0);
+    assert(postedMessages.size() == 1 && postedMessages[0] == disarmMouseHookMessage);
+    // Rapid next press before disarmMouseHookMessage runs must NOT have its active mouseHook disarmed.
+    fakeTicks = 1130;
+    assert(callKeyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(behavior.isPending() && pendingGeneration == 3);
+    assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
+    assert(mouseHook == fakeMouseHook() && mouseHookUninstalls == 0);
+    // Releasing the second press posts disarmMouseHookMessage, which now unhooks cleanly off-callback.
+    postedMessages.clear();
+    fakeTicks = 1160;
+    assert(callKeyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(!behavior.isPressed() && mouseHook == fakeMouseHook() && mouseHookUninstalls == 0
+           && syncMouseUnhooksInCallback == 0);
+    assert(postedMessages.size() == 1 && postedMessages[0] == disarmMouseHookMessage);
+    assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
+    assert(mouseHook == nullptr && mouseHookUninstalls == 1 && mouseHookInstalls == mouseHookUninstalls);
 
     resetCheck();
     window = fakeWindow();
@@ -4339,20 +4378,71 @@ int main() {
     assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
     assert(mouseHook == nullptr && mouseHookUninstalls == 1 && mouseHookInstalls == mouseHookUninstalls);
 
-    // 13g. Synchronous mouseHook cleanup across holdTimer, keyboard chord, WM_DEVICECHANGE, stopHook(), and WM_DESTROY.
+    // 13g. Async off-callback mouseHook disarm across all WH_KEYBOARD_LL paths (zero sync UnhookWindowsHookEx in callback).
+    // Keyboard chord promotion:
+    resetCheck();
+    window = fakeWindow();
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
+    postedMessages.clear();
+    assert(callKeyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&keyJ)) == 1 && behavior.isHoldingControl());
+    assert(mouseHook == fakeMouseHook() && mouseHookInstalls == 1 && mouseHookUninstalls == 0
+           && syncMouseUnhooksInCallback == 0);
+    assert(postedMessages.size() == 1 && postedMessages[0] == disarmMouseHookMessage);
+    assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
+    assert(mouseHook == nullptr && mouseHookInstalls == 1 && mouseHookUninstalls == 1);
+
+    // Keyboard chord promotion failure (safetyTimer failure) still disarms mouseHook off-callback:
+    resetCheck();
+    window = fakeWindow();
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
+    allowSafetyTimer = false;
+    postedMessages.clear();
+    assert(callKeyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&keyJ)) == 0);
+    assert(!behavior.isPressed() && !enabled && !acceptingInput && lastError != nullptr);
+    assert(mouseHook == fakeMouseHook() && mouseHookUninstalls == 0 && syncMouseUnhooksInCallback == 0);
+    assert(postedMessages.size() == 2 && postedMessages[0] == refreshMessage
+           && postedMessages[1] == disarmMouseHookMessage);
+    assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
+    assert(mouseHook == nullptr && mouseHookInstalls == 1 && mouseHookUninstalls == 1);
+
+    // Desktop switch (Winlogon) inside WH_KEYBOARD_LL disarms mouseHook off-callback:
+    resetCheck();
+    window = fakeWindow();
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
+    fakeInputDesktop = L"Winlogon";
+    postedMessages.clear();
+    assert(callKeyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&keyJ)) == 0);
+    assert(!acceptingInput && !behavior.isPressed() && !capsDown && !holdTimerRunning);
+    assert(mouseHook == fakeMouseHook() && mouseHookUninstalls == 0 && syncMouseUnhooksInCallback == 0);
+    assert(postedMessages.size() == 2 && postedMessages[0] == refreshMessage
+           && postedMessages[1] == disarmMouseHookMessage);
+    assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
+    assert(mouseHook == nullptr && mouseHookInstalls == 1 && mouseHookUninstalls == 1);
+
+    // Caps Lock already ON while a stale mouseHook is still armed disarms mouseHook off-callback:
+    resetCheck();
+    window = fakeWindow();
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
+    fakeTicks = 1040;
+    assert(callKeyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(mouseHook == fakeMouseHook() && mouseHookUninstalls == 0);
+    fakeCapsKeyState = 1;
+    postedMessages.clear();
+    assert(callKeyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 0);
+    assert(!enabled && !acceptingInput && lastError != nullptr && wideStringsEqual(lastError, capsLockOnError));
+    assert(mouseHook == fakeMouseHook() && mouseHookUninstalls == 0 && syncMouseUnhooksInCallback == 0);
+    assert(postedMessages.size() == 2 && postedMessages[0] == refreshMessage
+           && postedMessages[1] == disarmMouseHookMessage);
+    assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
+    assert(mouseHook == nullptr && mouseHookInstalls == 1 && mouseHookUninstalls == 1);
+
+    // 13h. Synchronous off-callback mouseHook cleanup across holdTimer, WM_DEVICECHANGE, stopHook(), and WM_DESTROY.
     // holdTimer timeout:
     resetCheck();
     window = fakeWindow();
     assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
     assert(windowProcedure(fakeWindow(), WM_TIMER, holdTimer, 0) == 0);
     assert(behavior.isHoldingControl() && mouseHook == nullptr && mouseHookInstalls == 1 && mouseHookUninstalls == 1);
-
-    // Keyboard chord promotion:
-    resetCheck();
-    window = fakeWindow();
-    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
-    assert(interceptKey(keyJ, true) && behavior.isHoldingControl());
-    assert(mouseHook == nullptr && mouseHookInstalls == 1 && mouseHookUninstalls == 1);
 
     // Keyboard removal (WM_DEVICECHANGE):
     resetCheck();

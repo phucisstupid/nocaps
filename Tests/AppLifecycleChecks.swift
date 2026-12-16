@@ -1217,6 +1217,42 @@ private func checkScreenSleepSessionAndMenu() {
         !lifecycle.screenLocked && host.isRemapperRunning && host.checkAccessCount == accessBeforeUnlock + 1
             && lifecycle.safetyMode == .activeTrailing(step: 0))
 
+    // Dropped or reordered screensDidWakeNotification: com.apple.screenIsUnlocked clears stale screenAsleep immediately.
+    lifecycle.handleScreenSleepChanged(sleeping: true)
+    host.screenLocked = true
+    lifecycle.handleScreenLockChanged(locked: true)
+    check(
+        lifecycle.screenAsleep && lifecycle.screenLocked && lifecycle.isPaused && !host.isRemapperRunning
+            && lifecycle.safetyMode == .off)
+    host.screenLocked = false
+    let accessBeforeDroppedWakeUnlock = host.checkAccessCount
+    lifecycle.handleScreenLockChanged(locked: false)
+    check(
+        !lifecycle.screenLocked && !lifecycle.screenAsleep && !lifecycle.isPaused && host.isRemapperRunning
+            && host.checkAccessCount == accessBeforeDroppedWakeUnlock + 1
+            && lifecycle.statusSnapshot.statusText == "active"
+            && lifecycle.safetyMode == .activeTrailing(step: 0))
+    // Late screensDidWakeNotification arriving after unlock stays cleanly active without disrupting remapping.
+    lifecycle.handleScreenSleepChanged(sleeping: false)
+    check(!lifecycle.screenLocked && !lifecycle.screenAsleep && host.isRemapperRunning)
+
+    // Unlock arriving while session is still inactive clears screenAsleep/screenLocked but stays safely paused until didWake.
+    lifecycle.handleScreenSleepChanged(sleeping: true)
+    host.screenLocked = true
+    lifecycle.handleScreenLockChanged(locked: true)
+    lifecycle.handleSessionChanged(.willSleep)
+    check(!host.sessionIsActive && lifecycle.screenAsleep && lifecycle.screenLocked && !host.isRemapperRunning)
+    host.screenLocked = false
+    lifecycle.handleScreenLockChanged(locked: false)
+    check(
+        !host.sessionIsActive && !lifecycle.screenAsleep && !lifecycle.screenLocked && lifecycle.isPaused
+            && !host.isRemapperRunning)
+    lifecycle.handleSessionChanged(.didWake)
+    check(
+        host.sessionIsActive && !lifecycle.screenAsleep && !lifecycle.screenLocked && host.isRemapperRunning
+            && lifecycle.statusSnapshot.statusText == "active"
+            && lifecycle.safetyMode == .activeTrailing(step: 0))
+
     // Dropped or out-of-order com.apple.screenIsUnlocked (e.g. Touch ID / Apple Watch unlock during wake)
     // self-heals immediately on screensDidWake when live isScreenLocked() is false, and stays paused when true.
     lifecycle.handleScreenSleepChanged(sleeping: true)

@@ -104,7 +104,12 @@ if(WIN32)
             $<$<CONFIG:Release,MinSizeRel>:/OPT:REF>
             $<$<CONFIG:Release,MinSizeRel>:/OPT:ICF>)
         if(CMAKE_SIZEOF_VOID_P EQUAL 8)
-            target_link_options(NoCaps PRIVATE /HIGHENTROPYVA)
+            target_link_options(NoCaps PRIVATE
+                /HIGHENTROPYVA
+                $<$<CONFIG:Release,MinSizeRel>:/INCLUDE:_load_config_used>)
+        else()
+            target_link_options(NoCaps PRIVATE
+                $<$<CONFIG:Release,MinSizeRel>:/INCLUDE:__load_config_used>)
         endif()
     elseif(MINGW)
         target_compile_options(NoCaps PRIVATE

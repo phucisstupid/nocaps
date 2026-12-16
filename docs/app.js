@@ -241,6 +241,34 @@ function initOSTabs() {
 
   const controllers = [];
 
+  function isElementHiddenByPanel(element) {
+    if (!element) return false;
+    const panel = element.closest?.('[role="tabpanel"][data-os-panel]');
+    return Boolean(panel ? panel.hidden : element.hidden);
+  }
+
+  function resolveHashTarget(hash) {
+    const rawId = (hash || '').replace(/^#/, '').trim();
+    const target = rawId ? document.getElementById(rawId) : null;
+    return { rawId, target };
+  }
+
+  function scrollHashTarget(element, { smooth = false } = {}) {
+    if (!element || typeof element.scrollIntoView !== 'function') return;
+    const behavior =
+      smooth && !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? 'smooth'
+        : 'auto';
+    element.scrollIntoView({ behavior });
+  }
+
+  const initialHash = window.location.hash;
+  const initialHashOS = getOSFromHash(initialHash);
+  const { rawId: initialRawId, target: initialTarget } = initialHashOS
+    ? resolveHashTarget(initialHash)
+    : { rawId: '', target: null };
+  const initialTargetWasHidden = isElementHiddenByPanel(initialTarget);
+
   for (const container of containers) {
     const tabs = [...container.querySelectorAll('[role="tab"][data-os-tab]')];
     const panels = [...container.querySelectorAll('[role="tabpanel"][data-os-panel]')];
@@ -326,44 +354,49 @@ function initOSTabs() {
       });
     }
 
-    const initialOS = getOSFromHash(window.location.hash) || detectDefaultOS();
+    const initialOS = initialHashOS || detectDefaultOS();
     selectOS(initialOS);
     controllers.push({ container, selectOS });
   }
 
-  function applyHashSelection(hash, { scrollIfMissingTarget = false } = {}) {
+  function applyHashSelection(hash, { scroll = false } = {}) {
     const os = getOSFromHash(hash);
     if (!os) return false;
+
+    const { rawId, target } = resolveHashTarget(hash);
+    const wasHidden = isElementHiddenByPanel(target);
 
     for (const { selectOS } of controllers) {
       selectOS(os);
     }
 
-    if (scrollIfMissingTarget) {
-      const id = hash.replace(/^#/, '');
-      if (id && !document.getElementById(id)) {
+    if (scroll && rawId) {
+      if (target) {
+        if (wasHidden && !isElementHiddenByPanel(target)) {
+          scrollHashTarget(target, { smooth: true });
+        }
+      } else {
         const fallbackTarget =
           document.getElementById('install') || controllers[0]?.container;
-        fallbackTarget?.scrollIntoView({
-          behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
-            ? 'auto'
-            : 'smooth',
-        });
+        scrollHashTarget(fallbackTarget, { smooth: true });
       }
     }
     return true;
   }
 
   window.addEventListener('hashchange', () => {
-    applyHashSelection(window.location.hash, { scrollIfMissingTarget: true });
+    applyHashSelection(window.location.hash, { scroll: true });
   });
 
-  if (getOSFromHash(window.location.hash)) {
-    const rawId = window.location.hash.replace(/^#/, '');
-    if (rawId && !document.getElementById(rawId)) {
+  if (initialHashOS && initialRawId) {
+    if (initialTarget) {
+      if (initialTargetWasHidden && !isElementHiddenByPanel(initialTarget)) {
+        scrollHashTarget(initialTarget, { smooth: false });
+      }
+    } else {
       const fallbackTarget =
         document.getElementById('install') || controllers[0]?.container;
-      fallbackTarget?.scrollIntoView({ behavior: 'auto' });
+      scrollHashTarget(fallbackTarget, { smooth: false });
     }
   }
 
@@ -382,7 +415,7 @@ function initOSTabs() {
     if (!link) return;
     const href = link.getAttribute('href');
     if (getOSFromHash(href)) {
-      applyHashSelection(href, { scrollIfMissingTarget: true });
+      applyHashSelection(href, { scroll: true });
     }
   });
 }

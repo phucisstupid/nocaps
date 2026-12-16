@@ -35,14 +35,28 @@ EOF
 chmod +x "$SIGNING_CHECK_DIR/security" "$SIGNING_CHECK_DIR/xcrun"
 export PATH="$SIGNING_CHECK_DIR:$PATH"
 
+# Isolate all build.sh invocations in a temporary repo copy so running SigningChecks.sh
+# never mutates .build/ or build/ in the live working tree.
+SIGNING_REPO="$SIGNING_CHECK_DIR/repo"
+SIGNING_TMP="$SIGNING_CHECK_DIR/tmp"
+mkdir -p "$SIGNING_REPO/scripts" "$SIGNING_REPO/Sources" "$SIGNING_REPO/Tests" "$SIGNING_TMP"
+cp scripts/build.sh "$SIGNING_REPO/scripts/build.sh"
+cp Info.plist "$SIGNING_REPO/Info.plist"
+cp -R signing "$SIGNING_REPO/signing"
+touch "$SIGNING_REPO/Sources/Icon.swift" "$SIGNING_REPO/Tests/main.swift" "$SIGNING_REPO/scripts/render-icons.swift"
+
 check_build() {
     local expected="$1" result=0
     shift
     rm -f "$SIGNING_CHECK_DIR/compiler-reached" "$SIGNING_CHECK_DIR/security-reached"
-    output="$("$BASH" scripts/build.sh "$@" 2>&1)" || result=$?
+    output="$(TMPDIR="$SIGNING_TMP" "$BASH" "$SIGNING_REPO/scripts/build.sh" "$@" 2>&1)" || result=$?
     if [[ "$result" != "$expected" ]]; then
         printf '%s\n' "$output" >&2
         printf 'Expected exit %s, got %s for %s\n' "$expected" "$result" "$SIGNING_CHECK_CASE" >&2
+        exit 1
+    fi
+    if [[ -n "$(find "$SIGNING_TMP" -mindepth 1 -maxdepth 1)" ]]; then
+        printf 'Leaked staging artifact(s) in %s after failed build for %s\n' "$SIGNING_TMP" "$SIGNING_CHECK_CASE" >&2
         exit 1
     fi
 }
@@ -70,15 +84,11 @@ check_build 73
 [[ -e "$SIGNING_CHECK_DIR/compiler-reached" && ! -e "$SIGNING_CHECK_DIR/security-reached" ]]
 [[ "$output" == *'Using ad hoc signing for this development build'* ]]
 
-# Verify Hardened Runtime signing flags, PIE check, and dylib allowlist auditing in an isolated repo copy.
-HARDENING_REPO="$SIGNING_CHECK_DIR/repo"
+# Verify Hardened Runtime signing flags, PIE check, and dylib allowlist auditing in the isolated repo copy.
+HARDENING_REPO="$SIGNING_REPO"
 HARDENING_BIN="$SIGNING_CHECK_DIR/hardening-bin"
-HARDENING_TMP="$SIGNING_CHECK_DIR/tmp"
-mkdir -p "$HARDENING_REPO/scripts" "$HARDENING_REPO/Sources" "$HARDENING_REPO/Tests" "$HARDENING_BIN" "$HARDENING_TMP"
-cp scripts/build.sh "$HARDENING_REPO/scripts/build.sh"
-cp Info.plist "$HARDENING_REPO/Info.plist"
-cp -R signing "$HARDENING_REPO/signing"
-touch "$HARDENING_REPO/Sources/Icon.swift" "$HARDENING_REPO/Tests/main.swift" "$HARDENING_REPO/scripts/render-icons.swift"
+HARDENING_TMP="$SIGNING_TMP"
+mkdir -p "$HARDENING_BIN"
 
 cat > "$HARDENING_BIN/xcrun" <<'EOF'
 #!/bin/bash

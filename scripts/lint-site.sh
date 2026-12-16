@@ -1043,6 +1043,7 @@ class MockElement extends MockEventTarget {
     this.offsetWidth = 100;
     this.focusCalls = [];
     this.scrollCalls = [];
+    this.scrollHiddenAtCall = [];
     this.selectionRange = null;
     this._capturedPointers = new Set();
     const styleProps = new Map();
@@ -1238,6 +1239,7 @@ class MockElement extends MockEventTarget {
 
   scrollIntoView(opts) {
     this.scrollCalls.push(opts ?? null);
+    this.scrollHiddenAtCall.push(this.hidden);
   }
 
   setPointerCapture(pointerId) {
@@ -1734,15 +1736,38 @@ await withEnv({ platform: "MacIntel", initialHash: "" }, async ({ win, doc, els 
   assert.equal(els.tabWin.getAttribute("aria-selected"), "true");
   assert.equal(doc.activeElement, els.tabWin);
 
-  // Hash navigation (#panel-macos and #install-windows).
+  // Hash navigation (#panel-macos while hidden reveals and scrolls it; already-visible skips redundant scroll).
+  const macScrollsBefore = els.panelMac.scrollCalls.length;
   win.location.hash = "#panel-macos";
   win.dispatchEvent(new MockEvent("hashchange"));
   assert.equal(els.tabMac.getAttribute("aria-selected"), "true");
   assert.equal(els.panelMac.hidden, false);
+  assert.equal(els.panelMac.scrollCalls.length, macScrollsBefore + 1);
+  assert.deepEqual(els.panelMac.scrollCalls.at(-1), { behavior: "smooth" });
+  assert.equal(els.panelMac.scrollHiddenAtCall.at(-1), false);
 
+  // Repeat hashchange to already-visible #panel-macos does not double-scroll.
+  win.dispatchEvent(new MockEvent("hashchange"));
+  assert.equal(els.panelMac.scrollCalls.length, macScrollsBefore + 1);
+
+  // Hashchange to hidden #panel-windows reveals it and scrolls it into view after unhiding.
+  const winScrollsBefore = els.panelWin.scrollCalls.length;
+  win.location.hash = "#panel-windows";
+  win.dispatchEvent(new MockEvent("hashchange"));
+  assert.equal(els.tabWin.getAttribute("aria-selected"), "true");
+  assert.equal(els.panelWin.hidden, false);
+  assert.equal(els.panelWin.scrollCalls.length, winScrollsBefore + 1);
+  assert.deepEqual(els.panelWin.scrollCalls.at(-1), { behavior: "smooth" });
+  assert.equal(els.panelWin.scrollHiddenAtCall.at(-1), false);
+
+  // Clicking visible tab anchor (#install-windows) selects tab without redundantly scrolling the panel.
+  els.tabMac.dispatchEvent(new MockEvent("click", { bubbles: true }));
+  assert.equal(els.tabMac.getAttribute("aria-selected"), "true");
+  const winScrollsBeforeTabLink = els.panelWin.scrollCalls.length;
   els.winHashLink.dispatchEvent(new MockEvent("click", { bubbles: true, button: 0 }));
   assert.equal(els.tabWin.getAttribute("aria-selected"), "true");
   assert.equal(els.panelWin.hidden, false);
+  assert.equal(els.panelWin.scrollCalls.length, winScrollsBeforeTabLink);
 
   // Missing target hash (#macos) selects tab and scrolls #install fallback into view.
   const prevScrolls = els.installSection.scrollCalls.length;
@@ -1758,10 +1783,37 @@ await withEnv({ platform: "MacIntel", initialHash: "" }, async ({ win, doc, els 
   assert.equal(els.panelMac.getAttribute("hidden"), "until-found");
 });
 
+// Initial hash #panel-windows unhides #panel-windows and scrolls it into view (for browsers without hidden="until-found").
+await withEnv({ platform: "MacIntel", initialHash: "#panel-windows" }, async ({ els }) => {
+  assert.equal(els.tabWin.getAttribute("aria-selected"), "true");
+  assert.equal(els.panelWin.hidden, false);
+  assert.equal(els.panelWin.scrollCalls.length, 1);
+  assert.deepEqual(els.panelWin.scrollCalls[0], { behavior: "auto" });
+  assert.equal(els.panelWin.scrollHiddenAtCall[0], false);
+  assert.equal(els.installSection.scrollCalls.length, 0);
+});
+// Initial hash #panel-macos is already visible in HTML and does not trigger redundant scrollIntoView.
+await withEnv({ platform: "MacIntel", initialHash: "#panel-macos" }, async ({ els }) => {
+  assert.equal(els.tabMac.getAttribute("aria-selected"), "true");
+  assert.equal(els.panelMac.hidden, false);
+  assert.equal(els.panelMac.scrollCalls.length, 0);
+});
+// Reduced-motion hashchange to hidden #panel-windows scrolls with behavior: "auto".
+await withEnv({ platform: "MacIntel", initialHash: "", reducedMotion: true }, async ({ win, els }) => {
+  assert.equal(els.panelWin.getAttribute("hidden"), "until-found");
+  win.location.hash = "#panel-windows";
+  win.dispatchEvent(new MockEvent("hashchange"));
+  assert.equal(els.tabWin.getAttribute("aria-selected"), "true");
+  assert.equal(els.panelWin.hidden, false);
+  assert.equal(els.panelWin.scrollCalls.length, 1);
+  assert.deepEqual(els.panelWin.scrollCalls[0], { behavior: "auto" });
+  assert.equal(els.panelWin.scrollHiddenAtCall[0], false);
+});
 // Initial hash #install-windows overrides macOS platform detection; Windows UA selects Windows; RTL flips arrows.
 await withEnv({ platform: "MacIntel", initialHash: "#install-windows" }, async ({ els }) => {
   assert.equal(els.tabWin.getAttribute("aria-selected"), "true");
   assert.equal(els.panelWin.hidden, false);
+  assert.equal(els.panelWin.scrollCalls.length, 0);
 });
 await withEnv({ platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" }, async ({ els }) => {
   assert.equal(els.tabWin.getAttribute("aria-selected"), "true");

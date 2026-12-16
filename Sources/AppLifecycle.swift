@@ -436,6 +436,9 @@ final class AppLifecycle {
 
     func handleScreenLockChanged(locked: Bool) {
         screenLocked = locked
+        if !locked {
+            screenAsleep = false
+        }
         refresh(checkPermission: !locked)
     }
 

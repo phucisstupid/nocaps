@@ -33,9 +33,20 @@ if [[ "$nocaps_identity" == "-" ]]; then
     printf 'Using ad hoc signing for this development build. Replacing the installed app may require granting keyboard access again.\n' >&2
 fi
 mkdir -p ".build/ModuleCache/$host_architecture" build
+# Cloud providers add bundle metadata that breaks signing; stage checks and the app locally.
+tmp_root="${TMPDIR:-/tmp}"
+tmp_root="${tmp_root%/}"
+staging_dir="$(mktemp -d "$tmp_root/nocaps.XXXXXX")"
+keep_staging=false
+cleanup_staging() {
+    if [[ "$keep_staging" != true ]]; then
+        rm -rf "$staging_dir"
+    fi
+}
+trap cleanup_staging EXIT
 compiler=(xcrun swiftc -swift-version 5 -warnings-as-errors)
-ln -sf ../Tests/main.swift .build/ChecksMain.swift
-check_sources=(Sources/*.swift .build/ChecksMain.swift)
+ln -s "$PWD/Tests/main.swift" "$staging_dir/ChecksMain.swift"
+check_sources=(Sources/*.swift "$staging_dir/ChecksMain.swift")
 for test_file in Tests/*.swift; do
     if [[ "$test_file" != "Tests/main.swift" ]]; then
         check_sources+=("$test_file")
@@ -44,11 +55,9 @@ done
 "${compiler[@]}" -module-cache-path ".build/ModuleCache/$host_architecture" \
     -target "${host_architecture}-apple-macosx13.0" \
     -DNOCAPS_CHECKS \
-    "${check_sources[@]}" -o .build/NoCapsChecks
-.build/NoCapsChecks
-# Cloud providers add bundle metadata that breaks signing; build the app locally.
-tmp_root="${TMPDIR:-/tmp}"
-tmp_root="${tmp_root%/}"
+    "${check_sources[@]}" -o "$staging_dir/NoCapsChecks"
+"$staging_dir/NoCapsChecks"
+rm -f "$staging_dir/ChecksMain.swift" "$staging_dir/NoCapsChecks"
 if [[ -f .build/app-path ]]; then
     previous_app_path="$(<.build/app-path)"
     if [[ "$previous_app_path" == */NoCaps.app ]]; then
@@ -65,14 +74,6 @@ if [[ -f .build/app-path ]]; then
         fi
     fi
 fi
-staging_dir="$(mktemp -d "$tmp_root/nocaps.XXXXXX")"
-keep_staging=false
-cleanup_staging() {
-    if [[ "$keep_staging" != true ]]; then
-        rm -rf "$staging_dir"
-    fi
-}
-trap cleanup_staging EXIT
 app_bundle="$staging_dir/NoCaps.app"
 mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources"
 binaries=()

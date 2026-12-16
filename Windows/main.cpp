@@ -655,6 +655,10 @@ void stopMouseHook() noexcept {
     }
 }
 
+void disarmMouseHookAsync() noexcept {
+    if (mouseHook) postMessage(window, disarmMouseHookMessage, 0, 0);
+}
+
 void cancelPress(bool disarmMouseHookSync = true) {
     if (behavior.isPending()) killTimer(window, holdTimer);
     if (disarmMouseHookSync) stopMouseHook();
@@ -775,8 +779,9 @@ bool interceptTrackedKey(const KBDLLHOOKSTRUCT& key, bool down) {
             acceptingInput = false;
             capsDown = false;
             if (leftControl) control.physicalEvent(down, false);
-            cancelPress();
+            cancelPress(false);
             postMessage(window, refreshMessage, 0, 0);
+            disarmMouseHookAsync();
             return false;
         }
     }
@@ -787,7 +792,6 @@ bool interceptTrackedKey(const KBDLLHOOKSTRUCT& key, bool down) {
         if (!down) {
             if (!capsDown && !behavior.isPressed()) return false;
             capsDown = false;
-            stopMouseHook();
             KeyAction action;
             if (behavior.isPending()) {
                 killTimer(window, holdTimer);
@@ -797,10 +801,12 @@ bool interceptTrackedKey(const KBDLLHOOKSTRUCT& key, bool down) {
             }
             sendAction(action);
             updateSafetyTimer();
+            disarmMouseHookAsync();
         } else {
             if (getKeyState(VK_CAPITAL) & 1) {
-                cancelPress();
+                cancelPress(false);
                 fail(capsLockOnError);
+                disarmMouseHookAsync();
                 return false;
             }
             capsDown = true;
@@ -820,8 +826,9 @@ bool interceptTrackedKey(const KBDLLHOOKSTRUCT& key, bool down) {
         // Ignore hardware autorepeat of keys already physically held down.
         if (vk > 0u && vk <= 0xFFu && (getAsyncKeyState(static_cast<int>(vk)) & 0x8000)) return false;
         killTimer(window, holdTimer);
-        stopMouseHook();
-        return promotePending(&key);
+        const bool consumed = promotePending(&key);
+        disarmMouseHookAsync();
+        return consumed;
     }
     return false;
 }
@@ -874,12 +881,12 @@ NOCAPS_NOINLINE void handleMouseChord(LPARAM data) {
         capsDown = false;
         cancelPress(false);
         postMessage(window, refreshMessage, 0, 0);
-        postMessage(window, disarmMouseHookMessage, 0, 0);
+        disarmMouseHookAsync();
         return;
     }
     killTimer(window, holdTimer);
     promotePending();
-    postMessage(window, disarmMouseHookMessage, 0, 0);
+    disarmMouseHookAsync();
 }
 
 LRESULT CALLBACK mouseHookProc(int code, WPARAM message, LPARAM data) {

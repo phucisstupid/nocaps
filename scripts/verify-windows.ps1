@@ -307,11 +307,12 @@ try {
     if ($peInfo.DelayImportRva -ne 0 -or $peInfo.DelayImportSize -ne 0) {
         throw "build/NoCaps.exe must not have a Delay Import Directory (RVA=0x$($peInfo.DelayImportRva.ToString('X8')), Size=$($peInfo.DelayImportSize))."
     }
-    if ($peInfo.LoadConfigRva -ne 0) {
-        if ($null -eq $peInfo.DependentLoadFlags -or ($peInfo.DependentLoadFlags -band 0x0800) -eq 0) {
-            $actualFlags = if ($null -eq $peInfo.DependentLoadFlags) { 'absent' } else { "0x$($peInfo.DependentLoadFlags.ToString('X4'))" }
-            throw "build/NoCaps.exe Load Config DependentLoadFlags must include LOAD_LIBRARY_SEARCH_SYSTEM32 (0x0800) (actual: $actualFlags, LoadConfig.Size=$($peInfo.LoadConfigStructSize))."
-        }
+    if ($peInfo.LoadConfigRva -eq 0) {
+        throw 'build/NoCaps.exe must include a PE Load Config Directory with DependentLoadFlags = LOAD_LIBRARY_SEARCH_SYSTEM32 (0x0800) (LoadConfigRva=0x00000000).'
+    }
+    if ($null -eq $peInfo.DependentLoadFlags -or ($peInfo.DependentLoadFlags -band 0x0800) -eq 0) {
+        $actualFlags = if ($null -eq $peInfo.DependentLoadFlags) { 'absent' } else { "0x$($peInfo.DependentLoadFlags.ToString('X4'))" }
+        throw "build/NoCaps.exe Load Config DependentLoadFlags must include LOAD_LIBRARY_SEARCH_SYSTEM32 (0x0800) (actual: $actualFlags, LoadConfig.Size=$($peInfo.LoadConfigStructSize))."
     }
     $importedDlls = @($peInfo.ImportedDlls)
     if ($importedDlls.Count -eq 0) {
@@ -333,12 +334,7 @@ try {
         throw "build/NoCaps.exe imported unexpected DLL(s): $($unexpectedDlls -join ', ') (allowed KnownDLLs: $($allowedDlls -join ', '))."
     }
 
-    $loadConfigSummary = if ($peInfo.LoadConfigRva -ne 0) {
-        ", DependentLoadFlags=0x$($peInfo.DependentLoadFlags.ToString('X4'))"
-    } else {
-        ''
-    }
-    Write-Output "Verified build/NoCaps.exe PE32+ (x64, GUI, DllCharacteristics=0x$($peInfo.DllCharacteristics.ToString('X4'))$loadConfigSummary, imports: $($importedDlls -join ', '))"
+    Write-Output "Verified build/NoCaps.exe PE32+ (x64, GUI, DllCharacteristics=0x$($peInfo.DllCharacteristics.ToString('X4')), DependentLoadFlags=0x$($peInfo.DependentLoadFlags.ToString('X4')), imports: $($importedDlls -join ', '))"
 } finally {
     Pop-Location
 }
