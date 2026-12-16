@@ -160,6 +160,7 @@ BOOL WINAPI mockGetUserObjectInfo(HANDLE obj, int index, PVOID info, DWORD lengt
 }
 BOOL WINAPI mockCloseDesktop(HDESK d) { assert(d == fakeInputDesk()); ++closeDesktopCalls; return TRUE; }
 BOOL WINAPI mockShellNotify(DWORD msg, PNOTIFYICONDATAW d) {
+    assert((msg != NIM_ADD && msg != NIM_MODIFY) || (d->uFlags & NIF_SHOWTIP) != 0);
     trayCalls.push_back({msg, d->uFlags, d->uVersion, d->hIcon, d->szTip});
     return traySucceeds ? TRUE : FALSE;
 }
@@ -1207,6 +1208,19 @@ int main() {
            && trayCalls[12].icon == initialPaused
            && trayCalls[12].tip == capsLockOnError);
 
+    // Icon-only updateTray() (iconChanged && !tipChanged) preserves NIF_SHOWTIP without resending NIF_TIP.
+    resetCheck();
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialPaused;
+    updateTray();
+    assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_MODIFY
+           && trayCalls[0].flags == static_cast<UINT>(NIF_ICON | NIF_SHOWTIP)
+           && trayCalls[0].icon == initialActive && trayCalls[0].tip.empty()
+           && lastTrayIcon == initialActive);
+    updateTray();
+    assert(trayCalls.size() == 1);
+
     // Fallback when paused icon failed to load: paused/waiting/error reuse active icon cleanly.
     resetCheck();
     resetTrayState();
@@ -1225,7 +1239,7 @@ int main() {
            && trayCalls[2].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
            && trayCalls[2].tip == std::wstring(appTitle) + L" - Active");
 
-    // DPI change reloads both icons, updates NIF_ICON to the active or paused icon, handles failures cleanly,
+    // DPI change reloads both icons, updates NIF_ICON | NIF_SHOWTIP to the active or paused icon, handles failures cleanly,
     // and Explorer restart re-adds without trimming.
     resetCheck();
     activeIcon = initialActive;
@@ -1239,7 +1253,8 @@ int main() {
     assert(loadedIconResources[0] == activeIconResource && loadedIconResources[1] == pausedIconResource);
     assert(activeIcon != initialActive && pausedIcon != initialPaused && activeIcon != pausedIcon && iconDpi == 144);
     assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_MODIFY
-           && trayCalls[0].flags == NIF_ICON && trayCalls[0].icon == activeIcon && lastTrayIcon == activeIcon);
+           && trayCalls[0].flags == static_cast<UINT>(NIF_ICON | NIF_SHOWTIP)
+           && trayCalls[0].icon == activeIcon && trayCalls[0].tip.empty() && lastTrayIcon == activeIcon);
     assert(destroyIconCalls == 2 && destroyedIcons.size() == 2
            && destroyedIcons[0] == initialActive && destroyedIcons[1] == initialPaused);
 
@@ -1253,7 +1268,8 @@ int main() {
     assert(loadImageCalls == 4 && iconDpi == 168);
     assert(activeIcon != dpi144Active && pausedIcon != dpi144Paused);
     assert(trayCalls.size() == 2 && trayCalls[1].message == NIM_MODIFY
-           && trayCalls[1].flags == NIF_ICON && trayCalls[1].icon == pausedIcon && lastTrayIcon == pausedIcon);
+           && trayCalls[1].flags == static_cast<UINT>(NIF_ICON | NIF_SHOWTIP)
+           && trayCalls[1].icon == pausedIcon && trayCalls[1].tip.empty() && lastTrayIcon == pausedIcon);
     assert(destroyIconCalls == 4 && destroyedIcons[2] == dpi144Active && destroyedIcons[3] == dpi144Paused);
 
     // Active icon failure preserves both existing icons and skips resource 2.
@@ -1270,7 +1286,8 @@ int main() {
     assert(windowProcedure(nullptr, WM_DPICHANGED, MAKEWPARAM(192, 192), 0) == 0);
     assert(loadImageCalls == 7 && activeIcon != dpi168Active && pausedIcon == nullptr && iconDpi == 192);
     assert(trayCalls.size() == 3 && trayCalls[2].message == NIM_MODIFY
-           && trayCalls[2].flags == NIF_ICON && trayCalls[2].icon == activeIcon && lastTrayIcon == activeIcon);
+           && trayCalls[2].flags == static_cast<UINT>(NIF_ICON | NIF_SHOWTIP)
+           && trayCalls[2].icon == activeIcon && trayCalls[2].tip.empty() && lastTrayIcon == activeIcon);
     assert(destroyIconCalls == 6 && destroyedIcons[4] == dpi168Active && destroyedIcons[5] == dpi168Paused);
 
     // NIM_MODIFY failure on DPI change clears tray state, arms slow retry timer, and destroys old icon once.

@@ -754,7 +754,7 @@ bool reloadTrayIcons(UINT dpi, HINSTANCE instance = nullptr, bool force = false)
     iconDpi = dpi;
     if (trayRegistered) {
         auto tray = trayIcon(window);
-        tray.uFlags = NIF_ICON;
+        tray.uFlags = NIF_ICON | NIF_SHOWTIP;
         tray.hIcon = currentTrayIcon();
         if (shellNotifyIcon(NIM_MODIFY, &tray) != FALSE) {
             lastTrayIcon = tray.hIcon;
@@ -802,8 +802,9 @@ void updateTray() {
         tray.hIcon = desiredIcon;
         copyWideString(tray.szTip, tip);
     } else {
+        tray.uFlags = NIF_SHOWTIP;
         if (tipChanged) {
-            tray.uFlags |= NIF_TIP | NIF_SHOWTIP;
+            tray.uFlags |= NIF_TIP;
             copyWideString(tray.szTip, tip);
         }
         if (iconChanged) {

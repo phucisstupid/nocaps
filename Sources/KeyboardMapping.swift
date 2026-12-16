@@ -75,6 +75,10 @@ final class KeyboardMapping {
             IOHIDManagerRegisterDeviceRemovalCallback(manager, nil, nil)
             IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         }
+        // Release cached IOHIDServiceClient handles before tearing down the owning IOHIDEventSystemClient.
+        serviceClients = []
+        mappingReaders = []
+        client = nil
     }
 
     func startMonitoring() {
