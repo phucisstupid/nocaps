@@ -176,7 +176,7 @@ final class KeyRemapper {
                     }, userInfo: Unmanaged.passUnretained(self).toOpaque()
                 )
             else {
-                throw NoCapsError("Allow NoCaps in Accessibility settings, then try again.")
+                throw NoCapsError(KeyboardAccess.tapDeniedErrorMessage())
             }
             guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, newTap, 0) else {
                 CFMachPortInvalidate(newTap)
@@ -257,7 +257,7 @@ final class KeyRemapper {
         }
         guard !idleMouseTapAttempted else { return }
         idleMouseTapAttempted = true
-        // Use .defaultTap (same Accessibility permission as eventTap), never .listenOnly.
+        // Use .defaultTap (same post-event/override permission as eventTap), never .listenOnly.
         let mask: CGEventMask = CGEventMask(1) << CGEventType.leftMouseDown.rawValue
         guard
             let newTap = CGEvent.tapCreate(

@@ -40,7 +40,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var menuCleanupPending = false
     private var timer: CFRunLoopTimer?
     private var safetyMode: SafetyMode = .off
-    private var trusted = false
+    private var accessStatus: KeyboardAccess.AccessStatus = .denied
+    private var trusted: Bool { accessStatus.isGranted }
     private var secureInput = false
     private var screenAsleep = false
     private var cleanupPending = false
@@ -59,7 +60,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     fileprivate func beginAccessPreflight() {
         var thread: pthread_t?
         if pthread_create(
-            &thread, nil, { _ in CGPreflightPostEventAccess() ? UnsafeMutableRawPointer(bitPattern: 1) : nil }, nil)
+            &thread, nil,
+            { _ in UnsafeMutableRawPointer(bitPattern: KeyboardAccess.checkStatus().rawValue + 1) }, nil)
             == 0
         {
             preflightThread = thread
@@ -72,6 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var statusText: String {
         if !enabled { return lastError == nil ? "paused" : "paused — needs attention" }
+        if accessStatus == .limitedToSelectedApps { return "full keyboard access required" }
         if !trusted { return "keyboard access required" }
         if secureInput { return "paused during secure input" }
         if screenAsleep || !remapper.sessionIsActive { return "paused while session is inactive" }
@@ -131,18 +134,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lastError = errorMessage(for: error)
             cleanupPending = true
         }
-        var preflightedTrust: Bool?
+        var preflightedStatus: KeyboardAccess.AccessStatus?
         if let thread = preflightThread {
             var result: UnsafeMutableRawPointer?
             pthread_join(thread, &result)
             preflightThread = nil
-            preflightedTrust = result != nil
+            let encoded = result.map { UInt(bitPattern: $0) } ?? 0
+            preflightedStatus = encoded > 0 ? KeyboardAccess.AccessStatus(rawValue: encoded - 1) : nil
         }
-        refresh(requestingAccess: true, preflightedTrust: preflightedTrust)
+        refresh(requestingAccess: true, preflightedStatus: preflightedStatus)
     }
 
     private func refresh(checkPermission: Bool = false, keyboardsChanged: Bool = false) {
-        if checkPermission { trusted = CGPreflightPostEventAccess() }
+        if checkPermission || (trusted && !KeyboardAccess.hasAllApplicationsTrust()) {
+            accessStatus = KeyboardAccess.checkStatus()
+        }
         secureInput = IsSecureEventInputEnabled()
         do {
             if cleanupPending || (isPaused && (remapper.isRunning || keyboardsChanged)) {
@@ -286,6 +292,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 updateSafetyTimer()
                 return
             }
+            if !KeyboardAccess.hasAllApplicationsTrust() {
+                cancelSafetyTimer()
+                refresh(checkPermission: true)
+                return
+            }
             if IsSecureEventInputEnabled() {
                 cancelSafetyTimer()
                 refresh(checkPermission: false)
@@ -416,6 +427,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let toggleState: NSControl.StateValue = enabled ? .on : .off
             if toggle.state != toggleState { toggle.state = toggleState }
             if permissions.isHidden != trusted { permissions.isHidden = trusted }
+            let permissionsTitle =
+                accessStatus == .limitedToSelectedApps
+                ? "Allow Full Keyboard Access…" : "Allow Keyboard Access…"
+            if permissions.title != permissionsTitle { permissions.title = permissionsTitle }
             let hideDetails = lastError == nil
             if details.isHidden != hideDetails { details.isHidden = hideDetails }
         }
@@ -495,18 +510,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         showLastError()
     }
 
-    private func refresh(requestingAccess: Bool, preflightedTrust: Bool? = nil) {
-        if requestingAccess { trusted = preflightedTrust ?? CGPreflightPostEventAccess() }
+    private func refresh(requestingAccess: Bool, preflightedStatus: KeyboardAccess.AccessStatus? = nil) {
+        if requestingAccess { accessStatus = preflightedStatus ?? KeyboardAccess.checkStatus() }
         if requestingAccess && !trusted { openPermissions() } else { refresh() }
     }
 
     @objc private func openPermissions() {
         NSApp.activate(ignoringOtherApps: true)
-        trusted = CGRequestPostEventAccess()
+        if let guidance = KeyboardAccess.guidance(for: accessStatus) {
+            refresh()
+            guard !trusted else { return }
+            guard showPermissionGuidance(guidance) else { return }
+        }
+        accessStatus = KeyboardAccess.requestAccess()
         refresh()
-        if !trusted,
-            let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-        {
+        if !trusted, let url = URL(string: KeyboardAccess.settingsURLString()) {
             NSWorkspace.shared.open(url)
         }
     }
@@ -541,6 +559,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         guard remapper.isRunning else { return }
+        guard KeyboardAccess.hasAllApplicationsTrust() else {
+            refresh(checkPermission: true)
+            return
+        }
         do {
             guard try remapper.verifyMapping() else {
                 cancelSafetyTimer()
@@ -595,6 +617,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             )
             return .terminateCancel
         }
+    }
+
+    private func showPermissionGuidance(_ guidance: KeyboardAccess.PermissionGuidance) -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let shouldOpen = autoreleasepool {
+            let alert = NSAlert()
+            alert.messageText = guidance.title
+            alert.informativeText = guidance.message
+            alert.alertStyle = .informational
+            alert.addButton(withTitle: guidance.openButtonTitle)
+            alert.addButton(withTitle: "Later")
+            return alert.runModal() == .alertFirstButtonReturn
+        }
+        malloc_zone_pressure_relief(nil, 0)
+        return shouldOpen
     }
 
     private func showError(_ message: String) {

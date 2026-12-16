@@ -7,8 +7,8 @@ On the owner's machine, also read `/Users/wow/.codex/RTK.md` when available.
 
 Dependency-free native Swift menu bar app (macOS 13+, AppKit/CoreGraphics/IOKit/ServiceManagement) and native C++17 notification-area app (Windows 10+, Win32 only): Caps Lock taps Escape and holds Control; pressing another key promotes Control immediately.
 
-- `Sources/`: `main.swift` (menu/lifecycle), `KeyBehavior.swift` (tap/hold), `KeyRemapper.swift` (event tap/session), `KeyboardMapping.swift` (per-keyboard mapping/recovery), `Icon.swift` (vector app/menu icon).
-- `Tests/`: assert-based checks (`main.swift`, `RemapperChecks.swift`, `SigningChecks.sh`).
+- `Sources/`: `main.swift` (menu/lifecycle), `KeyboardAccess.swift` (macOS permissions/27.3 scoped-access detection), `KeyBehavior.swift` (tap/hold), `KeyRemapper.swift` (event tap/session), `KeyboardMapping.swift` (per-keyboard mapping/recovery), `Icon.swift` (vector app/menu icon).
+- `Tests/`: assert-based checks (`main.swift`, `KeyboardAccessChecks.swift`, `RemapperChecks.swift`, `SigningChecks.sh`).
 - `Windows/`: C++17 tray app, checks, icon, manifest, and CMake build (`Info.plist` supplies the version).
 - `scripts/`: macOS/Windows build, lint, and icon rendering. Homebrew cask: `phucisstupid/homebrew-tap` (`Casks/nocaps.rb`).
 
@@ -22,7 +22,7 @@ bash scripts/build.sh
 
 Build bundles in a local temp directory (cloud metadata breaks signatures). Use Xcode 27.0 matching CI. On Windows, run `powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1` (Visual Studio C++ workload, Windows SDK, CMake 3.21+).
 
-Manually verify hardware behavior on keyboard/permission/menu changes (tap, hold, chords, physical Control, pause/quit, keyboard reconnect, Secure Input, Launch at Login; plus lock/unlock, sleep/wake, Explorer restart on Windows). Never claim hardware checks passed without running them.
+Manually verify hardware behavior on keyboard/permission/menu changes (tap, hold, chords, physical Control, pause/quit, keyboard reconnect, Secure Input, Launch at Login; on macOS 27.3+, fresh onboarding, rejecting Choose Apps safely, and granting Bypass System Protections; plus lock/unlock, sleep/wake, Explorer restart on Windows). Never claim hardware checks passed without running them.
 
 ## Safety
 

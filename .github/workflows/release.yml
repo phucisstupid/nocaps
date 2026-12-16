@@ -111,10 +111,10 @@ jobs:
           cd build
           sha256sum --check NoCaps.zip.sha256 NoCaps-Windows-x64.zip.sha256 NoCaps.exe.sha256
           cat > release-notes.md <<'NOTES'
-          - Reduce macOS idle wakeups, timer frequency, and HID mapping checks using an event-driven safety state machine with a coalesced Secure Input fallback timer.
-          - Pause macOS remapping while screens sleep, add on-demand menu teardown and memory reclamation, and optimize recovery journal I/O and binary size.
-          - Trim Windows idle working-set memory, load notification icons at small-icon size, and avoid keeping Launch at Login command buffers allocated.
-          - Use coalescable dual-rate Windows safety timers, filter no-op desktop switch callbacks, and tighten the keyboard hook fast path.
+          - Adapt macOS keyboard permission checks and requests to macOS 27.3's System & App Protection Override model, including all-applications trust checks.
+          - Detect per-app Choose Apps grants and live permission downgrades on macOS 27.3+ so NoCaps pauses safely instead of leaving Caps Lock mapped to F20.
+          - Add macOS 27.3 setup guidance, OS-versioned permission error messages, and updated Privacy & Security settings deep links.
+          - Update macOS permission documentation and add permission model self-checks.
           NOTES
           gh release create "$RELEASE_TAG" NoCaps.zip NoCaps.zip.sha256 \
             NoCaps-Windows-x64.zip NoCaps-Windows-x64.zip.sha256 \

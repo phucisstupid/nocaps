@@ -171,6 +171,7 @@ private func checkKeyboardMapping(in directory: URL) throws {
 }
 
 checkKeyBehavior()
+checkKeyboardAccess()
 try withTestDirectory("mapping", checkKeyboardMapping)
 try runKeyRemapperChecks()
-print("NoCaps macOS checks: behavior, mapping recovery, session cleanup, dispatch, and idle passed")
+print("NoCaps macOS checks: behavior, permissions, mapping recovery, session cleanup, dispatch, and idle passed")

@@ -61,7 +61,7 @@
           fetchpriority="high"
         >
         <span class="brand-name">NoCaps</span>
-        <span class="version-pill" aria-label="Version 2.1">v2.1</span>
+        <span class="version-pill" aria-label="Version 2.2">v2.2</span>
       </a>
 
       <nav class="site-nav" aria-label="Primary">
@@ -164,7 +164,7 @@
               rel="noopener"
             >
               <span>Download Release</span>
-              <span class="btn-meta">v2.1</span>
+              <span class="btn-meta">v2.2</span>
             </a>
             <a class="btn btn-secondary" href="#install-windows">Windows &amp; Setup</a>
             <a class="btn btn-ghost" href="#playground">Try Keycap</a>
@@ -490,7 +490,7 @@
                         href="https://github.com/phucisstupid/nocaps/releases/latest"
                         rel="noopener"
                       >
-                        Download NoCaps.zip (v2.1)
+                        Download NoCaps.zip (v2.2)
                       </a>
                     </div>
                   </div>
@@ -498,7 +498,7 @@
                   <div class="callout callout-info">
                     <p>
                       <strong>Signing notice:</strong> Release builds use a persistent self-signed
-                      NoCaps certificate so updates keep your saved Accessibility permission. They
+                      NoCaps certificate so updates keep your saved keyboard permission. They
                       are <strong>not Apple notarized</strong>, so macOS may ask for approval on
                       first launch.
                     </p>
@@ -514,8 +514,14 @@
                     </li>
                     <li>
                       Grant keyboard access in
-                      <strong>System Settings → Privacy &amp; Security → Accessibility</strong>
-                      (called <strong>Device Control and Data Access</strong> on newer macOS).
+                      <strong>System Settings → Privacy &amp; Security</strong>:
+                      on <strong>macOS 27.3+</strong>, open
+                      <strong>System &amp; App Protection Override</strong>, click
+                      <strong>+</strong>, pick <strong>NoCaps</strong>, and choose
+                      <strong>Bypass System Protections</strong> (not <strong>Choose Apps</strong>).
+                      On <strong>macOS 27.0–27.2</strong>, use
+                      <strong>Device Control and Data Access</strong>; on
+                      <strong>macOS 13–26</strong>, use <strong>Accessibility</strong>.
                     </li>
                     <li>
                       <strong>Quit and reopen NoCaps once</strong> after granting access. Later
@@ -530,10 +536,11 @@
 
                   <div class="callout callout-subtle">
                     <p>
-                      <strong>Upgrading from an older ad hoc build?</strong> Quit NoCaps, remove its
-                      old entry from that settings list, add NoCaps from Applications again, enable
-                      it, and reopen. Future updates signed with the same certificate keep that
-                      approval.
+                      <strong>Upgrading from an older ad hoc build or switching from Choose Apps?</strong>
+                      Quit NoCaps, remove its old entry (<code>−</code>) from that settings list,
+                      click <strong>+</strong> to add NoCaps from Applications again, allow
+                      system-wide access, and reopen. Future updates signed with the same
+                      certificate keep that approval.
                     </p>
                   </div>
                 </div>
@@ -586,7 +593,7 @@
                       href="https://github.com/phucisstupid/nocaps/releases/latest/download/NoCaps.exe"
                       rel="noopener"
                     >
-                      Download NoCaps.exe (v2.1)
+                      Download NoCaps.exe (v2.2)
                     </a>
                     <a
                       class="btn btn-secondary"
@@ -735,9 +742,31 @@
                 (<code>signing/NoCaps.pem</code>) to keep a consistent app identity without an Apple
                 Developer Program account. Because releases are <strong>not Apple notarized</strong>,
                 macOS may require your approval on first launch. Once approved and granted keyboard
-                access in <strong>System Settings → Privacy &amp; Security → Accessibility</strong>
-                (<strong>Device Control and Data Access</strong> on newer macOS), future updates
+                access in <strong>System Settings → Privacy &amp; Security</strong>
+                (<strong>System &amp; App Protection Override</strong> on macOS 27.3+,
+                <strong>Device Control and Data Access</strong> on macOS 27.0–27.2, or
+                <strong>Accessibility</strong> on macOS 13–26), future updates
                 signed with the same certificate retain that permission.
+              </p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>Why does macOS 27.3 ask for System &amp; App Protection Override?</summary>
+            <div class="faq-body">
+              <p>
+                Starting in macOS 27.3, Apple moved non-assistive utilities that intercept or
+                synthesize keyboard events out of <strong>Accessibility</strong> into
+                <strong>System &amp; App Protection Override</strong>. Choosing
+                <strong>Choose Apps</strong> limits access to selected apps, under which macOS does
+                not deliver global Caps Lock events to NoCaps (NoCaps detects this and stays paused
+                rather than breaking Caps Lock). Granting
+                <strong>Bypass System Protections</strong> (or
+                <strong>Override System Protections</strong>) is required for global Caps Lock
+                remapping, and macOS 27.3 displays a system transparency indicator in the menu bar
+                while NoCaps is active. NoCaps is open source, runs entirely locally, never logs
+                keystrokes, and makes no network requests. Permissions granted before upgrading to
+                macOS 27.3 stay active automatically.
               </p>
             </div>
           </details>
@@ -843,7 +872,7 @@
       <div class="footer-brand">
         <span class="footer-mark" aria-hidden="true"></span>
         <div>
-          <p class="footer-title">NoCaps <span class="footer-version">v2.1</span></p>
+          <p class="footer-title">NoCaps <span class="footer-version">v2.2</span></p>
           <p class="footer-note">Native Swift for macOS &amp; C++17 for Windows. Zero dependencies.</p>
         </div>
       </div>
