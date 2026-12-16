@@ -356,11 +356,140 @@ private func checkKeyboardMapping(in directory: URL) throws {
     } catch {}
 }
 
+private func checkKeyboardMonitoring(in directory: URL) throws {
+    let src = KeyboardMapping.sourceKey
+    let dst = KeyboardMapping.destinationKey
+    let unrelated: KeyboardMapping.Entry = [src: 0x7_0000_00E3, dst: 0x7_0000_00E0]
+    let journalURL = directory.appendingPathComponent("monitor.plist")
+
+    // Deterministic device-set seeding suppresses initial/duplicate matches while firing on genuine hotplug changes.
+    var props: [KeyboardMapping.Entry] = [unrelated]
+    var listCalls = 0
+    var callbacks: [Bool] = []
+    let monitor = KeyboardMapping(journalURL: journalURL) {
+        listCalls += 1
+        return [
+            KeyboardMapping.Keyboard(
+                id: "builtin",
+                readProperty: { props as CFArray },
+                writeMappings: { props = $0 })
+        ]
+    }
+    monitor.onKeyboardsChanged = { callbacks.append($0) }
+    let initialApplied = try monitor.apply()
+    check(initialApplied == 1)
+    listCalls = 0
+
+    monitor.seedMonitor {
+        monitor.handleDeviceMatched(101)
+        monitor.handleDeviceMatched(202)
+        monitor.handleDeviceRemoved(202)
+    }
+    check(monitor.trackedDevices == [101])
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    check(callbacks.isEmpty)
+
+    // Initial enumeration matching callback for already-seeded device is ignored without clearing cached readers.
+    monitor.handleDeviceMatched(101)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    check(callbacks.isEmpty && !monitor.hasScheduledServiceCheck)
+    try monitor.verify()
+    check(listCalls == 0)
+
+    // Genuine hotplug arrival triggers topology refresh and clears cached readers.
+    monitor.handleDeviceMatched(303)
+    check(monitor.trackedDevices == [101, 303])
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    check(callbacks == [true])
+    callbacks.removeAll()
+    let reapplied = try monitor.apply()
+    check(reapplied == 1)
+    listCalls = 0
+
+    // Duplicate match for an already-tracked device is ignored.
+    monitor.handleDeviceMatched(303)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    check(callbacks.isEmpty)
+    try monitor.verify()
+    check(listCalls == 0)
+
+    // Removal of a seeded device triggers topology refresh, and re-plugging with the same token triggers again.
+    monitor.handleDeviceRemoved(101)
+    check(monitor.trackedDevices == [303])
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    check(callbacks == [true])
+    callbacks.removeAll()
+
+    monitor.handleDeviceMatched(101)
+    check(monitor.trackedDevices == [101, 303])
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    check(callbacks == [true])
+    callbacks.removeAll()
+
+    // Removal of an unknown token fails safe and still triggers topology refresh.
+    monitor.handleDeviceRemoved(999)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    check(callbacks == [true])
+    try monitor.restore()
+
+    // Live IOHIDManager startup: already-attached keyboards fire zero redundant callbacks or +1s service checks.
+    do {
+        var liveProps: [KeyboardMapping.Entry] = [unrelated]
+        var liveListCalls = 0
+        var liveCallbacks: [Bool] = []
+        let liveJournalURL = directory.appendingPathComponent("live-monitor.plist")
+        let liveMapping = KeyboardMapping(journalURL: liveJournalURL) {
+            liveListCalls += 1
+            return [
+                KeyboardMapping.Keyboard(
+                    id: "live-builtin",
+                    readProperty: { liveProps as CFArray },
+                    writeMappings: { liveProps = $0 })
+            ]
+        }
+        liveMapping.onKeyboardsChanged = { liveCallbacks.append($0) }
+        liveMapping.startMonitoring()
+        let liveApplied = try liveMapping.apply()
+        check(liveApplied == 1)
+        liveListCalls = 0
+
+        // Drain the main runloop so IOHIDManager delivers any queued initial matching notifications.
+        let drainDeadline = Date(timeIntervalSinceNow: 0.08)
+        while Date() < drainDeadline {
+            RunLoop.main.run(mode: .default, before: drainDeadline)
+        }
+        check(liveCallbacks.isEmpty && !liveMapping.hasScheduledServiceCheck)
+        try liveMapping.verify()
+        check(liveListCalls == 0)
+
+        // Verify a duplicate match for a seeded live device stays silent, while a new arrival fires and arms service check.
+        if let existingToken = liveMapping.trackedDevices.first {
+            liveMapping.handleDeviceMatched(existingToken)
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+            check(liveCallbacks.isEmpty && !liveMapping.hasScheduledServiceCheck)
+        }
+        var syntheticToken: UInt = 1
+        while liveMapping.trackedDevices.contains(syntheticToken) {
+            syntheticToken &+= 1
+        }
+        liveMapping.handleDeviceMatched(syntheticToken)
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+        check(liveCallbacks == [true] && liveMapping.hasScheduledServiceCheck)
+        liveCallbacks.removeAll()
+
+        liveMapping.handleDeviceRemoved(syntheticToken)
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+        check(liveCallbacks == [true])
+        try liveMapping.restore()
+    }
+}
+
 checkKeyBehavior()
 checkIcon()
 checkKeyboardAccess()
 checkAppLifecycle()
 try withTestDirectory("mapping", checkKeyboardMapping)
+try withTestDirectory("monitoring", checkKeyboardMonitoring)
 try runKeyRemapperChecks()
 print(
     "NoCaps macOS checks: behavior, icons, permissions, lifecycle, mapping recovery, session cleanup, dispatch, mouse chords, and idle passed"

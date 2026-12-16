@@ -71,6 +71,7 @@ func runKeyRemapperChecks() throws {
     try withTestDirectory("disconnect-verify", checkDisconnectedKeyboardVerify)
     try withTestDirectory("tap-recovery", checkEventTapValidationAndRecovery)
     try withTestDirectory("caps-toggle", checkActiveSessionCapsLockToggle)
+    try withTestDirectory("monitor-startup", checkMonitorStartupPreservesEarlyPress)
 }
 
 private func checkInactiveSessionCleanup(in directory: URL) throws {
@@ -1496,6 +1497,51 @@ private func checkActiveSessionCapsLockToggle(in directory: URL) throws {
     }
     check(idleError.errorDescription == expectedError)
     try idleRemapper.stop()
+}
+
+private func checkMonitorStartupPreservesEarlyPress(in directory: URL) throws {
+    let journalURL = directory.appendingPathComponent("monitor-startup.plist")
+    var current: [KeyboardMapping.Entry] = []
+    let mapping = KeyboardMapping(journalURL: journalURL) {
+        [
+            KeyboardMapping.Keyboard(
+                id: "builtin",
+                readProperty: { current as CFArray },
+                writeMappings: { current = $0 })
+        ]
+    }
+    var actions: [KeyAction] = []
+    var monitorCallbacks = 0
+    let remapper = KeyRemapper(
+        mapping: mapping,
+        eventCollector: { action, _ in actions.append(action) },
+        acceptingInput: true,
+        secureInputEnabled: { false },
+        physicalFlags: { [] })
+    try remapper.updateSession(isActive: true)
+    remapper.monitorKeyboards { monitorCallbacks += 1 }
+    let applied = try mapping.apply()
+    check(applied == 1)
+
+    // Hold Caps Lock + A right after launch; initial IOHIDManager enumeration must not cancel the press or refresh.
+    check(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 0.0)) == nil)
+    _ = remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_ANSI_A, type: .keyDown, at: 0.01))
+    check(remapper.isKeyPressed && actions == [.controlDown])
+    let drainDeadline = Date(timeIntervalSinceNow: 0.08)
+    while Date() < drainDeadline {
+        RunLoop.main.run(mode: .default, before: drainDeadline)
+    }
+    check(monitorCallbacks == 0 && remapper.isKeyPressed && actions == [.controlDown])
+
+    // A genuine hotplug arrival afterwards still cancels the active hold and notifies the monitor callback.
+    var newToken: UInt = 1
+    while mapping.trackedDevices.contains(newToken) {
+        newToken &+= 1
+    }
+    mapping.handleDeviceMatched(newToken)
+    waitOnMainRunLoop { monitorCallbacks == 1 }
+    check(monitorCallbacks == 1 && !remapper.isKeyPressed && actions == [.controlDown, .controlUp])
+    try remapper.stop()
 }
 
 private func checkControlEvents(_ events: [CGEvent]) {

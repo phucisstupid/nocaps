@@ -25,6 +25,7 @@ private final class MockLifecycleHost: AppLifecycleHost {
     var startError: Error?
     var stopError: Error?
     var updateSessionError: Error?
+    var activateSessionError: Error?
     var verifyError: Error?
     var verifyIfNeededError: Error?
     var verifyReturns = true
@@ -131,6 +132,9 @@ private final class MockLifecycleHost: AppLifecycleHost {
     func updateSession(isActive: Bool) throws {
         callOrder.append("updateSession:\(isActive)")
         let wasActive = sessionIsActive
+        if !wasActive, isActive, let activateSessionError {
+            throw activateSessionError
+        }
         defer { sessionIsActive = isActive }
         if wasActive, !isActive {
             isRemapperRunning = false
@@ -801,13 +805,103 @@ private func checkScreenSleepSessionAndMenu() {
     lifecycle.handleMenuWillOpen()
     check(!lifecycle.screenAsleep && !lifecycle.screenLocked && host.isRemapperRunning)
 
-    // Session resign failure sets cleanupPending and disables with error.
+    // Menu opening recovers from dropped didWake / sessionDidBecomeActive when back on the console session.
+    lifecycle.handleScreenSleepChanged(sleeping: true)
+    lifecycle.handleSessionChanged(.willSleep)
+    check(
+        !host.sessionIsActive && lifecycle.screenAsleep && !host.isRemapperRunning
+            && lifecycle.statusSnapshot.statusText == "paused while session is inactive")
+    host.callOrder.removeAll()
+    lifecycle.handleMenuWillOpen()
+    check(
+        host.sessionIsActive && !lifecycle.screenAsleep && !lifecycle.screenLocked && host.isRemapperRunning
+            && lifecycle.statusSnapshot.statusText == "active"
+            && lifecycle.safetyMode == .activeTrailing(step: 0)
+            && host.callOrder == ["updateSession:true", "start"])
+
+    // Menu opening stays paused when off-console (isConsoleSession() == false).
+    lifecycle.handleSessionChanged(.didResignActive)
+    host.consoleSession = false
+    host.callOrder.removeAll()
+    lifecycle.handleMenuWillOpen()
+    check(
+        !host.sessionIsActive && !host.isRemapperRunning && lifecycle.safetyMode == .off
+            && lifecycle.statusSnapshot.statusText == "paused while session is inactive"
+            && !host.callOrder.contains("updateSession:true")
+            && !host.callOrder.contains("start"))
+    host.consoleSession = true
+    lifecycle.handleMenuWillOpen()
+    check(
+        host.sessionIsActive && !lifecycle.cleanupPending && host.isRemapperRunning
+            && lifecycle.statusSnapshot.statusText == "active")
+
+    // Menu opening handles an updateSession(isActive: true) error safely without activating.
+    lifecycle.handleSessionChanged(.didResignActive)
+    host.activateSessionError = NoCapsError("Session activation failed")
+    let startsBeforeActivateErr = host.startCount
+    lifecycle.handleMenuWillOpen()
+    check(
+        !host.sessionIsActive && !lifecycle.enabled && lifecycle.cleanupPending
+            && lifecycle.lastError == "Session activation failed"
+            && host.startCount == startsBeforeActivateErr && !host.isRemapperRunning)
+    host.activateSessionError = nil
+
+    // Re-enabling via toggleEnabled() self-heals stale sessionIsActive == false on console (clearing cleanupPending).
+    host.callOrder.removeAll()
+    check(!lifecycle.toggleEnabled())
+    check(
+        lifecycle.enabled && host.sessionIsActive && !lifecycle.cleanupPending && host.isRemapperRunning
+            && lifecycle.lastError == nil && lifecycle.statusSnapshot.statusText == "active"
+            && lifecycle.safetyMode == .activeTrailing(step: 0)
+            && host.callOrder == ["updateSession:true", "stop", "start"])
+
+    // Toggling off while session is inactive does NOT self-heal; toggling back on while off-console stays paused.
+    lifecycle.handleSessionChanged(.willSleep)
+    check(!host.sessionIsActive && !host.isRemapperRunning)
+    check(!lifecycle.toggleEnabled())
+    check(!lifecycle.enabled && !host.sessionIsActive && !host.isRemapperRunning)
+    host.consoleSession = false
+    host.callOrder.removeAll()
+    check(!lifecycle.toggleEnabled())
+    check(
+        lifecycle.enabled && !host.sessionIsActive && !host.isRemapperRunning && lifecycle.safetyMode == .off
+            && lifecycle.statusSnapshot.statusText == "paused while session is inactive"
+            && !host.callOrder.contains("updateSession:true")
+            && !host.callOrder.contains("start"))
+    host.consoleSession = true
+
+    // Toggling on while untrusted and sessionIsActive == false on console self-heals session before permission grant.
+    check(!lifecycle.toggleEnabled())
+    check(!lifecycle.enabled && !host.sessionIsActive)
+    host.accessStatus = .denied
+    check(lifecycle.toggleEnabled())
+    check(lifecycle.enabled && host.sessionIsActive && !lifecycle.trusted)
+    host.accessStatus = .granted
+    lifecycle.applyAccessStatus(.granted)
+    check(lifecycle.trusted && host.sessionIsActive && host.isRemapperRunning)
+
+    // Session resign failure sets cleanupPending and disables with error; toggleEnabled() recovers once back on console.
     host.updateSessionError = NoCapsError("Restore blocked during sleep")
     lifecycle.handleSessionChanged(.willSleep)
     check(
         !host.sessionIsActive && !lifecycle.enabled && lifecycle.cleanupPending
             && lifecycle.lastError == "Restore blocked during sleep"
             && lifecycle.safetyMode == .off)
+    host.updateSessionError = nil
+
+    // Error on updateSession(isActive: true) during toggleEnabled() stays disabled and never triggers permission prompt.
+    host.activateSessionError = NoCapsError("Could not resume session")
+    let startsBeforeToggleErr = host.startCount
+    check(!lifecycle.toggleEnabled())
+    check(
+        !lifecycle.enabled && !host.sessionIsActive && lifecycle.cleanupPending
+            && lifecycle.lastError == "Could not resume session"
+            && host.startCount == startsBeforeToggleErr)
+    host.activateSessionError = nil
+    check(!lifecycle.toggleEnabled())
+    check(
+        lifecycle.enabled && host.sessionIsActive && !lifecycle.cleanupPending && host.isRemapperRunning
+            && lifecycle.statusSnapshot.statusText == "active")
 }
 
 private func checkToggleSuspendedTapAndTerminate() {

@@ -44,6 +44,8 @@ final class KeyboardMapping {
 
     private var client: IOHIDEventSystemClient?
     private var manager: IOHIDManager?
+    private(set) var trackedDevices: Set<UInt> = []
+    private var isSeedingMonitor = false
     private var serviceClients: [CachedKeyboard<IOHIDServiceClient>] = []
     private var mappingReaders: [CachedKeyboard<() throws -> CFTypeRef?>] = []
     private var serviceCheckTimer: CFRunLoopTimer?
@@ -52,6 +54,10 @@ final class KeyboardMapping {
     var onKeyboardsChanged: ((Bool) -> Void)?
     private let journalPath: String
     private let listKeyboards: (() throws -> [Keyboard])?
+
+    var hasScheduledServiceCheck: Bool {
+        serviceCheckTimer != nil
+    }
 
     convenience init(journalURL: URL?, keyboards: (() throws -> [Keyboard])? = nil) {
         self.init(journalPath: journalURL?.path, keyboards: keyboards)
@@ -75,16 +81,59 @@ final class KeyboardMapping {
         guard manager == nil else { return }
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOHIDManagerOptions.independentDevices.rawValue)
         self.manager = manager
-        let callback: IOHIDDeviceCallback = { context, _, _, _ in
+        trackedDevices.removeAll()
+        let matchingCallback: IOHIDDeviceCallback = { context, _, _, device in
             guard let context else { return }
-            Unmanaged<KeyboardMapping>.fromOpaque(context).takeUnretainedValue().keyboardsChanged()
+            let token = UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque())
+            Unmanaged<KeyboardMapping>.fromOpaque(context).takeUnretainedValue().handleDeviceMatched(token)
+        }
+        let removalCallback: IOHIDDeviceCallback = { context, _, _, device in
+            guard let context else { return }
+            let token = UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque())
+            Unmanaged<KeyboardMapping>.fromOpaque(context).takeUnretainedValue().handleDeviceRemoved(token)
         }
         let context = Unmanaged.passUnretained(self).toOpaque()
-        IOHIDManagerRegisterDeviceMatchingCallback(manager, callback, context)
-        IOHIDManagerRegisterDeviceRemovalCallback(manager, callback, context)
-        IOHIDManagerSetDeviceMatching(
-            manager, [kIOHIDDeviceUsagePageKey: 1, kIOHIDDeviceUsageKey: 6] as CFDictionary)
-        IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        seedMonitor {
+            IOHIDManagerRegisterDeviceMatchingCallback(manager, matchingCallback, context)
+            IOHIDManagerRegisterDeviceRemovalCallback(manager, removalCallback, context)
+            IOHIDManagerSetDeviceMatching(
+                manager, [kIOHIDDeviceUsagePageKey: 1, kIOHIDDeviceUsageKey: 6] as CFDictionary)
+            IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+            seedTrackedDevices(from: manager)
+        }
+    }
+
+    func seedMonitor(_ setup: () -> Void) {
+        isSeedingMonitor = true
+        defer { isSeedingMonitor = false }
+        setup()
+    }
+
+    private func seedTrackedDevices(from manager: IOHIDManager) {
+        guard let devices = IOHIDManagerCopyDevices(manager) else { return }
+        let count = CFSetGetCount(devices)
+        guard count > 0 else { return }
+        var rawDevices = [UnsafeRawPointer?](repeating: nil, count: count)
+        withExtendedLifetime(devices) {
+            CFSetGetValues(devices, &rawDevices)
+            trackedDevices.reserveCapacity(trackedDevices.count + count)
+            for raw in rawDevices {
+                guard let raw else { continue }
+                trackedDevices.insert(UInt(bitPattern: raw))
+            }
+        }
+    }
+
+    func handleDeviceMatched(_ deviceToken: UInt) {
+        let inserted = trackedDevices.insert(deviceToken).inserted
+        guard !isSeedingMonitor, inserted else { return }
+        keyboardsChanged()
+    }
+
+    func handleDeviceRemoved(_ deviceToken: UInt) {
+        trackedDevices.remove(deviceToken)
+        guard !isSeedingMonitor else { return }
+        keyboardsChanged()
     }
 
     private func keyboardsChanged() {

@@ -249,6 +249,7 @@ final class AppLifecycle {
         enabled.toggle()
         lastError = nil
         if enabled {
+            guard resumeConsoleSessionIfNeeded() else { return false }
             accessStatus = host.checkAccessStatus()
             if !trusted {
                 return true
@@ -296,6 +297,7 @@ final class AppLifecycle {
     func handleMenuWillOpen() {
         screenAsleep = false
         screenLocked = false
+        guard resumeConsoleSessionIfNeeded() else { return }
         refresh(checkPermission: true, keyboardsChanged: true)
     }
 
@@ -647,6 +649,18 @@ final class AppLifecycle {
         } else {
             safetyTimerArmed = false
             safetyMode = .off
+        }
+    }
+
+    private func resumeConsoleSessionIfNeeded() -> Bool {
+        guard !host.sessionIsActive, host.isConsoleSession() else { return true }
+        do {
+            try host.updateSession(isActive: true)
+            return true
+        } catch {
+            handleStopFailure(error)
+            updateStatus()
+            return false
         }
     }
 
