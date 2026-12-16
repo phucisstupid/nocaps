@@ -3,6 +3,18 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 shopt -s nullglob
 
+win_tests_bin=""
+icon_tmp_dir=""
+cleanup() {
+    if [[ -n "$win_tests_bin" ]]; then
+        rm -f "$win_tests_bin"
+    fi
+    if [[ -n "$icon_tmp_dir" ]]; then
+        rm -rf "$icon_tmp_dir"
+    fi
+}
+trap cleanup EXIT
+
 xcrun swift-format lint --strict --recursive Sources Tests scripts/render-icons.swift
 
 for script in scripts/*.sh Tests/*.sh; do
@@ -55,7 +67,6 @@ fi
 
 if xcrun --find clang++ >/dev/null 2>&1; then
     win_tests_bin="$(mktemp "${TMPDIR:-/tmp}/nocaps-win-tests.XXXXXX")"
-    trap 'rm -f "$win_tests_bin"' EXIT
     xcrun clang++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -UNDEBUG Windows/Tests.cpp -o "$win_tests_bin"
     "$win_tests_bin"
 elif [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
@@ -65,18 +76,60 @@ else
     echo "Warning: clang++ not found; skipping Windows/Tests.cpp checks." >&2
 fi
 
+generated_icons_dir=""
+if xcrun --find swiftc >/dev/null 2>&1; then
+    icon_tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/nocaps-icons.XXXXXX")"
+    host_architecture="$(uname -m)"
+    xcrun swiftc -swift-version 5 -warnings-as-errors \
+        -module-cache-path "$icon_tmp_dir/ModuleCache" \
+        -target "${host_architecture}-apple-macosx13.0" \
+        Sources/Icon.swift scripts/render-icons.swift -o "$icon_tmp_dir/RenderIcons"
+    generated_icons_dir="$icon_tmp_dir/windows-icons"
+    "$icon_tmp_dir/RenderIcons" --windows-icons "$generated_icons_dir"
+elif [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
+    echo "Error: swiftc is required in CI to verify Windows icon rendering parity." >&2
+    exit 1
+else
+    echo "Warning: swiftc not found; skipping live Windows icon rendering parity checks." >&2
+fi
+
+ico_args=(Windows/NoCaps.ico Windows/NoCapsPaused.ico)
+if [[ -n "$generated_icons_dir" ]]; then
+    ico_args+=("$generated_icons_dir/NoCaps.ico" "$generated_icons_dir/NoCapsPaused.ico")
+fi
+
 xcrun python3 -c '
 import pathlib, struct, sys, zlib
 
-REQUIRED_SIZES = [16, 20, 24, 28, 32, 40, 48, 64, 128, 256]
+ACTIVE_SIZES = [16, 20, 24, 28, 32, 40, 48, 64, 128, 256]
+PAUSED_SIZES = [16, 20, 24, 28, 32, 40, 48]
+PNG_MIN_SIZE = 48
+MAX_CHANNEL_DELTA = 2
+CHANNELS = "RGBA"
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
-def validate_png(payload, expected_size, label):
+def paeth_predictor(a, b, c):
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+def decode_and_validate_png(payload, expected_size, label):
     assert payload.startswith(PNG_SIG), f"{label}: invalid PNG signature"
     pos = 8
     saw_ihdr = False
     saw_idat = False
+    idat_closed = False
     saw_iend = False
+    idat = bytearray()
+    palette = None
+    trns = None
+    w = h = bit_depth = color_type = 0
     while pos < len(payload):
         assert pos + 12 <= len(payload), f"{label}: truncated PNG chunk header"
         length, chunk_type = struct.unpack_from(">I4s", payload, pos)
@@ -94,21 +147,137 @@ def validate_png(payload, expected_size, label):
             assert (w, h) == (expected_size, expected_size), (
                 f"{label}: PNG dimensions {w}x{h} != {expected_size}x{expected_size}"
             )
-            assert bit_depth in (1, 2, 4, 8, 16), f"{label}: invalid PNG bit depth {bit_depth}"
+            assert bit_depth == 8, f"{label}: unsupported PNG bit depth {bit_depth} (expected 8)"
             assert color_type in (0, 2, 3, 4, 6), f"{label}: invalid PNG color type {color_type}"
-            assert comp == 0 and flt == 0 and interlace in (0, 1), f"{label}: invalid PNG IHDR flags"
+            assert comp == 0 and flt == 0 and interlace == 0, (
+                f"{label}: unsupported PNG IHDR flags (comp={comp}, flt={flt}, interlace={interlace})"
+            )
             saw_ihdr = True
         elif chunk_type == b"IHDR":
             raise AssertionError(f"{label}: duplicate PNG IHDR chunk")
+        elif chunk_type == b"PLTE":
+            assert not saw_idat and palette is None and trns is None, f"{label}: unexpected PNG PLTE chunk"
+            assert color_type not in (0, 4), f"{label}: PLTE chunk forbidden for PNG color type {color_type}"
+            assert 3 <= length <= 768 and length % 3 == 0, f"{label}: invalid PNG PLTE length {length}"
+            palette = chunk_data
+        elif chunk_type == b"tRNS":
+            assert not saw_idat and trns is None, f"{label}: unexpected PNG tRNS chunk"
+            if color_type == 3:
+                assert palette is not None, f"{label}: PNG tRNS chunk must follow PLTE"
+            trns = chunk_data
         elif chunk_type == b"IDAT":
+            assert not idat_closed, f"{label}: non-contiguous PNG IDAT chunks"
             saw_idat = True
+            idat.extend(chunk_data)
         elif chunk_type == b"IEND":
             assert length == 0, f"{label}: non-empty PNG IEND chunk"
             assert pos == len(payload), f"{label}: trailing bytes after PNG IEND"
             saw_iend = True
+        else:
+            if saw_idat:
+                idat_closed = True
     assert saw_ihdr and saw_idat and saw_iend, f"{label}: incomplete PNG (IHDR={saw_ihdr}, IDAT={saw_idat}, IEND={saw_iend})"
 
-def validate_dib(payload, expected_size, label):
+    bpp = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
+    stride = w * bpp
+    expected_raw = h * (1 + stride)
+    decompressor = zlib.decompressobj()
+    try:
+        raw = decompressor.decompress(bytes(idat), expected_raw + 1)
+        if not decompressor.unconsumed_tail:
+            raw += decompressor.flush()
+    except zlib.error as exc:
+        raise AssertionError(f"{label}: invalid PNG IDAT stream: {exc}") from exc
+    assert decompressor.eof and not decompressor.unconsumed_tail and not decompressor.unused_data, (
+        f"{label}: incomplete or trailing PNG IDAT zlib stream"
+    )
+    assert len(raw) == expected_raw, f"{label}: PNG decoded size {len(raw)} != {expected_raw}"
+
+    recon = bytearray(h * stride)
+    prev = bytes(stride)
+    for y in range(h):
+        row_off = y * (1 + stride)
+        ftype = raw[row_off]
+        row = bytearray(raw[row_off + 1 : row_off + 1 + stride])
+        if ftype == 0:
+            pass
+        elif ftype == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + paeth_predictor(a, b, c)) & 0xFF
+        else:
+            raise AssertionError(f"{label}: invalid PNG filter type {ftype} at row {y}")
+        recon[y * stride : (y + 1) * stride] = row
+        prev = row
+
+    if color_type == 6:
+        assert trns is None, f"{label}: invalid tRNS chunk for RGBA PNG"
+        rgba = bytes(recon)
+    elif color_type == 2:
+        trans_rgb = None
+        if trns is not None:
+            assert len(trns) == 6, f"{label}: invalid RGB tRNS length {len(trns)}"
+            trans_rgb = struct.unpack(">HHH", trns)
+        out = bytearray(w * h * 4)
+        for i in range(w * h):
+            r, g, b = recon[i * 3 : i * 3 + 3]
+            out[i * 4] = r
+            out[i * 4 + 1] = g
+            out[i * 4 + 2] = b
+            out[i * 4 + 3] = 0 if (r, g, b) == trans_rgb else 255
+        rgba = bytes(out)
+    elif color_type == 4:
+        assert trns is None, f"{label}: invalid tRNS chunk for Grayscale+Alpha PNG"
+        out = bytearray(w * h * 4)
+        for i in range(w * h):
+            g = recon[i * 2]
+            out[i * 4] = g
+            out[i * 4 + 1] = g
+            out[i * 4 + 2] = g
+            out[i * 4 + 3] = recon[i * 2 + 1]
+        rgba = bytes(out)
+    elif color_type == 0:
+        trans_g = None
+        if trns is not None:
+            assert len(trns) == 2, f"{label}: invalid Grayscale tRNS length {len(trns)}"
+            (trans_g,) = struct.unpack(">H", trns)
+        out = bytearray(w * h * 4)
+        for i, g in enumerate(recon):
+            out[i * 4] = g
+            out[i * 4 + 1] = g
+            out[i * 4 + 2] = g
+            out[i * 4 + 3] = 0 if g == trans_g else 255
+        rgba = bytes(out)
+    else:
+        assert palette is not None, f"{label}: indexed PNG missing PLTE chunk"
+        num_entries = len(palette) // 3
+        if trns is not None:
+            assert len(trns) <= num_entries, f"{label}: PNG tRNS exceeds PLTE entry count"
+        out = bytearray(w * h * 4)
+        for i, idx in enumerate(recon):
+            assert idx < num_entries, f"{label}: PNG palette index {idx} out of range ({num_entries})"
+            p_off = idx * 3
+            out[i * 4] = palette[p_off]
+            out[i * 4 + 1] = palette[p_off + 1]
+            out[i * 4 + 2] = palette[p_off + 2]
+            out[i * 4 + 3] = trns[idx] if trns is not None and idx < len(trns) else 255
+        rgba = bytes(out)
+
+    return w, h, rgba
+
+def decode_and_validate_dib(payload, expected_size, label):
     assert len(payload) >= 40, f"{label}: truncated BITMAPINFOHEADER ({len(payload)} bytes)"
     (
         bi_size,
@@ -141,7 +310,31 @@ def validate_dib(payload, expected_size, label):
         f"{label}: unexpected biSizeImage {bi_size_image}"
     )
 
-def validate_ico(path_str):
+    xor_off = bi_size
+    and_off = bi_size + xor_bytes
+    rgba = bytearray(xor_bytes)
+    for dst_y in range(expected_size):
+        src_y = expected_size - 1 - dst_y
+        src_row = xor_off + src_y * expected_size * 4
+        dst_row = dst_y * expected_size * 4
+        and_row = and_off + src_y * and_stride
+        for x in range(expected_size):
+            b, g, r, a = payload[src_row + x * 4 : src_row + x * 4 + 4]
+            rgba[dst_row + x * 4] = r
+            rgba[dst_row + x * 4 + 1] = g
+            rgba[dst_row + x * 4 + 2] = b
+            rgba[dst_row + x * 4 + 3] = a
+            and_bit = (payload[and_row + (x >> 3)] >> (7 - (x & 7))) & 1
+            expected_bit = 1 if a == 0 else 0
+            assert and_bit == expected_bit, (
+                f"{label}: DIB AND mask mismatch at ({x}, {dst_y}): mask={and_bit}, alpha={a}"
+            )
+        for x in range(expected_size, and_stride * 8):
+            pad_bit = (payload[and_row + (x >> 3)] >> (7 - (x & 7))) & 1
+            assert pad_bit == 0, f"{label}: non-zero DIB AND mask padding bit at row {dst_y}, bit {x}"
+    return expected_size, expected_size, bytes(rgba)
+
+def validate_ico(path_str, expected_sizes):
     path = pathlib.Path(path_str)
     assert path.is_file(), f"Missing Windows icon: {path}"
     data = path.read_bytes()
@@ -177,18 +370,70 @@ def validate_ico(path_str):
     entries.sort()
     for (s1, e1, _, l1), (s2, e2, _, l2) in zip(entries, entries[1:]):
         assert e1 <= s2, f"{path}: overlapping payloads {l1} [{s1}:{e1}] and {l2} [{s2}:{e2}]"
+    frames = {}
     for offset, end, w, label in entries:
         payload = data[offset:end]
-        if payload.startswith(PNG_SIG):
-            validate_png(payload, w, label)
+        if w >= PNG_MIN_SIZE:
+            assert payload.startswith(PNG_SIG), (
+                f"{label}: frames >= {PNG_MIN_SIZE}px must use PNG encoding"
+            )
+            frames[w] = decode_and_validate_png(payload, w, label)
         else:
-            validate_dib(payload, w, label)
-    assert count == len(REQUIRED_SIZES) and sorted(seen_sizes) == REQUIRED_SIZES, (
-        f"{path}: expected sizes {REQUIRED_SIZES}, got {sorted(seen_sizes)} (count={count})"
+            assert not payload.startswith(PNG_SIG), (
+                f"{label}: frames < {PNG_MIN_SIZE}px must use DIB encoding"
+            )
+            frames[w] = decode_and_validate_dib(payload, w, label)
+    assert count == len(expected_sizes) and sorted(seen_sizes) == expected_sizes, (
+        f"{path}: expected sizes {expected_sizes}, got {sorted(seen_sizes)} (count={count})"
     )
-    return data
+    return frames
 
-icons = [validate_ico(p) for p in sys.argv[1:]]
-if len(icons) == 2:
-    assert icons[0] != icons[1], f"{sys.argv[1]} and {sys.argv[2]} must be visually distinct"
-' Windows/NoCaps.ico Windows/NoCapsPaused.ico
+def assert_distinct_icons(active_frames, paused_frames, active_label, paused_label):
+    shared_sizes = sorted(set(active_frames) & set(paused_frames))
+    assert shared_sizes, f"{active_label} and {paused_label} share no icon sizes"
+    for size in shared_sizes:
+        _, _, active_rgba = active_frames[size]
+        _, _, paused_rgba = paused_frames[size]
+        assert active_rgba != paused_rgba, (
+            f"{active_label} and {paused_label} must be visually distinct at {size}x{size}"
+        )
+
+def assert_pixel_parity(committed_frames, generated_frames, label):
+    assert sorted(committed_frames) == sorted(generated_frames), (
+        f"{label}: frame size mismatch committed={sorted(committed_frames)} vs generated={sorted(generated_frames)}"
+    )
+    for size in sorted(committed_frames):
+        cw, ch, c_rgba = committed_frames[size]
+        gw, gh, g_rgba = generated_frames[size]
+        assert (cw, ch) == (gw, gh) == (size, size), (
+            f"{label} ({size}x{size}): dimension mismatch committed={cw}x{ch} vs generated={gw}x{gh}"
+        )
+        assert len(c_rgba) == len(g_rgba) == size * size * 4, (
+            f"{label} ({size}x{size}): pixel buffer length mismatch"
+        )
+        if c_rgba == g_rgba:
+            continue
+        max_delta = 0
+        worst_idx = -1
+        for idx, (cv, gv) in enumerate(zip(c_rgba, g_rgba)):
+            delta = abs(cv - gv)
+            if delta > max_delta:
+                max_delta = delta
+                worst_idx = idx
+        assert max_delta <= MAX_CHANNEL_DELTA, (
+            f"{label} ({size}x{size}): pixel drift max_delta={max_delta} > {MAX_CHANNEL_DELTA} "
+            f"at pixel ({(worst_idx // 4) % size}, {(worst_idx // 4) // size}) channel {CHANNELS[worst_idx % 4]} "
+            f"(committed={c_rgba[worst_idx]}, generated={g_rgba[worst_idx]})"
+        )
+
+assert len(sys.argv) in (3, 5), f"Expected 2 or 4 icon paths, got {len(sys.argv) - 1}"
+committed_active = validate_ico(sys.argv[1], ACTIVE_SIZES)
+committed_paused = validate_ico(sys.argv[2], PAUSED_SIZES)
+assert_distinct_icons(committed_active, committed_paused, sys.argv[1], sys.argv[2])
+if len(sys.argv) == 5:
+    generated_active = validate_ico(sys.argv[3], ACTIVE_SIZES)
+    generated_paused = validate_ico(sys.argv[4], PAUSED_SIZES)
+    assert_distinct_icons(generated_active, generated_paused, sys.argv[3], sys.argv[4])
+    assert_pixel_parity(committed_active, generated_active, sys.argv[1])
+    assert_pixel_parity(committed_paused, generated_paused, sys.argv[2])
+' "${ico_args[@]}"
