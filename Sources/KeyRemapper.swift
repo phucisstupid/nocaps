@@ -15,7 +15,9 @@ final class KeyRemapper {
     private var behavior: KeyBehavior
     private let mapping: KeyboardMapping
     private var eventTap: CFMachPort?
+    private var eventTapSource: CFRunLoopSource?
     private var idleMouseTap: CFMachPort?
+    private var idleMouseTapSource: CFRunLoopSource?
     private var holdTimer: CFRunLoopTimer?
     private let eventCollector: ((KeyAction, CGEvent) -> Void)?
     private let secureInputEnabled: () -> Bool
@@ -31,6 +33,8 @@ final class KeyRemapper {
     static let activeVerifyIntervalNanoseconds: UInt64 = 10_000_000_000
     private(set) var sessionIsActive = false
     private var accessRefreshPending = false
+    private var suspendGeneration: UInt64 = 0
+    private var pendingSuspendError: Error?
     private var mappingVerifyPending = false
     private var verifyGeneration: UInt64 = 0
     private var idleMouseTapAttempted = false
@@ -65,11 +69,22 @@ final class KeyRemapper {
 
     deinit {
         if let holdTimer { CFRunLoopTimerInvalidate(holdTimer) }
+        if let eventTap { CGEvent.tapEnable(tap: eventTap, enable: false) }
+        if let eventTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), eventTapSource, .commonModes)
+            CFRunLoopSourceInvalidate(eventTapSource)
+        }
         if let eventTap { CFMachPortInvalidate(eventTap) }
+        if let idleMouseTap { CGEvent.tapEnable(tap: idleMouseTap, enable: false) }
+        if let idleMouseTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), idleMouseTapSource, .commonModes)
+            CFRunLoopSourceInvalidate(idleMouseTapSource)
+        }
         if let idleMouseTap { CFMachPortInvalidate(idleMouseTap) }
     }
 
-    var isRunning: Bool { eventTap != nil }
+    var isRunning: Bool { eventTap != nil && inputState != .stopped }
+    var hasEventTap: Bool { eventTap != nil }
     var isIdle: Bool { inputState == .idle }
     var isKeyPressed: Bool { behavior.isPressed }
 
@@ -105,7 +120,9 @@ final class KeyRemapper {
 
     @discardableResult
     func checkEventTapEnabled() -> Bool {
-        if inputState != .stopped, let eventTap, !CGEvent.tapIsEnabled(tap: eventTap) {
+        guard let eventTap else { return true }
+        if inputState == .stopped { return false }
+        if !CGEvent.tapIsEnabled(tap: eventTap) {
             suspendInput()
             return false
         }
@@ -164,10 +181,11 @@ final class KeyRemapper {
         guard sessionIsActive else {
             throw NoCapsError("NoCaps cannot remap a keyboard while its session is inactive.")
         }
-        if eventTap == nil {
-            guard !physicalFlags().contains(.maskAlphaShift) else {
-                throw NoCapsError("Turn Caps Lock off before enabling NoCaps.")
-            }
+        guard !physicalFlags().contains(.maskAlphaShift) else {
+            throw NoCapsError("Turn Caps Lock off before enabling NoCaps.")
+        }
+        let createdTap = eventTap == nil
+        if createdTap {
             let mask: CGEventMask =
                 (CGEventMask(1) << CGEventType.keyDown.rawValue)
                 | (CGEventMask(1) << CGEventType.keyUp.rawValue)
@@ -186,17 +204,28 @@ final class KeyRemapper {
                 throw NoCapsError(KeyboardAccess.tapDeniedErrorMessage())
             }
             guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, newTap, 0) else {
+                CGEvent.tapEnable(tap: newTap, enable: false)
                 CFMachPortInvalidate(newTap)
                 throw NoCapsError("macOS could not start the keyboard event listener.")
             }
             eventTap = newTap
+            eventTapSource = source
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         }
-        let count = try mapping.apply()
+        let count: Int
+        do {
+            count = try mapping.apply()
+        } catch {
+            if createdTap { removeEventTap() }
+            throw error
+        }
         lastVerifyNs = currentUptimeNs()
         needsMappingVerify = false
         verifyGeneration &+= 1
+        suspendGeneration &+= 1
         mappingVerifyPending = false
+        accessRefreshPending = false
+        pendingSuspendError = nil
         sawInput = false
         guard count > 0 else {
             inputState = .stopped
@@ -215,24 +244,39 @@ final class KeyRemapper {
     func stop() throws -> Bool {
         inputState = .stopped
         verifyGeneration &+= 1
+        suspendGeneration &+= 1
         mappingVerifyPending = false
+        accessRefreshPending = false
+        pendingSuspendError = nil
         disableIdleMouseTap()
         cancelPress()
+        removeEventTap()
         guard sessionIsActive else { return false }
         try mapping.restore()
-        removeEventTap()
         return true
     }
 
     private func removeEventTap() {
+        if let eventTap { CGEvent.tapEnable(tap: eventTap, enable: false) }
+        if let eventTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), eventTapSource, .commonModes)
+            CFRunLoopSourceInvalidate(eventTapSource)
+        }
         if let eventTap { CFMachPortInvalidate(eventTap) }
+        eventTapSource = nil
         eventTap = nil
         removeIdleMouseTap()
     }
 
     private func removeIdleMouseTap() {
         idleMouseGeneration &+= 1
+        if let idleMouseTap { CGEvent.tapEnable(tap: idleMouseTap, enable: false) }
+        if let idleMouseTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), idleMouseTapSource, .commonModes)
+            CFRunLoopSourceInvalidate(idleMouseTapSource)
+        }
         if let idleMouseTap { CFMachPortInvalidate(idleMouseTap) }
+        idleMouseTapSource = nil
         idleMouseTap = nil
         idleMouseTapAttempted = false
         idleMouseTapArmed = false
@@ -256,12 +300,20 @@ final class KeyRemapper {
     @inline(never)
     private func enableIdleMouseTap() {
         if let idleMouseTapEnableOverride {
+            idleMouseGeneration &+= 1
+            idleMouseWakePending = false
+            idleMouseDisablePending = false
+            idleMouseRearmPending = false
             idleMouseTapArmed = true
             idleMouseTapEnableOverride(true)
             return
         }
         guard eventTap != nil else { return }
         if let idleMouseTap {
+            idleMouseGeneration &+= 1
+            idleMouseWakePending = false
+            idleMouseDisablePending = false
+            idleMouseRearmPending = false
             idleMouseTapArmed = true
             CGEvent.tapEnable(tap: idleMouseTap, enable: true)
             return
@@ -282,10 +334,16 @@ final class KeyRemapper {
             )
         else { return }
         guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, newTap, 0) else {
+            CGEvent.tapEnable(tap: newTap, enable: false)
             CFMachPortInvalidate(newTap)
             return
         }
+        idleMouseGeneration &+= 1
+        idleMouseWakePending = false
+        idleMouseDisablePending = false
+        idleMouseRearmPending = false
         idleMouseTap = newTap
+        idleMouseTapSource = source
         idleMouseTapArmed = true
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
     }
@@ -504,13 +562,19 @@ final class KeyRemapper {
         idleMouseTapArmed = false
         disableIdleMouseTapAsync()
         cancelPress()
+        if pendingSuspendError == nil, let error {
+            pendingSuspendError = error
+        }
         guard !accessRefreshPending else { return }
         accessRefreshPending = true
+        let generation = suspendGeneration
         let mainRunLoop = CFRunLoopGetMain()
         CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
-            guard let self else { return }
+            guard let self, suspendGeneration == generation else { return }
+            let reportedError = pendingSuspendError
+            pendingSuspendError = nil
             accessRefreshPending = false
-            onInputSuspended?(error)
+            onInputSuspended?(reportedError)
         }
         CFRunLoopWakeUp(mainRunLoop)
     }

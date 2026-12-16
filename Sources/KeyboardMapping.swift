@@ -58,6 +58,8 @@ final class KeyboardMapping {
     deinit {
         if let serviceCheckTimer { CFRunLoopTimerInvalidate(serviceCheckTimer) }
         if let manager {
+            IOHIDManagerRegisterDeviceMatchingCallback(manager, nil, nil)
+            IOHIDManagerRegisterDeviceRemovalCallback(manager, nil, nil)
             IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         }
     }
@@ -100,9 +102,13 @@ final class KeyboardMapping {
     // A device can appear before its keyboard mapping service is ready.
     private func scheduleServiceCheck() {
         let fireDate = CFAbsoluteTimeGetCurrent() + 1
-        if let serviceCheckTimer {
+        if let serviceCheckTimer, CFRunLoopTimerIsValid(serviceCheckTimer) {
             CFRunLoopTimerSetNextFireDate(serviceCheckTimer, fireDate)
             return
+        }
+        if let serviceCheckTimer {
+            CFRunLoopTimerInvalidate(serviceCheckTimer)
+            self.serviceCheckTimer = nil
         }
         var context = CFRunLoopTimerContext(
             version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
@@ -323,6 +329,7 @@ final class KeyboardMapping {
         let client = self.client ?? IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
         self.client = client
         guard let services = IOHIDEventSystemClientCopyServices(client) else {
+            self.client = nil
             throw NoCapsError(
                 "macOS did not provide access to keyboard services. Check NoCaps' permissions and reopen it.")
         }

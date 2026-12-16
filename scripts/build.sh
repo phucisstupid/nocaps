@@ -36,7 +36,7 @@ fi
 compiler=(xcrun swiftc -swift-version 5)
 "${compiler[@]}" -module-cache-path ".build/ModuleCache/$host_architecture" \
     -target "${host_architecture}-apple-macosx13.0" \
-    Sources/KeyBehavior.swift Sources/KeyboardAccess.swift Sources/KeyboardMapping.swift Sources/KeyRemapper.swift Tests/*.swift -o .build/NoCapsChecks
+    Sources/AppLifecycle.swift Sources/KeyBehavior.swift Sources/KeyboardAccess.swift Sources/KeyboardMapping.swift Sources/KeyRemapper.swift Tests/*.swift -o .build/NoCapsChecks
 .build/NoCapsChecks
 # Cloud providers add bundle metadata that breaks signing; build the app locally.
 staging_dir="$(mktemp -d "${TMPDIR:-/tmp}/nocaps.XXXXXX")"

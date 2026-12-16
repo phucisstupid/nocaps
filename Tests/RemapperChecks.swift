@@ -401,6 +401,32 @@ private func checkIdleAndTapDisabled(in directory: URL) throws {
     assert(reads == 1 && errors == 1 && actions.isEmpty && !activeRemapper.isKeyPressed)
     try activeRemapper.stop()
 
+    // start() refuses to activate when Caps Lock is already toggled on.
+    let capsOnRemapper = KeyRemapper(
+        mapping: mapping, physicalFlags: { .maskAlphaShift })
+    try capsOnRemapper.updateSession(isActive: true)
+    do {
+        _ = try capsOnRemapper.start()
+        assertionFailure("Expected Caps Lock on error")
+    } catch let error as NoCapsError {
+        assert(error.errorDescription == "Turn Caps Lock off before enabling NoCaps.")
+    }
+    assert(!capsOnRemapper.isRunning && !capsOnRemapper.hasEventTap)
+
+    // Stale queued onInputSuspended callback is suppressed if stop() runs before the run loop drains.
+    var staleSuspends = 0
+    let staleSuspendRemapper = KeyRemapper(
+        mapping: mapping, acceptingInput: true, secureInputEnabled: { false })
+    try staleSuspendRemapper.updateSession(isActive: true)
+    staleSuspendRemapper.onInputSuspended = { _ in staleSuspends += 1 }
+    let disabledBeforeStop = keyboardEvent(kVK_F20, type: .keyDown)
+    assert(
+        staleSuspendRemapper.handle(proxy: nil, type: .tapDisabledByTimeout, event: disabledBeforeStop)?
+            .takeUnretainedValue() === disabledBeforeStop)
+    try staleSuspendRemapper.stop()
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    assert(staleSuspends == 0)
+
     // Both tap-disabled paths release held Control and notify once.
     for tapDisabled in [CGEventType.tapDisabledByTimeout, .tapDisabledByUserInput] {
         var held = KeyBehavior()
@@ -533,6 +559,16 @@ private func checkIdleMouseTapAndThrottledVerify(in directory: URL) throws {
     assert(tapStates == [false])
     remapper.rearmIdleMouseTap()
     assert(tapStates == [false, true])
+
+    // Stale left-click wake block is ignored if remapper wakes and re-enters idle before the block runs.
+    tapStates.removeAll()
+    mouseWakes = 0
+    assert(remapper.handleIdleMouse(type: .leftMouseDown, event: mouseDown)?.takeUnretainedValue() === mouseDown)
+    let wakeKey = keyboardEvent(kVK_ANSI_A, type: .keyDown)
+    assert(remapper.handle(proxy: nil, type: .keyDown, event: wakeKey)?.takeUnretainedValue() === wakeKey)
+    assert(!remapper.isIdle && remapper.enterIdle() && remapper.isIdle && tapStates == [true])
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    assert(tapStates == [true] && mouseWakes == 0 && remapper.isIdle)
 
     // stop() synchronously disables idleMouseTap BEFORE mapping.restore(), even if restore() throws.
     tapStates.removeAll()
