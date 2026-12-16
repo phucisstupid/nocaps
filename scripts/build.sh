@@ -33,13 +33,31 @@ fi
 if [[ "$nocaps_identity" == "-" ]]; then
     printf 'Using ad hoc signing for this development build. Replacing the installed app may require granting keyboard access again.\n' >&2
 fi
-compiler=(xcrun swiftc -swift-version 5)
+compiler=(xcrun swiftc -swift-version 5 -warnings-as-errors)
 "${compiler[@]}" -module-cache-path ".build/ModuleCache/$host_architecture" \
     -target "${host_architecture}-apple-macosx13.0" \
-    Sources/AppLifecycle.swift Sources/KeyBehavior.swift Sources/KeyboardAccess.swift Sources/KeyboardMapping.swift Sources/KeyRemapper.swift Tests/*.swift -o .build/NoCapsChecks
+    Sources/AppLifecycle.swift Sources/Icon.swift Sources/KeyBehavior.swift Sources/KeyboardAccess.swift Sources/KeyboardMapping.swift Sources/KeyRemapper.swift Tests/*.swift -o .build/NoCapsChecks
 .build/NoCapsChecks
 # Cloud providers add bundle metadata that breaks signing; build the app locally.
-staging_dir="$(mktemp -d "${TMPDIR:-/tmp}/nocaps.XXXXXX")"
+tmp_root="${TMPDIR:-/tmp}"
+tmp_root="${tmp_root%/}"
+if [[ -f .build/app-path ]]; then
+    previous_app_path="$(<.build/app-path)"
+    if [[ "$previous_app_path" == */NoCaps.app ]]; then
+        previous_staging="${previous_app_path%/NoCaps.app}"
+        previous_parent="$(dirname "$previous_staging")"
+        previous_name="$(basename "$previous_staging")"
+        previous_parent="${previous_parent%/}"
+        if [[ "$previous_name" == nocaps.* && "$previous_name" != *..* && -d "$previous_staging" && ! -L "$previous_staging" ]]; then
+            resolved_tmp="$(cd "$tmp_root" 2>/dev/null && pwd -P)" || resolved_tmp=""
+            resolved_parent="$(cd "$previous_parent" 2>/dev/null && pwd -P)" || resolved_parent=""
+            if [[ -n "$resolved_tmp" && "$resolved_parent" == "$resolved_tmp" ]]; then
+                rm -rf "$previous_staging"
+            fi
+        fi
+    fi
+fi
+staging_dir="$(mktemp -d "$tmp_root/nocaps.XXXXXX")"
 keep_staging=false
 cleanup_staging() {
     if [[ "$keep_staging" != true ]]; then

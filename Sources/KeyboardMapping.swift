@@ -26,7 +26,8 @@ final class KeyboardMapping {
     private static let unreadable = NoCapsError(
         "The keyboard has an unreadable UserKeyMapping property. NoCaps left it unchanged.")
     private static let capsChanged = NoCapsError(
-        "Another app changed Caps Lock. Disable NoCaps before enabling it again.")
+        "Another app changed Caps Lock. NoCaps paused automatically — disable that app's Caps Lock mapping before enabling NoCaps again."
+    )
     private static let reservedConflict = NoCapsError(
         "F20 is already used by another keyboard mapping. Remove that mapping before enabling NoCaps.")
     private static var cachedBootSession: String?

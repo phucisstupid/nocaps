@@ -5,19 +5,25 @@ import ServiceManagement
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLifecycleHost {
     private static let reusableTimerInterval: CFTimeInterval = 31_536_000.0
+    private static let screenIsLockedNotification = Notification.Name("com.apple.screenIsLocked")
+    private static let screenIsUnlockedNotification = Notification.Name("com.apple.screenIsUnlocked")
 
     private let remapper = KeyRemapper()
     private let appTitle = "NoCaps \(appVersion())"
     private var lifecycle: AppLifecycle!
     private var preflightThread: pthread_t?
+    private var signalSources: [DispatchSourceSignal] = []
+    private var terminatingBySignal = false
     private var observersRegistered = false
-    private var statusItem: NSStatusItem!
+    private var statusItem: NSStatusItem?
+    private var statusHeader: NSMenuItem?
     private var toggle: NSMenuItem?
     private var launchAtLogin: NSMenuItem?
     private var permissions: NSMenuItem?
     private var details: NSMenuItem?
     private var timer: CFRunLoopTimer?
     private var displayedDisabled: Bool?
+    private var displayedAccessibilityDescription: String?
     private var displayedToolTipKey: String?
     private var displayedToolTipIsError = false
 
@@ -27,9 +33,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
     }
 
     deinit {
+        cancelSignalHandlers()
         if let thread = preflightThread { pthread_join(thread, nil) }
         if let timer { CFRunLoopTimerInvalidate(timer) }
-        if observersRegistered { NSWorkspace.shared.notificationCenter.removeObserver(self) }
+        if observersRegistered {
+            NSWorkspace.shared.notificationCenter.removeObserver(self)
+            DistributedNotificationCenter.default().removeObserver(self)
+        }
+    }
+
+    fileprivate func installSignalHandlers() {
+        guard signalSources.isEmpty else { return }
+        for sig in [SIGTERM, SIGINT] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler { [weak self] in
+                self?.handleTerminationSignal()
+            }
+            source.resume()
+            signalSources.append(source)
+        }
+    }
+
+    private func cancelSignalHandlers() {
+        for source in signalSources {
+            source.cancel()
+        }
+        signalSources.removeAll()
+    }
+
+    private func handleTerminationSignal() {
+        guard !terminatingBySignal else { return }
+        terminatingBySignal = true
+        cancelSignalHandlers()
+        _ = lifecycle.handleSignalTerminate()
+        if NSApp.modalWindow != nil {
+            NSApp.abortModal()
+            exit(0)
+        }
+        if !NSApp.isRunning {
+            exit(0)
+        }
+        statusItem?.menu?.cancelTrackingWithoutAnimation()
+        NSApp.terminate(nil)
     }
 
     fileprivate func beginAccessPreflight() {
@@ -55,7 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
     }
 
     func applicationDidFinishLaunching(_: Notification) {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let icon = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { bounds in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
             context.saveGState()
@@ -65,10 +111,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
         }
         icon.isTemplate = true
         icon.accessibilityDescription = appTitle
-        statusItem.button?.image = icon
+        item.button?.image = icon
         let menu = NSMenu()
         menu.delegate = self
-        statusItem.menu = menu
+        item.menu = menu
+        statusItem = item
 
         let center = NSWorkspace.shared.notificationCenter
         for name in [
@@ -85,6 +132,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
         center.addObserver(
             self, selector: #selector(applicationActivated),
             name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        let distributedCenter = DistributedNotificationCenter.default()
+        for name in [Self.screenIsLockedNotification, Self.screenIsUnlockedNotification] {
+            distributedCenter.addObserver(
+                self, selector: #selector(screenLockChanged), name: name, object: nil,
+                suspensionBehavior: .deliverImmediately)
+        }
         observersRegistered = true
 
         remapper.onInputSuspended = { [weak self] error in
@@ -101,7 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
         }
 
         if lifecycle.launch(preflightedStatus: { self.joinAccessPreflight() }) {
-            openPermissions()
+            promptForPermissions(checkPermission: false)
         }
     }
 
@@ -167,6 +220,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
     }
 
     func statusDidChange(_ snapshot: AppLifecycle.StatusSnapshot) {
+        if let statusHeader, statusHeader.title != snapshot.menuTitle {
+            statusHeader.title = snapshot.menuTitle
+        }
         if let toggle, let permissions, let details {
             let toggleState: NSControl.StateValue = snapshot.enabled ? .on : .off
             if toggle.state != toggleState { toggle.state = toggleState }
@@ -175,10 +231,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
             let hideDetails = snapshot.lastError == nil
             if details.isHidden != hideDetails { details.isHidden = hideDetails }
         }
-        if let button = statusItem.button {
+        if let button = statusItem?.button {
             if displayedDisabled != snapshot.appearsDisabled {
                 displayedDisabled = snapshot.appearsDisabled
                 button.appearsDisabled = snapshot.appearsDisabled
+            }
+            if displayedAccessibilityDescription != snapshot.accessibilityDescription {
+                displayedAccessibilityDescription = snapshot.accessibilityDescription
+                button.image?.accessibilityDescription = snapshot.accessibilityDescription
+                button.setAccessibilityLabel(snapshot.accessibilityDescription)
             }
             if displayedToolTipKey != snapshot.toolTipKey || displayedToolTipIsError != snapshot.toolTipIsError {
                 displayedToolTipKey = snapshot.toolTipKey
@@ -204,13 +265,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         if toggle == nil {
+            let header = NSMenuItem(title: lifecycle.statusSnapshot.menuTitle, action: nil, keyEquivalent: "")
+            header.isEnabled = false
             let items = [
                 NSMenuItem(title: "Enable NoCaps", action: #selector(toggleEnabled), keyEquivalent: ""),
                 NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: ""),
                 NSMenuItem(title: "Allow Keyboard Access…", action: #selector(openPermissions), keyEquivalent: ""),
                 NSMenuItem(title: "Show Error…", action: #selector(showLastError), keyEquivalent: ""),
             ]
-            menu.addItem(withTitle: appTitle, action: nil, keyEquivalent: "")
+            menu.addItem(header)
             menu.addItem(.separator())
             for item in items {
                 item.target = self
@@ -219,7 +282,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
             menu.addItem(.separator())
             menu.addItem(withTitle: "Quit NoCaps", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
                 .target = NSApp
-            (toggle, launchAtLogin, permissions, details) = (items[0], items[1], items[2], items[3])
+            (statusHeader, toggle, launchAtLogin, permissions, details) = (
+                header, items[0], items[1], items[2], items[3]
+            )
         }
         lifecycle.handleMenuWillOpen()
         updateLoginItem()
@@ -231,14 +296,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
 
     @objc private func toggleEnabled() {
         if lifecycle.toggleEnabled() {
-            openPermissions()
+            promptForPermissions(checkPermission: false)
         }
         showLastError()
     }
 
     @objc private func openPermissions() {
+        promptForPermissions(checkPermission: true)
+    }
+
+    private func promptForPermissions(checkPermission: Bool) {
         NSApp.activate(ignoringOtherApps: true)
-        lifecycle.refresh(checkPermission: true)
+        lifecycle.refresh(checkPermission: checkPermission)
         guard !lifecycle.trusted else { return }
         if let guidance = KeyboardAccess.guidance(for: lifecycle.accessStatus) {
             guard showPermissionGuidance(guidance) else { return }
@@ -277,6 +346,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
         lifecycle.handleScreenSleepChanged(sleeping: notification.name == NSWorkspace.screensDidSleepNotification)
     }
 
+    @objc private func screenLockChanged(_ notification: Notification) {
+        lifecycle.handleScreenLockChanged(locked: notification.name == Self.screenIsLockedNotification)
+    }
+
     @objc private func sessionChanged(_ notification: NSNotification) {
         let event: AppLifecycle.SessionEvent
         switch notification.name {
@@ -299,6 +372,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
     }
 
     func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
+        if terminatingBySignal {
+            return .terminateNow
+        }
         if let errorMessage = lifecycle.handleTerminate() {
             showError(errorMessage)
             return .terminateCancel
@@ -367,6 +443,7 @@ private func appVersion() -> String {
 // Keep the lock file descriptor open for the process lifetime; the kernel releases the flock on exit.
 _ = acquireInstanceLock()
 let delegate = AppDelegate()
+delegate.installSignalHandlers()
 delegate.beginAccessPreflight()
 let app = NSApplication.shared
 let pid = getpid()

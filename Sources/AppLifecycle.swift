@@ -57,6 +57,8 @@ final class AppLifecycle {
         let isPaused: Bool
         let appearsDisabled: Bool
         let statusText: String
+        let menuTitle: String
+        let accessibilityDescription: String
         let toolTip: String
         let toolTipKey: String
         let toolTipIsError: Bool
@@ -68,12 +70,12 @@ final class AppLifecycle {
     static let activeCheckTolerance: Double = 0.25
     static let trailingSecondDelay: Double = 2
     static let trailingSecondTolerance: Double = 0.3
-    static let trailingFinalDelay: Double = 7
+    static let trailingFinalDelay: Double = 3
     static let trailingFinalTolerance: Double = 0.5
     static let backoffCheckInterval: Double = 5
     static let backoffCheckTolerance: Double = 0.5
-    static let idleSecureInputInterval: Double = 15
-    static let idleSecureInputTolerance: Double = 5
+    static let idleSecureInputInterval: Double = 5
+    static let idleSecureInputTolerance: Double = 1
     static let secureInputBackoffSeconds = 15
     static let cleanupFastRetries = 3
     static let mouseProbeDelays: [Double] = [0.25, 2.75]
@@ -87,6 +89,7 @@ final class AppLifecycle {
     private(set) var accessStatus: KeyboardAccess.AccessStatus = .denied
     private(set) var secureInput = false
     private(set) var screenAsleep = false
+    private(set) var screenLocked = false
     private(set) var cleanupPending = false
     private(set) var hasKeyboard = false
     private(set) var enabled = true
@@ -101,8 +104,12 @@ final class AppLifecycle {
         accessStatus.isGranted
     }
 
+    private var screenInactive: Bool {
+        screenAsleep || screenLocked
+    }
+
     var isPaused: Bool {
-        !enabled || !trusted || secureInput || screenAsleep || !host.sessionIsActive
+        !enabled || !trusted || secureInput || screenInactive || !host.sessionIsActive
     }
 
     var statusText: String {
@@ -110,13 +117,25 @@ final class AppLifecycle {
         if accessStatus == .limitedToSelectedApps { return "full keyboard access required" }
         if !trusted { return "keyboard access required" }
         if secureInput { return "paused during secure input" }
+        if screenLocked { return "paused while screen is locked" }
         if screenAsleep || !host.sessionIsActive { return "paused while session is inactive" }
         return hasKeyboard ? "active" : "waiting for a keyboard"
+    }
+
+    private var menuStatusLabel: String {
+        if !enabled { return lastError == nil ? "Paused" : "Paused (needs attention)" }
+        if accessStatus == .limitedToSelectedApps { return "Full keyboard access required" }
+        if !trusted { return "Keyboard access required" }
+        if secureInput { return "Paused during secure input" }
+        if screenLocked { return "Paused while screen is locked" }
+        if screenAsleep || !host.sessionIsActive { return "Paused while session is inactive" }
+        return hasKeyboard ? "Active" : "Waiting for a keyboard"
     }
 
     var statusSnapshot: StatusSnapshot {
         let paused = isPaused
         let currentStatusText = statusText
+        let menuTitle = "\(appTitle) — \(menuStatusLabel)"
         let toolTipKey = lastError ?? currentStatusText
         let toolTipIsError = lastError != nil
         return StatusSnapshot(
@@ -126,6 +145,8 @@ final class AppLifecycle {
             isPaused: paused,
             appearsDisabled: paused || !hasKeyboard,
             statusText: currentStatusText,
+            menuTitle: menuTitle,
+            accessibilityDescription: menuTitle,
             toolTip: toolTipIsError ? toolTipKey : "\(appTitle) — \(toolTipKey)",
             toolTipKey: toolTipKey,
             toolTipIsError: toolTipIsError,
@@ -210,6 +231,7 @@ final class AppLifecycle {
 
     func handleMenuWillOpen() {
         screenAsleep = false
+        screenLocked = false
         refresh(checkPermission: true, keyboardsChanged: true)
     }
 
@@ -243,7 +265,7 @@ final class AppLifecycle {
 
     func handleApplicationActivated() {
         guard
-            host.sessionIsActive, !cleanupPending, enabled, trusted, !screenAsleep,
+            host.sessionIsActive, !cleanupPending, enabled, trusted, !screenInactive,
             host.isRemapperRunning || secureInput
         else {
             return
@@ -285,11 +307,17 @@ final class AppLifecycle {
         refresh(checkPermission: !sleeping)
     }
 
+    func handleScreenLockChanged(locked: Bool) {
+        screenLocked = locked
+        refresh(checkPermission: !locked)
+    }
+
     func handleSessionChanged(_ event: SessionEvent) {
         let resuming = event == .didWake || event == .didBecomeActive
         let consoleSession = resuming && host.isConsoleSession()
         if event == .didBecomeActive, consoleSession {
             screenAsleep = false
+            screenLocked = false
         }
         do {
             try host.updateSession(isActive: consoleSession)
@@ -314,6 +342,20 @@ final class AppLifecycle {
         }
     }
 
+    @discardableResult
+    func handleSignalTerminate() -> Bool {
+        cancelSafetyTimer()
+        do {
+            try stopRemapping()
+            cancelSafetyTimer()
+            return true
+        } catch {
+            handleStopFailure(error)
+            cancelSafetyTimer()
+            return false
+        }
+    }
+
     func handleSafetyTimerFired() {
         safetyTimerArmed = false
         switch safetyMode {
@@ -324,7 +366,7 @@ final class AppLifecycle {
             safetyMode = .cleanupRetry(step: min(step + 1, Self.cleanupFastRetries))
             refresh()
         case .secureInput(let elapsed):
-            guard host.sessionIsActive, !cleanupPending, enabled, trusted, !screenAsleep, secureInput else {
+            guard host.sessionIsActive, !cleanupPending, enabled, trusted, !screenInactive, secureInput else {
                 safetyMode = .off
                 updateSafetyTimer()
                 return
@@ -492,7 +534,7 @@ final class AppLifecycle {
             }
             return
         }
-        guard enabled, trusted, !screenAsleep else {
+        guard enabled, trusted, !screenInactive else {
             cancelSafetyTimer()
             return
         }

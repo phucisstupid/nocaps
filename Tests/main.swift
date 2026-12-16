@@ -63,7 +63,13 @@ private func checkKeyboardMapping(in directory: URL) throws {
     assert(decoded == [owned, caps])
 
     // Reject nil, empty, non-array, F20 conflicts, duplicates, invalid values, and non-string keys.
-    expectMappingError { try KeyboardMapping.verify(property: nil) }
+    do {
+        try KeyboardMapping.verify(property: nil)
+        assertionFailure("Expected capsChanged error")
+    } catch let error as NoCapsError {
+        let message = error.errorDescription ?? ""
+        assert(message.contains("paused automatically") && !message.contains("Disable NoCaps"))
+    }
     expectMappingError { try KeyboardMapping.verify(property: [] as CFArray) }
     expectMappingError { try KeyboardMapping.verify(property: owned as CFDictionary) }
     expectMappingError { try KeyboardMapping.verify(property: [owned, owned] as CFArray) }
@@ -256,10 +262,11 @@ private func checkKeyboardMapping(in directory: URL) throws {
 }
 
 checkKeyBehavior()
+checkIcon()
 checkKeyboardAccess()
 checkAppLifecycle()
 try withTestDirectory("mapping", checkKeyboardMapping)
 try runKeyRemapperChecks()
 print(
-    "NoCaps macOS checks: behavior, permissions, lifecycle, mapping recovery, session cleanup, dispatch, and idle passed"
+    "NoCaps macOS checks: behavior, icons, permissions, lifecycle, mapping recovery, session cleanup, dispatch, mouse chords, and idle passed"
 )

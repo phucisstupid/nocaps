@@ -18,17 +18,32 @@ final class KeyRemapper {
     private var eventTapSource: CFRunLoopSource?
     private var idleMouseTap: CFMachPort?
     private var idleMouseTapSource: CFRunLoopSource?
+    private var heldMouseTap: CFMachPort?
+    private var heldMouseTapSource: CFRunLoopSource?
     private var holdTimer: CFRunLoopTimer?
     private let eventCollector: ((KeyAction, CGEvent) -> Void)?
     private let secureInputEnabled: () -> Bool
     private let uptimeClock: (() -> UInt64)?
     private let physicalFlagsProvider: (() -> CGEventFlags)?
     private let idleMouseTapEnableOverride: ((Bool) -> Void)?
+    private let heldMouseTapEnableOverride: ((Bool) -> Void)?
     private var eventSource: CGEventSource?
     private static let inactiveDeadline: CFAbsoluteTime = 63_113_904_000.0
     private static let reusableTimerInterval: CFTimeInterval = 31_536_000.0
     static let marker: Int64 = 0x4E6F_4361_7073
     private static let controlFlags: CGEventFlags = [.maskControl, CGEventFlags(rawValue: 1)]
+    private static let nonModifierKeyClassFlags: CGEventFlags = [.maskNumericPad, .maskHelp]
+    private static let heldMouseEventMask: CGEventMask =
+        (CGEventMask(1) << CGEventType.leftMouseDown.rawValue)
+        | (CGEventMask(1) << CGEventType.leftMouseUp.rawValue)
+        | (CGEventMask(1) << CGEventType.leftMouseDragged.rawValue)
+        | (CGEventMask(1) << CGEventType.rightMouseDown.rawValue)
+        | (CGEventMask(1) << CGEventType.rightMouseUp.rawValue)
+        | (CGEventMask(1) << CGEventType.rightMouseDragged.rawValue)
+        | (CGEventMask(1) << CGEventType.otherMouseDown.rawValue)
+        | (CGEventMask(1) << CGEventType.otherMouseUp.rawValue)
+        | (CGEventMask(1) << CGEventType.otherMouseDragged.rawValue)
+        | (CGEventMask(1) << CGEventType.scrollWheel.rawValue)
     private static let onConsoleKey: CFString = kCGSessionOnConsoleKey as CFString
     static let activeVerifyIntervalNanoseconds: UInt64 = 10_000_000_000
     private(set) var sessionIsActive = false
@@ -43,6 +58,12 @@ final class KeyRemapper {
     private var idleMouseDisablePending = false
     private var idleMouseRearmPending = false
     private var idleMouseGeneration: UInt64 = 0
+    private var heldMouseTapAttempted = false
+    private var heldMouseTapArmed = false
+    private var heldMouseDisablePending = false
+    private var heldMouseRearmPending = false
+    private var heldMouseGeneration: UInt64 = 0
+    private var inHeldMouseCallback = false
     private var lastVerifyNs: UInt64 = 0
     var onInputSuspended: ((Error?) -> Void)?
     var onWakeFromIdle: (() -> Void)?
@@ -54,7 +75,8 @@ final class KeyRemapper {
         secureInputEnabled: @escaping () -> Bool = { IsSecureEventInputEnabled() },
         uptimeNanoseconds: (() -> UInt64)? = nil,
         physicalFlags: (() -> CGEventFlags)? = nil,
-        idleMouseTapEnable: ((Bool) -> Void)? = nil
+        idleMouseTapEnable: ((Bool) -> Void)? = nil,
+        heldMouseTapEnable: ((Bool) -> Void)? = nil
     ) {
         self.inputState = acceptingInput ? .active : .stopped
         self.behavior = behavior
@@ -64,6 +86,7 @@ final class KeyRemapper {
         self.uptimeClock = uptimeNanoseconds
         self.physicalFlagsProvider = physicalFlags
         self.idleMouseTapEnableOverride = idleMouseTapEnable
+        self.heldMouseTapEnableOverride = heldMouseTapEnable
         self.lastVerifyNs = uptimeNanoseconds?() ?? clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
     }
 
@@ -81,6 +104,12 @@ final class KeyRemapper {
             CFRunLoopSourceInvalidate(idleMouseTapSource)
         }
         if let idleMouseTap { CFMachPortInvalidate(idleMouseTap) }
+        if let heldMouseTap { CGEvent.tapEnable(tap: heldMouseTap, enable: false) }
+        if let heldMouseTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), heldMouseTapSource, .commonModes)
+            CFRunLoopSourceInvalidate(heldMouseTapSource)
+        }
+        if let heldMouseTap { CFMachPortInvalidate(heldMouseTap) }
     }
 
     var isRunning: Bool { eventTap != nil && inputState != .stopped }
@@ -156,6 +185,7 @@ final class KeyRemapper {
         guard inputState == .active, !behavior.isPressed else { return false }
         if let holdTimer { CFRunLoopTimerInvalidate(holdTimer) }
         holdTimer = nil
+        disableHeldMouseTap()
         needsMappingVerify = true
         sawInput = false
         inputState = .idle
@@ -266,6 +296,166 @@ final class KeyRemapper {
         eventTapSource = nil
         eventTap = nil
         removeIdleMouseTap()
+        removeHeldMouseTap()
+    }
+
+    private func removeHeldMouseTap() {
+        heldMouseGeneration &+= 1
+        if let heldMouseTap { CGEvent.tapEnable(tap: heldMouseTap, enable: false) }
+        if let heldMouseTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), heldMouseTapSource, .commonModes)
+            CFRunLoopSourceInvalidate(heldMouseTapSource)
+        }
+        if let heldMouseTap { CFMachPortInvalidate(heldMouseTap) }
+        heldMouseTapSource = nil
+        heldMouseTap = nil
+        heldMouseTapAttempted = false
+        heldMouseTapArmed = false
+        heldMouseDisablePending = false
+        heldMouseRearmPending = false
+    }
+
+    private var hasHeldMouseTap: Bool {
+        heldMouseTap != nil || heldMouseTapEnableOverride != nil
+    }
+
+    private func setHeldMouseTap(enabled: Bool) {
+        if let heldMouseTapEnableOverride {
+            heldMouseTapEnableOverride(enabled)
+        } else if let heldMouseTap {
+            CGEvent.tapEnable(tap: heldMouseTap, enable: enabled)
+        }
+    }
+
+    @inline(never)
+    private func enableHeldMouseTap() {
+        if let heldMouseTapEnableOverride {
+            heldMouseGeneration &+= 1
+            heldMouseDisablePending = false
+            heldMouseRearmPending = false
+            heldMouseTapArmed = true
+            heldMouseTapEnableOverride(true)
+            return
+        }
+        guard eventTap != nil else { return }
+        if let heldMouseTap {
+            heldMouseGeneration &+= 1
+            heldMouseDisablePending = false
+            heldMouseRearmPending = false
+            heldMouseTapArmed = true
+            CGEvent.tapEnable(tap: heldMouseTap, enable: true)
+            return
+        }
+        guard !heldMouseTapAttempted else { return }
+        heldMouseTapAttempted = true
+        // Use .defaultTap (same post-event/override permission as eventTap), never .listenOnly.
+        guard
+            let newTap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                eventsOfInterest: Self.heldMouseEventMask,
+                callback: { proxy, type, event, pointer in
+                    guard let pointer else { return Unmanaged.passUnretained(event) }
+                    return Unmanaged<KeyRemapper>.fromOpaque(pointer).takeUnretainedValue()
+                        .handleHeldMouse(proxy: proxy, type: type, event: event)
+                }, userInfo: Unmanaged.passUnretained(self).toOpaque()
+            )
+        else { return }
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, newTap, 0) else {
+            CGEvent.tapEnable(tap: newTap, enable: false)
+            CFMachPortInvalidate(newTap)
+            return
+        }
+        heldMouseGeneration &+= 1
+        heldMouseDisablePending = false
+        heldMouseRearmPending = false
+        heldMouseTap = newTap
+        heldMouseTapSource = source
+        heldMouseTapArmed = true
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+    }
+
+    private func disableHeldMouseTap() {
+        if inHeldMouseCallback {
+            guard heldMouseTapArmed || heldMouseRearmPending else { return }
+            heldMouseTapArmed = false
+            heldMouseGeneration &+= 1
+            heldMouseRearmPending = false
+            heldMouseDisablePending = false
+            disableHeldMouseTapAsync()
+            return
+        }
+        guard heldMouseTapArmed || heldMouseRearmPending || heldMouseDisablePending else { return }
+        heldMouseTapArmed = false
+        heldMouseGeneration &+= 1
+        heldMouseRearmPending = false
+        heldMouseDisablePending = false
+        setHeldMouseTap(enabled: false)
+    }
+
+    private func disableHeldMouseTapAsync() {
+        guard hasHeldMouseTap, !heldMouseDisablePending else { return }
+        heldMouseDisablePending = true
+        let generation = heldMouseGeneration
+        let mainRunLoop = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
+            guard let self, heldMouseGeneration == generation else { return }
+            heldMouseDisablePending = false
+            if !heldMouseTapArmed {
+                setHeldMouseTap(enabled: false)
+            }
+        }
+        CFRunLoopWakeUp(mainRunLoop)
+    }
+
+    @inline(never)
+    func handleHeldMouse(proxy: CGEventTapProxy?, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        inHeldMouseCallback = true
+        defer { inHeldMouseCallback = false }
+        let forwarded = Unmanaged.passUnretained(event)
+        if type == .tapDisabledByTimeout {
+            // Rearm off-callback only while still active, pressed, and armed; never suspend keyboard remapping.
+            guard inputState == .active, behavior.isPressed, heldMouseTapArmed, !heldMouseRearmPending else {
+                return forwarded
+            }
+            heldMouseRearmPending = true
+            let generation = heldMouseGeneration
+            let mainRunLoop = CFRunLoopGetMain()
+            CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
+                guard let self, heldMouseGeneration == generation else { return }
+                heldMouseRearmPending = false
+                guard inputState == .active, behavior.isPressed, heldMouseTapArmed else { return }
+                setHeldMouseTap(enabled: true)
+            }
+            CFRunLoopWakeUp(mainRunLoop)
+            return forwarded
+        }
+        if type == .tapDisabledByUserInput {
+            // Never suspend keyboard remapping for heldMouseTap.
+            return forwarded
+        }
+        guard inputState == .active, behavior.isPressed else { return forwarded }
+        let isPromotionTrigger: Bool
+        switch type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
+            isPromotionTrigger = true
+        case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+            .leftMouseUp, .rightMouseUp, .otherMouseUp:
+            isPromotionTrigger = false
+        default:
+            return forwarded
+        }
+        guard allowsInput() else { return forwarded }
+        if !sawInput { sawInput = true }
+        let flags = event.flags
+        if behavior.isPending {
+            guard isPromotionTrigger else { return forwarded }
+            disarmHold()
+            send(behavior.promote(), flags: flags, location: event.location, proxy: proxy)
+        }
+        if !flags.contains(Self.controlFlags) {
+            event.flags = flags.union(Self.controlFlags)
+        }
+        return forwarded
     }
 
     private func removeIdleMouseTap() {
@@ -445,7 +635,10 @@ final class KeyRemapper {
         if type == .keyUp {
             let wasPending = behavior.isPending
             let actions = behavior.release(atNanoseconds: wasPending ? event.timestamp : 0)
-            if wasPending && !behavior.isPressed { disarmHold() }
+            if !behavior.isPressed {
+                if wasPending { disarmHold() }
+                disableHeldMouseTap()
+            }
             send(actions, flags: event.flags, location: event.location, proxy: proxy)
         } else if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
             let now = currentUptimeNs()
@@ -453,6 +646,7 @@ final class KeyRemapper {
                 scheduleMappingVerify()
             }
             if behavior.press(atNanoseconds: behavior.isPressed ? 0 : event.timestamp) {
+                enableHeldMouseTap()
                 scheduleHold()
             }
         }
@@ -488,7 +682,7 @@ final class KeyRemapper {
         guard allowsInput() else { return forwarded }
         let flags = event.flags
         if behavior.isPending {
-            guard type == .keyDown else { return forwarded }
+            guard type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return forwarded }
             disarmHold()
             send(behavior.promote(), flags: flags, location: event.location, proxy: proxy)
         }
@@ -585,6 +779,7 @@ final class KeyRemapper {
             idleMouseTapArmed = false
             disableIdleMouseTapAsync()
         }
+        disableHeldMouseTap()
         if behavior.reset() == .one(.controlUp) {
             emit(.controlUp, flags: [], location: nil, proxy: nil)
         }
@@ -595,6 +790,14 @@ final class KeyRemapper {
 
     private func physicalFlags() -> CGEventFlags {
         physicalFlagsProvider?() ?? CGEventSource.flagsState(.hidSystemState)
+    }
+
+    private func sanitizedSyntheticFlags(_ flags: CGEventFlags) -> CGEventFlags {
+        var sanitized = flags.subtracting(Self.nonModifierKeyClassFlags)
+        if sanitized.contains(.maskSecondaryFn), !physicalFlags().contains(.maskSecondaryFn) {
+            sanitized.remove(.maskSecondaryFn)
+        }
+        return sanitized
     }
 
     static func isModifierDown(_ event: CGEvent) -> Bool {
@@ -654,8 +857,9 @@ final class KeyRemapper {
         }
         switch action {
         case .controlDown:
+            let sanitized = sanitizedSyntheticFlags(flags)
             if let event = make(
-                kVK_Control, down: true, type: .flagsChanged, eventFlags: flags.union(Self.controlFlags))
+                kVK_Control, down: true, type: .flagsChanged, eventFlags: sanitized.union(Self.controlFlags))
             {
                 deliver(event)
             }
@@ -664,8 +868,9 @@ final class KeyRemapper {
                 deliver(event)
             }
         case .escape:
-            guard let down = make(kVK_Escape, down: true, type: nil, eventFlags: flags),
-                let up = make(kVK_Escape, down: false, type: nil, eventFlags: flags)
+            let sanitized = sanitizedSyntheticFlags(flags)
+            guard let down = make(kVK_Escape, down: true, type: nil, eventFlags: sanitized),
+                let up = make(kVK_Escape, down: false, type: nil, eventFlags: sanitized)
             else { return }
             deliver(down)
             deliver(up)
