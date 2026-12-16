@@ -111,9 +111,10 @@ jobs:
           cd build
           sha256sum --check NoCaps.zip.sha256 NoCaps-Windows-x64.zip.sha256 NoCaps.exe.sha256
           cat > release-notes.md <<'NOTES'
-          - Upgrade the app icon to a Smoked Amber Liquid Glass design on macOS and Windows.
-          - Construct both Escape key-down and key-up events before posting either on macOS.
-          - Simplify the macOS keyboard mapping, event handling, and build pipeline while keeping all safety and recovery behavior unchanged.
+          - Reduce macOS idle wakeups, timer frequency, and HID mapping checks using an event-driven safety state machine with a coalesced Secure Input fallback timer.
+          - Pause macOS remapping while screens sleep, add on-demand menu teardown and memory reclamation, and optimize recovery journal I/O and binary size.
+          - Trim Windows idle working-set memory, load notification icons at small-icon size, and avoid keeping Launch at Login command buffers allocated.
+          - Use coalescable dual-rate Windows safety timers, filter no-op desktop switch callbacks, and tighten the keyboard hook fast path.
           NOTES
           gh release create "$RELEASE_TAG" NoCaps.zip NoCaps.zip.sha256 \
             NoCaps-Windows-x64.zip NoCaps-Windows-x64.zip.sha256 \
