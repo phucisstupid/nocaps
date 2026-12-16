@@ -1968,6 +1968,100 @@ private func checkEventTapValidationAndRecovery(in directory: URL) throws {
         mouseRemapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 5.02)) == nil)
     mouseController.refuseEnableNewKinds.remove(.heldMouse)
 
+    // Subsequent hot-path keystrokes remain latched until start() reuses eventTap and resets heldMouseTapAttempted.
+    check(
+        mouseRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 5.5)) == nil)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    check(mouseController.ports(for: .heldMouse).count == 5)
+    check(
+        mouseRemapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 5.52)) == nil)
+    let restartedCount = try mouseRemapper.start()
+    check(restartedCount == 1 && mouseController.ports(for: .keyboard).count == 1)
+    check(mouseController.ports(for: .heldMouse).count == 6)
+    let heldTap6 = mouseController.ports(for: .heldMouse)[5]
+    check(CFMachPortIsValid(heldTap6) && !mouseController.isEnabled(heldTap6))
+    check(
+        mouseRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 6)) == nil)
+    waitOnMainRunLoop { mouseController.isEnabled(heldTap6) }
+    check(mouseController.ports(for: .heldMouse).count == 6 && mouseController.isEnabled(heldTap6))
+    check(
+        mouseRemapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 6.02)) == nil)
+    waitOnMainRunLoop { !mouseController.isEnabled(heldTap6) }
+    check(!mouseController.isEnabled(heldTap6))
+
+    // Transient createTap(.heldMouse) failure during initial start() latches hot-path keystrokes, then recovers on start() tap reuse.
+    var retryCurrent = [caps]
+    let retryKbd = KeyboardMapping.Keyboard(
+        id: "retry-held",
+        readProperty: { retryCurrent as CFArray },
+        writeMappings: { retryCurrent = $0 })
+    let retryJournalURL = directory.appendingPathComponent("retry-held.plist")
+    let retryMapping = KeyboardMapping(journalURL: retryJournalURL, keyboards: { [retryKbd] })
+    let retryController = FakeTapController()
+    retryController.failCreateKinds.insert(.heldMouse)
+    var retryHeldCreateCalls = 0
+    let retryBaseDriver = retryController.makeDriver()
+    let retryDriver = KeyRemapper.TapDriver(
+        create: { kind in
+            if kind == .heldMouse { retryHeldCreateCalls += 1 }
+            return retryBaseDriver.create(kind)
+        },
+        isValid: retryBaseDriver.isValid,
+        setEnabled: retryBaseDriver.setEnabled,
+        isEnabled: retryBaseDriver.isEnabled,
+        invalidate: retryBaseDriver.invalidate
+    )
+    var retryActions: [KeyAction] = []
+    let retryRemapper = KeyRemapper(
+        mapping: retryMapping,
+        eventCollector: { action, _ in retryActions.append(action) },
+        secureInputEnabled: { false },
+        physicalFlags: { [] },
+        tapDriver: retryDriver)
+    try retryRemapper.updateSession(isActive: true)
+    let retryInitialCount = try retryRemapper.start()
+    check(retryInitialCount == 1 && retryRemapper.isRunning)
+    check(retryController.ports(for: .keyboard).count == 1 && retryController.ports(for: .heldMouse).isEmpty)
+    check(retryHeldCreateCalls == 1)
+    // Transient failure clears, yet hot-path keystrokes stay latched and do NOT retry tap creation.
+    retryController.failCreateKinds.remove(.heldMouse)
+    check(
+        retryRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 1)) == nil)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    check(retryHeldCreateCalls == 1 && retryController.ports(for: .heldMouse).isEmpty)
+    check(
+        retryRemapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 1.02)) == nil)
+    check(retryHeldCreateCalls == 1 && retryActions == [.escape, .escape])
+    // Explicit start() while reusing the valid keyboard eventTap resets the latch and creates heldMouseTap.
+    let retryReuseCount = try retryRemapper.start()
+    check(retryReuseCount == 1 && retryController.ports(for: .keyboard).count == 1)
+    check(retryHeldCreateCalls == 2 && retryController.ports(for: .heldMouse).count == 1)
+    let recoveredHeldTap = retryController.ports(for: .heldMouse)[0]
+    check(CFMachPortIsValid(recoveredHeldTap) && !retryController.isEnabled(recoveredHeldTap))
+    // Re-running start() with a valid heldMouseTap reuses it without recreating.
+    let retrySteadyCount = try retryRemapper.start()
+    check(
+        retrySteadyCount == 1 && retryHeldCreateCalls == 2
+            && retryController.ports(for: .heldMouse).count == 1)
+    // Caps Lock press now enables recovered heldMouseTap off-callback and promotes mouse chords cleanly.
+    retryActions.removeAll()
+    check(
+        retryRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 2)) == nil)
+    waitOnMainRunLoop { retryController.isEnabled(recoveredHeldTap) }
+    let chordClick = mouseEvent(.leftMouseDown)
+    check(
+        retryRemapper.handleHeldMouse(proxy: nil, type: .leftMouseDown, event: chordClick)?.takeUnretainedValue()
+            === chordClick)
+    check(retryActions == [.controlDown])
+    check(
+        retryRemapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 2.05)) == nil)
+    waitOnMainRunLoop { !retryController.isEnabled(recoveredHeldTap) }
+    check(retryActions == [.controlDown, .controlUp] && !retryController.isEnabled(recoveredHeldTap))
+    let retryStopped = try retryRemapper.stop()
+    check(retryStopped)
+    check(retryCurrent == [caps] && !FileManager.default.fileExists(atPath: retryJournalURL.path))
+    check(retryController.createdByKind.values.flatMap { $0 }.allSatisfy { !CFMachPortIsValid($0) })
+
     // idleMouseTap: entering Deep Idle creates it; waking disables it; invalidation recreates it on next idle.
     check(mouseRemapper.enterIdle() && mouseRemapper.isIdle)
     check(mouseController.ports(for: .idleMouse).count == 1)

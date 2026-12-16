@@ -677,6 +677,18 @@ void cancelPress(bool disarmMouseHookSync = true) {
     }
 }
 
+constexpr bool isLeftControlKey(const KBDLLHOOKSTRUCT& key) noexcept {
+    return key.vkCode == VK_LCONTROL || (key.vkCode == VK_CONTROL && !(key.flags & LLKHF_EXTENDED));
+}
+
+void selfHealPhysicalLeftControl(const KBDLLHOOKSTRUCT* chord = nullptr) {
+    if (control.physicalLeftDown && !control.syntheticLeftDown
+        && (!chord || !isLeftControlKey(*chord))
+        && !(getAsyncKeyState(VK_LCONTROL) & 0x8000)) {
+        control.physicalLeftDown = false;
+    }
+}
+
 // Replay the first chord in the same batch so Control always reaches the app first.
 bool sendAction(KeyAction action, const KBDLLHOOKSTRUCT* chord = nullptr) {
     INPUT inputs[2];
@@ -686,6 +698,7 @@ bool sendAction(KeyAction action, const KBDLLHOOKSTRUCT* chord = nullptr) {
     case KeyAction::none:
         return false;
     case KeyAction::controlDown:
+        selfHealPhysicalLeftControl(chord);
         if (!control.press()) return false;
         pressedControl = true;
         inputs[count++] = keyInput(VK_LCONTROL, false);
@@ -717,6 +730,7 @@ bool sendAction(KeyAction action, const KBDLLHOOKSTRUCT* chord = nullptr) {
         }
         break;
     case KeyAction::controlTap:
+        selfHealPhysicalLeftControl();
         if (control.press()) {
             pressedControl = true;
             inputs[count++] = keyInput(VK_LCONTROL, false);
@@ -763,7 +777,7 @@ bool interceptTrackedKey(const KBDLLHOOKSTRUCT& key, bool down) {
     if (key.dwExtraInfo == marker || (key.flags & LLKHF_INJECTED)) return false;
     const DWORD vk = key.vkCode;
     const bool caps = vk == VK_CAPITAL;
-    const bool leftControl = !caps && (vk == VK_LCONTROL || (vk == VK_CONTROL && !(key.flags & LLKHF_EXTENDED)));
+    const bool leftControl = !caps && isLeftControlKey(key);
     if (!acceptingInput) {
         capsDown = false;
         if (leftControl) control.physicalEvent(down, false);

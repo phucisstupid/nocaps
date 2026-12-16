@@ -2054,6 +2054,7 @@ int main() {
     // GetAsyncKeyState(VK_CAPITAL) reports down), and resamples physicalLeftDown.
     resetCheck();
     assert(!interceptKey(leftCtrl, true) && control.physicalLeftDown);
+    setAsyncKeyDown(VK_LCONTROL, true);
     assert(interceptKey(caps, true) && capsDown && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
     fakeAsyncLeftControlState = 0;
     fakeAsyncCapsState = static_cast<SHORT>(0x8000);
@@ -2426,9 +2427,11 @@ int main() {
     auto altGrCtrl = makeKey(VK_LCONTROL, 0x21D);
     auto altGrMenu = makeKey(VK_RMENU, 0x38, LLKHF_EXTENDED);
     assert(!interceptKey(altGrCtrl, true) && control.physicalLeftDown);
+    setAsyncKeyDown(VK_LCONTROL, true);
     assert(!interceptKey(altGrMenu, true));
     assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
     assert(behavior.isHoldingControl() && !control.syntheticLeftDown && capturedInputs.empty());
+    setAsyncKeyDown(VK_LCONTROL, false);
     assert(interceptKey(altGrCtrl, false) && !control.physicalLeftDown && control.syntheticLeftDown);
     assert(!interceptKey(altGrMenu, false));
     assert(interceptKey(caps, false) && !control.syntheticLeftDown && capturedInputs.size() == 1);
@@ -4708,6 +4711,96 @@ int main() {
     assert(wtsUnRegisterSessionNotification != nullptr);
     unloadWtsApi();
     assert(freeLibraryCalls == 2 && openWtsModuleBalance == 0 && wtsModule == nullptr);
+
+    // 15. Self-healing stale control.physicalLeftDown when a physical VK_LCONTROL key-up is missed while active.
+    // 15a. Missed physical VK_LCONTROL key-up self-heals on hold timeout, key chord, mouse chord, and late controlTap.
+    resetCheck();
+    assert(!interceptKey(leftCtrl, true) && control.physicalLeftDown && !control.syntheticLeftDown);
+    // Physical VK_LCONTROL was released without the hook seeing WM_KEYUP (async key state is up).
+    setAsyncKeyDown(VK_LCONTROL, false);
+    asyncKeyStateCalls = 0;
+    assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
+    assert(behavior.isHoldingControl() && !control.physicalLeftDown && control.syntheticLeftDown);
+    assert(asyncKeyStateCalls == 1 && capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, false);
+    assert(interceptKey(caps, false) && !control.syntheticLeftDown && capturedInputs.size() == 2);
+    expectKey(capturedInputs[1][0], VK_LCONTROL, true);
+
+    // Missed physical VK_LCONTROL key-up self-heals on immediate keyboard chord promotion.
+    resetCheck();
+    assert(!interceptKey(leftCtrl, true) && control.physicalLeftDown && !control.syntheticLeftDown);
+    setAsyncKeyDown(VK_LCONTROL, false);
+    assert(interceptKey(caps, true) && interceptKey(keyA, true));
+    assert(behavior.isHoldingControl() && !control.physicalLeftDown && control.syntheticLeftDown);
+    assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, false);
+    assert(capturedInputs[0][1].ki.wScan == 0x1E && capturedInputs[0][1].ki.dwFlags == KEYEVENTF_SCANCODE);
+    assert(interceptKey(caps, false) && !control.syntheticLeftDown && capturedInputs.size() == 2);
+    expectKey(capturedInputs[1][0], VK_LCONTROL, true);
+
+    // Missed physical VK_LCONTROL key-up self-heals on sub-180 ms mouse chord promotion.
+    resetCheck();
+    window = fakeWindow();
+    assert(!interceptKey(leftCtrl, true) && control.physicalLeftDown && !control.syntheticLeftDown);
+    setAsyncKeyDown(VK_LCONTROL, false);
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
+    assert(callMouseHook(HC_ACTION, WM_LBUTTONDOWN, reinterpret_cast<LPARAM>(&click)) == 0);
+    assert(behavior.isHoldingControl() && !control.physicalLeftDown && control.syntheticLeftDown);
+    assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, false);
+    assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0 && mouseHook == nullptr);
+    assert(interceptKey(caps, false) && !control.syntheticLeftDown && capturedInputs.size() == 2);
+    expectKey(capturedInputs[1][0], VK_LCONTROL, true);
+
+    // Missed physical VK_LCONTROL key-up self-heals on late >= 180 ms release (controlTap).
+    resetCheck();
+    assert(!interceptKey(leftCtrl, true) && control.physicalLeftDown && !control.syntheticLeftDown);
+    setAsyncKeyDown(VK_LCONTROL, false);
+    assert(interceptKey(caps, true));
+    fakeTicks = 1000 + KeyBehavior::holdDelay;
+    assert(interceptKey(caps, false) && !control.physicalLeftDown && !control.syntheticLeftDown);
+    assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, false);
+    expectKey(capturedInputs[0][1], VK_LCONTROL, true);
+
+    // 15b. Genuinely held physical Left Control (GetAsyncKeyState(VK_LCONTROL) & 0x8000) is still respected
+    // across hold, key chord, and controlTap without injecting duplicate VK_LCONTROL down.
+    resetCheck();
+    assert(!interceptKey(leftCtrl, true) && control.physicalLeftDown && !control.syntheticLeftDown);
+    setAsyncKeyDown(VK_LCONTROL, true);
+    assert(interceptKey(caps, true) && !interceptKey(keyA, true));
+    assert(behavior.isHoldingControl() && control.physicalLeftDown && !control.syntheticLeftDown
+           && capturedInputs.empty());
+    setAsyncKeyDown(VK_LCONTROL, false);
+    assert(interceptKey(leftCtrl, false) && !control.physicalLeftDown && control.syntheticLeftDown);
+    assert(interceptKey(caps, false) && !control.syntheticLeftDown && capturedInputs.size() == 1);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, true);
+
+    resetCheck();
+    assert(!interceptKey(leftCtrl, true) && control.physicalLeftDown);
+    setAsyncKeyDown(VK_LCONTROL, true);
+    assert(interceptKey(caps, true));
+    fakeTicks = 1000 + KeyBehavior::holdDelay;
+    assert(interceptKey(caps, false) && control.physicalLeftDown && !control.syntheticLeftDown
+           && capturedInputs.empty());
+
+    // 15c. Zero GetAsyncKeyState overhead on hold/controlTap when control.physicalLeftDown == false,
+    // and fresh VK_LCONTROL down while Caps Lock is pending is not falsely self-healed.
+    resetCheck();
+    asyncKeyStateCalls = 0;
+    assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
+    assert(control.syntheticLeftDown && asyncKeyStateCalls == 0);
+    assert(interceptKey(caps, false) && !control.syntheticLeftDown && asyncKeyStateCalls == 0);
+
+    resetCheck();
+    assert(interceptKey(caps, true) && holdTimerRunning);
+    setAsyncKeyDown(VK_LCONTROL, false);
+    asyncKeyStateCalls = 0;
+    assert(!interceptKey(leftCtrl, true) && behavior.isHoldingControl() && control.physicalLeftDown
+           && !control.syntheticLeftDown && capturedInputs.empty());
+    assert(asyncKeyStateCalls == 1); // Only the chord-autorepeat check in interceptTrackedKey, no self-heal query.
+    assert(interceptKey(caps, false) && control.physicalLeftDown && !control.syntheticLeftDown
+           && capturedInputs.empty());
 
     std::puts("Windows remapper checks passed");
 }

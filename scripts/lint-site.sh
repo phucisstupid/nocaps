@@ -396,6 +396,9 @@ class HTMLChecker(html.parser.HTMLParser):
         self.local_refs = []
         self.in_head = False
         self.in_style = False
+        self.in_script = False
+        self.current_script = None
+        self.inline_scripts = []
         self.noscript_depth = 0
         self.styles = []
         self.regular_styles = []
@@ -419,6 +422,15 @@ class HTMLChecker(html.parser.HTMLParser):
             self.noscript_depth += 1
         elif tag == "style":
             self.in_style = True
+        elif tag == "script":
+            self.in_script = True
+            d_script = dict(attrs)
+            if "src" not in d_script:
+                self.current_script = {
+                    "in_head": self.in_head,
+                    "type": (d_script.get("type") or "").strip().lower(),
+                    "chunks": [],
+                }
         d = dict(attrs)
         classes = (d.get("class") or "").split()
         self.classes_seen.update(classes)
@@ -477,6 +489,15 @@ class HTMLChecker(html.parser.HTMLParser):
             self.noscript_depth -= 1
         elif tag == "style":
             self.in_style = False
+        elif tag == "script":
+            self.in_script = False
+            if self.current_script is not None:
+                self.inline_scripts.append({
+                    "in_head": self.current_script["in_head"],
+                    "type": self.current_script["type"],
+                    "code": "".join(self.current_script["chunks"]),
+                })
+                self.current_script = None
         elif tag == "div" and self.sim_div_depth > 0:
             self.sim_div_depth -= 1
         elif tag == "svg" and self.svg_depth > 0:
@@ -490,6 +511,8 @@ class HTMLChecker(html.parser.HTMLParser):
     def handle_data(self, data):
         if self.sim_noscript_note_tag is not None:
             self.sim_noscript_note_text.append(data)
+        if self.in_script and self.current_script is not None:
+            self.current_script["chunks"].append(data)
         if self.in_style:
             self.styles.append(data)
             if self.noscript_depth == 0:
@@ -603,6 +626,7 @@ def parse_css_declarations(body):
 SCRIPTING_NONE_RE = re.compile(r"^@media\s*\(\s*scripting\s*:\s*none\s*\)$", re.IGNORECASE)
 
 def check_no_js_index_fallback(label, css_text):
+    panel_decls = {}
     panel_hidden_decls = {}
     panels_decls = {}
     tablist_decls = {}
@@ -621,6 +645,8 @@ def check_no_js_index_fallback(label, css_text):
         decls = parse_css_declarations(body)
         selectors = [s.strip() for s in prelude.split(",") if s.strip()]
         for sel in selectors:
+            if sel == ".os-panel" or sel.endswith(" .os-panel") or sel.endswith(">.os-panel"):
+                panel_decls.update(decls)
             if sel == ".os-panel[hidden]" or sel.endswith(" .os-panel[hidden]") or sel.endswith(">.os-panel[hidden]"):
                 panel_hidden_decls.update(decls)
             if sel == ".os-panels" or sel.endswith(" .os-panels") or sel.endswith(">.os-panels"):
@@ -634,6 +660,9 @@ def check_no_js_index_fallback(label, css_text):
                     hidden_control_decls[ctrl].update(decls)
             if sel == ".keycap" or sel.endswith(" .keycap") or sel.endswith(">.keycap"):
                 keycap_decls.update(decls)
+    assert panel_decls.get("scroll-margin-top") in ("0", "0px", "0rem"), (
+        f"{label}: .os-panel must reset scroll-margin-top to 0 in no-JS mode (got {panel_decls!r})"
+    )
     assert panel_hidden_decls.get("display") == "block", (
         f"{label}: .os-panel[hidden] must set display: block (got {panel_hidden_decls!r})"
     )
@@ -693,7 +722,12 @@ for page, content in (("index.html", index_html), ("404.html", not_found_html)):
     assert not checker.dup_ids, f"docs/{page}: duplicate IDs {checker.dup_ids}"
     assert checker.svg_depth == 0, f"docs/{page}: unclosed <svg> tag"
     assert not checker.in_style, f"docs/{page}: unclosed <style> tag"
+    assert not checker.in_script, f"docs/{page}: unclosed <script> tag"
     assert checker.noscript_depth == 0, f"docs/{page}: unclosed <noscript> tag"
+    if page == "index.html":
+        assert len(checker.inline_scripts) >= 1, "docs/index.html: expected early theme inline <script>"
+    if page == "404.html":
+        assert len(checker.inline_scripts) >= 2, "docs/404.html: expected theme init and navigation inline <script> blocks"
     if page == "index.html":
         for required_id in ("install", "install-macos", "install-windows", "panel-macos", "panel-windows", "sim-instructions"):
             assert required_id in checker.ids, f"docs/index.html: missing expected id #{required_id}"
@@ -788,13 +822,21 @@ check_css_braces("docs/styles.css", styles_css)
 check_css_theme_selectors("docs/styles.css", styles_css)
 top_level_css_blocks = parse_css_blocks(styles_css)
 base_noscript_nav_decls = {}
+base_os_panel_decls = {}
 for prelude, body in top_level_css_blocks:
     if not prelude or prelude.startswith("@"):
         continue
-    if any(s.strip() == ".os-noscript-nav" for s in prelude.split(",")):
+    selectors = [s.strip() for s in prelude.split(",")]
+    if ".os-noscript-nav" in selectors:
         base_noscript_nav_decls.update(parse_css_declarations(body))
+    if ".os-panel" in selectors:
+        base_os_panel_decls.update(parse_css_declarations(body))
 assert base_noscript_nav_decls.get("display") == "none", (
     f"docs/styles.css: .os-noscript-nav must default to display: none when JS is enabled (got {base_noscript_nav_decls!r})"
+)
+scroll_margin_top = base_os_panel_decls.get("scroll-margin-top") or base_os_panel_decls.get("scroll-margin-block-start")
+assert scroll_margin_top and not re.fullmatch(r"0(?:px|rem|em)?", scroll_margin_top), (
+    f"docs/styles.css: .os-panel must declare non-zero scroll-margin-top so .os-tablist stays visible (got {base_os_panel_decls!r})"
 )
 scripting_none_blocks = [body for prelude, body in top_level_css_blocks if SCRIPTING_NONE_RE.fullmatch(prelude)]
 assert scripting_none_blocks, "docs/styles.css: missing @media (scripting: none) fallback"
@@ -805,9 +847,80 @@ PY
 
 if command -v node >/dev/null 2>&1; then
     node --input-type=module --check < docs/app.js
-    node --input-type=module <<'JS'
+    inline_scripts_json="$("${python_cmd[@]}" - <<'PY'
+import html.parser, json, pathlib
+
+class InlineScriptExtractor(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.in_head = False
+        self.current = None
+        self.scripts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "head":
+            self.in_head = True
+        elif tag == "script":
+            d = dict(attrs)
+            if "src" not in d:
+                self.current = {
+                    "inHead": self.in_head,
+                    "type": (d.get("type") or "").strip().lower(),
+                    "chunks": [],
+                }
+
+    def handle_endtag(self, tag):
+        if tag == "head":
+            self.in_head = False
+        elif tag == "script" and self.current is not None:
+            self.scripts.append({
+                "inHead": self.current["inHead"],
+                "type": self.current["type"],
+                "code": "".join(self.current["chunks"]),
+            })
+            self.current = None
+
+    def handle_data(self, data):
+        if self.current is not None:
+            self.current["chunks"].append(data)
+
+out = {}
+for page in ("index.html", "404.html"):
+    parser = InlineScriptExtractor()
+    parser.feed((pathlib.Path("docs") / page).read_text(encoding="utf-8"))
+    parser.close()
+    out[page] = parser.scripts
+print(json.dumps(out))
+PY
+)"
+    INLINE_SCRIPTS_JSON="$inline_scripts_json" node --input-type=module <<'JS'
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import vm from "node:vm";
+
+const inlineScripts = JSON.parse(process.env.INLINE_SCRIPTS_JSON || "{}");
+assert.ok(Array.isArray(inlineScripts["index.html"]) && inlineScripts["index.html"].length >= 1, "Expected inline <script> in docs/index.html");
+assert.ok(Array.isArray(inlineScripts["404.html"]) && inlineScripts["404.html"].length >= 2, "Expected inline <script> blocks in docs/404.html");
+
+for (const [page, blocks] of Object.entries(inlineScripts)) {
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i];
+    if (block.type && block.type !== "text/javascript" && block.type !== "application/javascript" && block.type !== "module") {
+      continue;
+    }
+    const args = block.type === "module" ? ["--input-type=module", "--check"] : ["--check"];
+    try {
+      execFileSync(process.execPath, args, {
+        input: block.code,
+        encoding: "utf8",
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    } catch (err) {
+      assert.fail(`Syntax check failed for docs/${page} inline <script> #${i + 1}: ${err.stderr || err.message}`);
+    }
+  }
+}
 
 const source = fs.readFileSync("docs/app.js", "utf8");
 let moduleRunCounter = 0;
@@ -1106,6 +1219,13 @@ class MockElement extends MockEventTarget {
     this.setAttribute("class", String(val));
   }
 
+  get content() {
+    return this.getAttribute("content") ?? "";
+  }
+  set content(val) {
+    this.setAttribute("content", String(val));
+  }
+
   get hidden() {
     if (!this.hasAttribute("hidden")) return false;
     const raw = this.getAttribute("hidden");
@@ -1383,7 +1503,16 @@ function createHarness(options = {}) {
   };
 
   const win = new MockEventTarget();
+  const historyEntries = [initialHash];
   win.location = { hash: initialHash };
+  win.history = {
+    pushState(_state, _title, url) {
+      const next = String(url ?? "");
+      const hashIdx = next.indexOf("#");
+      win.location.hash = hashIdx >= 0 ? next.slice(hashIdx) : "";
+      historyEntries.push(win.location.hash);
+    },
+  };
   win.localStorage = localStorage;
   win.matchMedia = getMediaQuery;
   win.getComputedStyle = (el) => ({
@@ -1469,12 +1598,27 @@ function createHarness(options = {}) {
   panelWin.setAttribute("data-os-panel", "windows");
   panelWin.setAttribute("hidden", "until-found");
 
+  const panelWinInner = doc.createElement("div");
+  panelWinInner.id = "windows-details";
+  panelWin.append(panelWinInner);
+
   osTabs.append(tablist, panelMac, panelWin);
   installSection.append(osTabs);
 
+  const playgroundEl = doc.createElement("div");
+  playgroundEl.id = "playground";
+
+  const heroWinLink = doc.createElement("a");
+  heroWinLink.setAttribute("href", "#panel-windows");
+  const panelMacLink = doc.createElement("a");
+  panelMacLink.setAttribute("href", "#panel-macos");
+  const innerWinLink = doc.createElement("a");
+  innerWinLink.setAttribute("href", "#windows-details");
   const winHashLink = doc.createElement("a");
   winHashLink.setAttribute("href", "#install-windows");
-  doc.body.append(winHashLink, installSection);
+  const playgroundLink = doc.createElement("a");
+  playgroundLink.setAttribute("href", "#playground");
+  doc.body.append(heroWinLink, panelMacLink, innerWinLink, winHashLink, playgroundLink, playgroundEl, installSection);
 
   // Simulator
   const simulator = doc.createElement("div");
@@ -1567,6 +1711,7 @@ function createHarness(options = {}) {
     nav,
     perf,
     storageMap,
+    historyEntries,
     getMediaQuery,
     setNow(ms) {
       nowMs = ms;
@@ -1585,7 +1730,13 @@ function createHarness(options = {}) {
       tabWin,
       panelMac,
       panelWin,
+      panelWinInner,
+      heroWinLink,
+      panelMacLink,
+      innerWinLink,
       winHashLink,
+      playgroundEl,
+      playgroundLink,
       simulator,
       stateEl,
       timerEl,
@@ -1699,7 +1850,7 @@ await withEnv(
 /* 4. OS install tabs tests                                                   */
 /* -------------------------------------------------------------------------- */
 
-await withEnv({ platform: "MacIntel", initialHash: "" }, async ({ win, doc, els }) => {
+await withEnv({ platform: "MacIntel", initialHash: "" }, async ({ win, doc, historyEntries, els }) => {
   // macOS default selected on Mac platform.
   assert.equal(els.tabMac.getAttribute("aria-selected"), "true");
   assert.equal(els.tabMac.tabIndex, 0);
@@ -1760,14 +1911,81 @@ await withEnv({ platform: "MacIntel", initialHash: "" }, async ({ win, doc, els 
   assert.deepEqual(els.panelWin.scrollCalls.at(-1), { behavior: "smooth" });
   assert.equal(els.panelWin.scrollHiddenAtCall.at(-1), false);
 
-  // Clicking visible tab anchor (#install-windows) selects tab without redundantly scrolling the panel.
+  // Hero CTA click to hidden #panel-windows prevents competing default navigation, activates Windows tab,
+  // scrolls #panel-windows ONCE after unhiding, updates location.hash via pushState, and resists duplicate hashchange.
+  els.tabMac.dispatchEvent(new MockEvent("click", { bubbles: true }));
+  assert.equal(els.tabMac.getAttribute("aria-selected"), "true");
+  assert.equal(els.panelWin.getAttribute("hidden"), "until-found");
+  const panelWinScrollsBeforeHero = els.panelWin.scrollCalls.length;
+  const heroClick = new MockEvent("click", { bubbles: true, button: 0 });
+  els.heroWinLink.dispatchEvent(heroClick);
+  assert.equal(heroClick.defaultPrevented, true);
+  assert.equal(els.tabWin.getAttribute("aria-selected"), "true");
+  assert.equal(els.panelWin.hidden, false);
+  assert.equal(els.panelWin.scrollCalls.length, panelWinScrollsBeforeHero + 1);
+  assert.deepEqual(els.panelWin.scrollCalls.at(-1), { behavior: "smooth" });
+  assert.equal(els.panelWin.scrollHiddenAtCall.at(-1), false);
+  assert.equal(win.location.hash, "#panel-windows");
+  // Even if a hashchange fires afterwards, already-visible #panel-windows does not double-scroll.
+  win.dispatchEvent(new MockEvent("hashchange"));
+  assert.equal(els.panelWin.scrollCalls.length, panelWinScrollsBeforeHero + 1);
+
+  // Clicking #panel-windows again when already active & at same hash scrolls once without pushing duplicate history.
+  const historyCountBeforeRepeat = historyEntries.length;
+  const repeatHeroClick = new MockEvent("click", { bubbles: true, button: 0 });
+  els.heroWinLink.dispatchEvent(repeatHeroClick);
+  assert.equal(repeatHeroClick.defaultPrevented, true);
+  assert.equal(els.panelWin.scrollCalls.length, panelWinScrollsBeforeHero + 2);
+  assert.equal(historyEntries.length, historyCountBeforeRepeat);
+
+  // Clicking #panel-macos while hidden switches to macOS, scrolls once, and updates hash.
+  const panelMacScrollsBeforeLink = els.panelMac.scrollCalls.length;
+  const macLinkClick = new MockEvent("click", { bubbles: true, button: 0 });
+  els.panelMacLink.dispatchEvent(macLinkClick);
+  assert.equal(macLinkClick.defaultPrevented, true);
+  assert.equal(els.tabMac.getAttribute("aria-selected"), "true");
+  assert.equal(els.panelMac.hidden, false);
+  assert.equal(els.panelMac.scrollCalls.length, panelMacScrollsBeforeLink + 1);
+  assert.deepEqual(els.panelMac.scrollCalls.at(-1), { behavior: "smooth" });
+  assert.equal(els.panelMac.scrollHiddenAtCall.at(-1), false);
+  assert.equal(win.location.hash, "#panel-macos");
+
+  // Clicking an inner anchor (#windows-details) inside hidden #panel-windows reveals panel and scrolls inner target once.
+  const innerScrollsBefore = els.panelWinInner.scrollCalls.length;
+  const panelWinScrollsBeforeInner = els.panelWin.scrollCalls.length;
+  const innerClick = new MockEvent("click", { bubbles: true, button: 0 });
+  els.innerWinLink.dispatchEvent(innerClick);
+  assert.equal(innerClick.defaultPrevented, true);
+  assert.equal(els.tabWin.getAttribute("aria-selected"), "true");
+  assert.equal(els.panelWin.hidden, false);
+  assert.equal(els.panelWinInner.scrollCalls.length, innerScrollsBefore + 1);
+  assert.deepEqual(els.panelWinInner.scrollCalls.at(-1), { behavior: "smooth" });
+  assert.equal(els.panelWin.scrollCalls.length, panelWinScrollsBeforeInner);
+  assert.equal(win.location.hash, "#windows-details");
+
+  // Clicking visible tab anchor (#install-windows) selects tab, updates hash, and scrolls tab without redundantly scrolling panel.
   els.tabMac.dispatchEvent(new MockEvent("click", { bubbles: true }));
   assert.equal(els.tabMac.getAttribute("aria-selected"), "true");
   const winScrollsBeforeTabLink = els.panelWin.scrollCalls.length;
-  els.winHashLink.dispatchEvent(new MockEvent("click", { bubbles: true, button: 0 }));
+  const tabScrollsBeforeTabLink = els.tabWin.scrollCalls.length;
+  const tabLinkClick = new MockEvent("click", { bubbles: true, button: 0 });
+  els.winHashLink.dispatchEvent(tabLinkClick);
+  assert.equal(tabLinkClick.defaultPrevented, true);
   assert.equal(els.tabWin.getAttribute("aria-selected"), "true");
   assert.equal(els.panelWin.hidden, false);
   assert.equal(els.panelWin.scrollCalls.length, winScrollsBeforeTabLink);
+  assert.equal(els.tabWin.scrollCalls.length, tabScrollsBeforeTabLink + 1);
+  assert.equal(win.location.hash, "#install-windows");
+
+  // Modifier-key clicks on OS links and unrelated #playground links are left to native browser navigation.
+  const metaHeroClick = new MockEvent("click", { bubbles: true, button: 0, metaKey: true });
+  els.heroWinLink.dispatchEvent(metaHeroClick);
+  assert.equal(metaHeroClick.defaultPrevented, false);
+
+  const playgroundClick = new MockEvent("click", { bubbles: true, button: 0 });
+  els.playgroundLink.dispatchEvent(playgroundClick);
+  assert.equal(playgroundClick.defaultPrevented, false);
+  assert.equal(els.playgroundEl.scrollCalls.length, 0);
 
   // Missing target hash (#macos) selects tab and scrolls #install fallback into view.
   const prevScrolls = els.installSection.scrollCalls.length;
@@ -1783,6 +2001,26 @@ await withEnv({ platform: "MacIntel", initialHash: "" }, async ({ win, doc, els 
   assert.equal(els.panelMac.getAttribute("hidden"), "until-found");
 });
 
+// Fresh Mac page load: clicking hero #panel-windows updates history once, switches tab, single scroll, no double scroll.
+await withEnv({ platform: "MacIntel", initialHash: "" }, async ({ win, historyEntries, els }) => {
+  assert.equal(els.tabMac.getAttribute("aria-selected"), "true");
+  assert.equal(els.panelWin.getAttribute("hidden"), "until-found");
+  assert.equal(els.panelWin.scrollCalls.length, 0);
+  const click = new MockEvent("click", { bubbles: true, button: 0 });
+  els.heroWinLink.dispatchEvent(click);
+  assert.equal(click.defaultPrevented, true);
+  assert.equal(els.tabWin.getAttribute("aria-selected"), "true");
+  assert.equal(els.panelWin.hidden, false);
+  assert.equal(els.panelWin.scrollCalls.length, 1);
+  assert.deepEqual(els.panelWin.scrollCalls[0], { behavior: "smooth" });
+  assert.equal(els.panelWin.scrollHiddenAtCall[0], false);
+  assert.equal(win.location.hash, "#panel-windows");
+  assert.deepEqual(historyEntries, ["", "#panel-windows"]);
+  // Repeat click at same hash scrolls once more without adding a duplicate history entry.
+  els.heroWinLink.dispatchEvent(new MockEvent("click", { bubbles: true, button: 0 }));
+  assert.equal(els.panelWin.scrollCalls.length, 2);
+  assert.deepEqual(historyEntries, ["", "#panel-windows"]);
+});
 // Initial hash #panel-windows unhides #panel-windows and scrolls it into view (for browsers without hidden="until-found").
 await withEnv({ platform: "MacIntel", initialHash: "#panel-windows" }, async ({ els }) => {
   assert.equal(els.tabWin.getAttribute("aria-selected"), "true");
@@ -1791,6 +2029,14 @@ await withEnv({ platform: "MacIntel", initialHash: "#panel-windows" }, async ({ 
   assert.deepEqual(els.panelWin.scrollCalls[0], { behavior: "auto" });
   assert.equal(els.panelWin.scrollHiddenAtCall[0], false);
   assert.equal(els.installSection.scrollCalls.length, 0);
+});
+// Initial deep-link hash to an inner anchor (#windows-details) inside hidden #panel-windows reveals panel and scrolls target once.
+await withEnv({ platform: "MacIntel", initialHash: "#windows-details" }, async ({ els }) => {
+  assert.equal(els.tabWin.getAttribute("aria-selected"), "true");
+  assert.equal(els.panelWin.hidden, false);
+  assert.equal(els.panelWinInner.scrollCalls.length, 1);
+  assert.deepEqual(els.panelWinInner.scrollCalls[0], { behavior: "auto" });
+  assert.equal(els.panelWin.scrollCalls.length, 0);
 });
 // Initial hash #panel-macos is already visible in HTML and does not trigger redundant scrollIntoView.
 await withEnv({ platform: "MacIntel", initialHash: "#panel-macos" }, async ({ els }) => {
@@ -2219,7 +2465,116 @@ await withEnv({ reducedMotion: true }, async ({ els }) => {
   assert.equal(els.outputEl.textContent, "⌃E");
 });
 
-console.log("Web KeyBehavior and DOM controller self-checks passed");
+/* -------------------------------------------------------------------------- */
+/* 7. Inline <script> mock-DOM checks (docs/index.html & docs/404.html)       */
+/* -------------------------------------------------------------------------- */
+
+function runInlineThemeInit(scriptCode, { initialTheme = null, initialColorScheme = "light dark", stored = null, throws = false } = {}) {
+  const win = new MockEventTarget();
+  const doc = new MockDocument(win);
+  if (initialTheme !== null) {
+    doc.documentElement.dataset.theme = initialTheme;
+  }
+  const meta = doc.createElement("meta");
+  meta.setAttribute("name", "color-scheme");
+  meta.setAttribute("content", initialColorScheme);
+  doc.head.append(meta);
+  const storage = {
+    getItem(key) {
+      if (throws) throw new Error("storage blocked");
+      return key === "nocaps-theme" ? stored : null;
+    },
+  };
+  const ctx = vm.createContext({ window: win, document: doc, localStorage: storage });
+  vm.runInContext(scriptCode, ctx);
+  return { doc, meta };
+}
+
+for (const [page, defaultTheme, defaultScheme] of [
+  ["index.html", "auto", "light dark"],
+  ["404.html", null, "dark light"],
+]) {
+  const headScript = inlineScripts[page].find((b) => b.inHead);
+  assert.ok(headScript, `Missing inline <head> theme script in docs/${page}`);
+
+  for (const saved of ["dark", "light"]) {
+    const { doc, meta } = runInlineThemeInit(headScript.code, {
+      initialTheme: defaultTheme,
+      initialColorScheme: defaultScheme,
+      stored: saved,
+    });
+    assert.equal(doc.documentElement.dataset.theme, saved, `docs/${page}: expected dataset.theme=${saved}`);
+    assert.equal(meta.getAttribute("content"), saved, `docs/${page}: expected color-scheme=${saved}`);
+  }
+
+  for (const stored of [null, "auto", "sepia"]) {
+    const { doc, meta } = runInlineThemeInit(headScript.code, {
+      initialTheme: defaultTheme,
+      initialColorScheme: defaultScheme,
+      stored,
+    });
+    assert.equal(doc.documentElement.dataset.theme, defaultTheme ?? undefined);
+    assert.equal(meta.getAttribute("content"), defaultScheme);
+  }
+
+  const { doc: errDoc, meta: errMeta } = runInlineThemeInit(headScript.code, {
+    initialTheme: defaultTheme,
+    initialColorScheme: defaultScheme,
+    throws: true,
+  });
+  assert.equal(errDoc.documentElement.dataset.theme, defaultTheme ?? undefined);
+  assert.equal(errMeta.getAttribute("content"), defaultScheme);
+}
+
+{
+  const body404Script = inlineScripts["404.html"].find((b) => !b.inHead);
+  assert.ok(body404Script, "Missing inline <body> navigation script in docs/404.html");
+
+  for (const [pathname, expectedHome] of [
+    ["/nocaps/missing", "/nocaps/"],
+    ["/nocaps/deep/path", "/nocaps/"],
+    ["/404.html", "./"],
+    ["/other/path", "./"],
+  ]) {
+    const win = new MockEventTarget();
+    win.location = { pathname, href: `https://example.test${pathname}` };
+    const doc = new MockDocument(win);
+    const link1 = doc.createElement("a");
+    link1.setAttribute("data-home-link", "");
+    link1.setAttribute("href", "/nocaps/");
+    const link2 = doc.createElement("a");
+    link2.setAttribute("data-home-link", "");
+    link2.setAttribute("href", "/nocaps/");
+    const otherLink = doc.createElement("a");
+    otherLink.setAttribute("href", "https://github.com/phucisstupid/nocaps");
+    doc.body.append(link1, link2, otherLink);
+
+    const ctx = vm.createContext({ window: win, document: doc, location: win.location });
+    vm.runInContext(body404Script.code, ctx);
+
+    assert.equal(link1.getAttribute("href"), expectedHome);
+    assert.equal(link2.getAttribute("href"), expectedHome);
+    assert.equal(otherLink.getAttribute("href"), "https://github.com/phucisstupid/nocaps");
+
+    const initialHref = win.location.href;
+    // Non-Escape, repeat, defaultPrevented, or modified Escape must NOT navigate.
+    doc.dispatchEvent(new MockEvent("keydown", { key: "Enter" }));
+    doc.dispatchEvent(new MockEvent("keydown", { key: "Escape", repeat: true }));
+    const cancelled = new MockEvent("keydown", { key: "Escape" });
+    cancelled.preventDefault();
+    doc.dispatchEvent(cancelled);
+    for (const mod of ["shiftKey", "metaKey", "ctrlKey", "altKey"]) {
+      doc.dispatchEvent(new MockEvent("keydown", { key: "Escape", [mod]: true }));
+    }
+    assert.equal(win.location.href, initialHref);
+
+    // Plain Escape navigates to homeHref.
+    doc.dispatchEvent(new MockEvent("keydown", { key: "Escape" }));
+    assert.equal(win.location.href, expectedHome);
+  }
+}
+
+console.log("Web KeyBehavior, inline script, and DOM controller self-checks passed");
 JS
 elif [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
     echo "Error: node is required in CI to check docs/app.js." >&2

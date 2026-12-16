@@ -253,6 +253,14 @@ function initOSTabs() {
     return { rawId, target };
   }
 
+  function getOSForHash(hash, target) {
+    return (
+      getOSFromHash(hash) ||
+      target?.closest?.('[role="tabpanel"][data-os-panel]')?.dataset.osPanel ||
+      null
+    );
+  }
+
   function scrollHashTarget(element, { smooth = false } = {}) {
     if (!element || typeof element.scrollIntoView !== 'function') return;
     const behavior =
@@ -263,10 +271,9 @@ function initOSTabs() {
   }
 
   const initialHash = window.location.hash;
-  const initialHashOS = getOSFromHash(initialHash);
-  const { rawId: initialRawId, target: initialTarget } = initialHashOS
-    ? resolveHashTarget(initialHash)
-    : { rawId: '', target: null };
+  const { rawId: initialRawId, target: initialTarget } =
+    resolveHashTarget(initialHash);
+  const initialHashOS = getOSForHash(initialHash, initialTarget);
   const initialTargetWasHidden = isElementHiddenByPanel(initialTarget);
 
   for (const container of containers) {
@@ -359,11 +366,11 @@ function initOSTabs() {
     controllers.push({ container, selectOS });
   }
 
-  function applyHashSelection(hash, { scroll = false } = {}) {
-    const os = getOSFromHash(hash);
+  function applyHashSelection(hash, { scroll = false, forceScroll = false } = {}) {
+    const { rawId, target } = resolveHashTarget(hash);
+    const os = getOSForHash(hash, target);
     if (!os) return false;
 
-    const { rawId, target } = resolveHashTarget(hash);
     const wasHidden = isElementHiddenByPanel(target);
 
     for (const { selectOS } of controllers) {
@@ -372,7 +379,7 @@ function initOSTabs() {
 
     if (scroll && rawId) {
       if (target) {
-        if (wasHidden && !isElementHiddenByPanel(target)) {
+        if (!isElementHiddenByPanel(target) && (forceScroll || wasHidden)) {
           scrollHashTarget(target, { smooth: true });
         }
       } else {
@@ -414,8 +421,23 @@ function initOSTabs() {
     const link = event.target.closest?.('a[href^="#"]');
     if (!link) return;
     const href = link.getAttribute('href');
-    if (getOSFromHash(href)) {
-      applyHashSelection(href, { scroll: true });
+    const { rawId, target } = resolveHashTarget(href);
+    if (!rawId || !getOSForHash(href, target)) return;
+
+    event.preventDefault();
+    applyHashSelection(href, { scroll: true, forceScroll: true });
+
+    const nextHash = `#${rawId}`;
+    if (
+      window.location.hash !== nextHash &&
+      window.history &&
+      typeof window.history.pushState === 'function'
+    ) {
+      try {
+        window.history.pushState(null, '', nextHash);
+      } catch {
+        // Ignore History API errors on restricted origins; scrolling already succeeded.
+      }
     }
   });
 }

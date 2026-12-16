@@ -322,7 +322,7 @@ final class KeyRemapper {
             abortStart(restoreMapping: true)
             throw error
         }
-        prepareHeldMouseTap()
+        prepareHeldMouseTap(retryMissing: true)
         return count
     }
 
@@ -480,7 +480,7 @@ final class KeyRemapper {
         inEventTapCallback || inHeldMouseCallback || inIdleMouseCallback
     }
 
-    private func prepareHeldMouseTap() {
+    private func prepareHeldMouseTap(retryMissing: Bool = false) {
         guard heldMouseTapEnableOverride == nil else { return }
         guard let eventTap, isTapValid(eventTap) else { return }
         if let existingTap = heldMouseTap {
@@ -500,6 +500,9 @@ final class KeyRemapper {
                 return
             }
             removeHeldMouseTap()
+        }
+        if retryMissing {
+            heldMouseTapAttempted = false
         }
         guard !heldMouseTapAttempted else { return }
         heldMouseTapAttempted = true

@@ -1774,6 +1774,8 @@ kbd {
 
 .os-panel {
   min-width: 0;
+  /* Keep .os-tablist (~3.15rem) + .os-tabs gap (1.25rem) visible below the sticky header */
+  scroll-margin-top: 4.75rem;
 }
 
 .os-panel[hidden="until-found"] {
@@ -1864,6 +1866,10 @@ kbd {
     display: flex;
     flex-direction: column;
     gap: 1.5rem;
+  }
+
+  .os-panel {
+    scroll-margin-top: 0;
   }
 
   .os-panels .os-panel[hidden] {

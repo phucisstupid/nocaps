@@ -134,9 +134,47 @@ expected_version = ENV.fetch("INFO_PLIST_VERSION")
 abort("Invalid Info.plist CFBundleShortVersionString: #{expected_version.inspect}") unless expected_version.match?(/\A\d+\.\d+(?:\.\d+)?\z/)
 abort("No workflow YAML files found") if ARGV.empty?
 ARGV.each do |path|
-  doc = YAML.safe_load(File.read(path))
+  raw = File.read(path)
+  doc = YAML.safe_load(raw)
   has_trigger = doc.is_a?(Hash) && (doc.key?("on") || doc.key?(true))
   abort("Invalid workflow YAML: #{path}") unless doc.is_a?(Hash) && has_trigger && doc.key?("permissions") && doc.key?("jobs")
+  external_uses_count = 0
+  doc["jobs"].each do |job_name, job|
+    next unless job.is_a?(Hash)
+    uses_refs = []
+    uses_refs << ["job #{job_name}", job["uses"]] if job.key?("uses")
+    if job["steps"].is_a?(Array)
+      job["steps"].each_with_index do |step, idx|
+        next unless step.is_a?(Hash) && step.key?("uses")
+        uses_refs << ["job #{job_name} step #{step["name"] || idx + 1}", step["uses"]]
+      end
+    end
+    uses_refs.each do |location, ref|
+      abort("Invalid uses value at #{path} (#{location}): #{ref.inspect}") unless ref.is_a?(String)
+      if ref.start_with?("./")
+        local_target = ref.delete_prefix("./")
+        abort("Missing local reusable workflow #{ref.inspect} in #{path} (#{location})") unless File.file?(local_target)
+      else
+        external_uses_count += 1
+        unless ref.match?(/\A[A-Za-z0-9._-]+\/[A-Za-z0-9._\/-]+@[0-9a-f]{40}\z/)
+          abort("Unpinned action in #{path} (#{location}): #{ref.inspect} (must pin to a 40-char commit SHA)")
+        end
+      end
+    end
+  end
+  raw_external_uses_count = 0
+  raw.each_line.with_index(1) do |line, lineno|
+    next unless line =~ /\A\s*(?:-\s*)?uses:\s*(.+?)\s*\z/
+    rhs = Regexp.last_match(1)
+    next if rhs.start_with?("./", "\"./", "\x27./")
+    raw_external_uses_count += 1
+    unless rhs.match?(/\A(?:"|\x27)?[A-Za-z0-9._-]+\/[A-Za-z0-9._\/-]+@[0-9a-f]{40}(?:"|\x27)?\s+#\s*v\d+(?:\.\d+)*\s*\z/)
+      abort("Workflow uses: at #{path}:#{lineno} must pin a 40-char lowercase commit SHA with a `# vX` version comment: #{rhs.inspect}")
+    end
+  end
+  if raw_external_uses_count != external_uses_count
+    abort("Workflow uses: line count mismatch in #{path}: parsed #{external_uses_count} external uses, found #{raw_external_uses_count} single-line uses entries")
+  end
   if path.end_with?("/release.yml") || path == "release.yml"
     doc["jobs"].each do |job_name, job|
       next unless job.is_a?(Hash) && job["steps"].is_a?(Array)
