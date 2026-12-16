@@ -755,12 +755,14 @@ private func checkApplicationActivatedAndPausedGuards() {
     let lifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: host)
     check(!lifecycle.launch(preflightedStatus: { .granted }))
 
-    // Active app activation verifies mapping without disturbing activeTrailing or querying isScreenLocked().
+    // Active app activation verifies mapping without disturbing activeTrailing, querying isScreenLocked(), or checkAccessStatus().
     let verifiesBefore = host.verifyCount
     let lockChecksBeforeActive = host.screenLockedCheckCount
+    let accessChecksBeforeActive = host.checkAccessCount
     lifecycle.handleApplicationActivated()
     check(
         host.verifyCount == verifiesBefore + 1 && host.screenLockedCheckCount == lockChecksBeforeActive
+            && host.checkAccessCount == accessChecksBeforeActive
             && lifecycle.safetyMode == .activeTrailing(step: 0))
 
     // Idle app activation disables idleMouseTap once and starts idleMouseProbe(0); second activation skips disable.
@@ -806,6 +808,182 @@ private func checkApplicationActivatedAndPausedGuards() {
     host.verifyError = NoCapsError("Mapping tampered")
     lifecycle.handleApplicationActivated()
     check(!lifecycle.enabled && lifecycle.lastError == "Mapping tampered" && !host.isRemapperRunning)
+
+    // Untrusted app activation: re-checks permission on app switch with zero timers and zero paused checks.
+    let untrustedHost = MockLifecycleHost()
+    untrustedHost.accessStatus = .denied
+    untrustedHost.allAppsTrust = false
+    let untrustedLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: untrustedHost)
+    check(untrustedLifecycle.launch(preflightedStatus: { .denied }))
+    untrustedLifecycle.refresh(checkPermission: false)
+    check(
+        !untrustedLifecycle.trusted && !untrustedHost.isRemapperRunning
+            && untrustedLifecycle.safetyMode == .off && !untrustedLifecycle.safetyTimerArmed
+            && untrustedLifecycle.statusSnapshot.statusText == "keyboard access required")
+
+    // Unchanged .denied queries checkAccessStatus() once without redundant startRemapper() or status churn.
+    let deniedChecksBefore = untrustedHost.checkAccessCount
+    let deniedStartsBefore = untrustedHost.startCount
+    let deniedStopsBefore = untrustedHost.stopCount
+    let deniedSecureBefore = untrustedHost.secureInputCheckCount
+    let deniedSnapsBefore = untrustedHost.snapshots.count
+    untrustedLifecycle.handleApplicationActivated()
+    check(
+        untrustedHost.checkAccessCount == deniedChecksBefore + 1
+            && untrustedHost.startCount == deniedStartsBefore
+            && untrustedHost.stopCount == deniedStopsBefore
+            && untrustedHost.secureInputCheckCount == deniedSecureBefore
+            && untrustedHost.snapshots.count == deniedSnapsBefore
+            && untrustedLifecycle.accessStatus == .denied
+            && !untrustedHost.isRemapperRunning
+            && untrustedLifecycle.safetyMode == .off && !untrustedLifecycle.safetyTimerArmed)
+
+    // macOS 27.3+: switching back after accidentally picking Choose Apps (.denied -> .limitedToSelectedApps)
+    // immediately updates status to "full keyboard access required" without clicking the menu bar or arming timers.
+    untrustedHost.accessStatus = .limitedToSelectedApps
+    let limitedChecksBefore = untrustedHost.checkAccessCount
+    let limitedStartsBefore = untrustedHost.startCount
+    untrustedLifecycle.handleApplicationActivated()
+    check(
+        untrustedHost.checkAccessCount == limitedChecksBefore + 1
+            && untrustedHost.startCount == limitedStartsBefore
+            && untrustedLifecycle.accessStatus == .limitedToSelectedApps
+            && !untrustedLifecycle.trusted
+            && !untrustedHost.isRemapperRunning
+            && untrustedLifecycle.safetyMode == .off && !untrustedLifecycle.safetyTimerArmed
+            && untrustedLifecycle.statusSnapshot.statusText == "full keyboard access required"
+            && untrustedLifecycle.statusSnapshot.menuTitle == "NoCaps 2.2 — Full keyboard access required"
+            && untrustedLifecycle.statusSnapshot.permissionsTitle == "Allow Full Keyboard Access…"
+            && untrustedHost.snapshots.last?.statusText == "full keyboard access required")
+
+    // Unchanged .limitedToSelectedApps does not churn status or startRemapper().
+    let limitedRepeatSnaps = untrustedHost.snapshots.count
+    let limitedRepeatChecks = untrustedHost.checkAccessCount
+    untrustedLifecycle.handleApplicationActivated()
+    check(
+        untrustedHost.checkAccessCount == limitedRepeatChecks + 1
+            && untrustedHost.snapshots.count == limitedRepeatSnaps
+            && untrustedHost.startCount == limitedStartsBefore
+            && untrustedLifecycle.safetyMode == .off && !untrustedLifecycle.safetyTimerArmed)
+
+    // Removing the per-app entry (.limitedToSelectedApps -> .denied) updates status back immediately.
+    untrustedHost.accessStatus = .denied
+    let revertedChecksBefore = untrustedHost.checkAccessCount
+    untrustedLifecycle.handleApplicationActivated()
+    check(
+        untrustedHost.checkAccessCount == revertedChecksBefore + 1
+            && untrustedLifecycle.accessStatus == .denied
+            && untrustedLifecycle.statusSnapshot.statusText == "keyboard access required"
+            && untrustedLifecycle.statusSnapshot.permissionsTitle == "Allow Keyboard Access…"
+            && untrustedLifecycle.safetyMode == .off && !untrustedLifecycle.safetyTimerArmed)
+
+    // Guarded untrusted states (screenLocked, screenAsleep, inactive session, cleanupPending, paused) perform ZERO checks.
+    untrustedHost.screenLocked = true
+    untrustedLifecycle.handleScreenLockChanged(locked: true)
+    untrustedHost.accessStatus = .granted
+    untrustedHost.allAppsTrust = true
+    let lockedUntrustedChecks = untrustedHost.checkAccessCount
+    let lockedUntrustedLockChecks = untrustedHost.screenLockedCheckCount
+    untrustedLifecycle.handleApplicationActivated()
+    check(
+        untrustedHost.checkAccessCount == lockedUntrustedChecks
+            && untrustedHost.screenLockedCheckCount == lockedUntrustedLockChecks
+            && !untrustedLifecycle.trusted && !untrustedHost.isRemapperRunning)
+    untrustedHost.accessStatus = .denied
+    untrustedHost.allAppsTrust = false
+    untrustedHost.screenLocked = false
+    untrustedLifecycle.handleScreenLockChanged(locked: false)
+
+    untrustedLifecycle.handleScreenSleepChanged(sleeping: true)
+    untrustedHost.accessStatus = .granted
+    untrustedHost.allAppsTrust = true
+    let asleepUntrustedChecks = untrustedHost.checkAccessCount
+    untrustedLifecycle.handleApplicationActivated()
+    check(untrustedHost.checkAccessCount == asleepUntrustedChecks && !untrustedLifecycle.trusted)
+    untrustedHost.accessStatus = .denied
+    untrustedHost.allAppsTrust = false
+    untrustedLifecycle.handleScreenSleepChanged(sleeping: false)
+
+    untrustedLifecycle.handleSessionChanged(.didResignActive)
+    untrustedHost.accessStatus = .granted
+    untrustedHost.allAppsTrust = true
+    let inactiveUntrustedChecks = untrustedHost.checkAccessCount
+    untrustedLifecycle.handleApplicationActivated()
+    check(untrustedHost.checkAccessCount == inactiveUntrustedChecks && !untrustedLifecycle.trusted)
+    untrustedHost.accessStatus = .denied
+    untrustedHost.allAppsTrust = false
+    untrustedLifecycle.handleSessionChanged(.didBecomeActive)
+
+    let cleanupUntrustedHost = MockLifecycleHost()
+    cleanupUntrustedHost.stopReturns = false
+    cleanupUntrustedHost.accessStatus = .denied
+    cleanupUntrustedHost.allAppsTrust = false
+    let cleanupUntrustedLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: cleanupUntrustedHost)
+    check(cleanupUntrustedLifecycle.launch(preflightedStatus: { .denied }))
+    check(
+        cleanupUntrustedLifecycle.enabled && !cleanupUntrustedLifecycle.trusted
+            && cleanupUntrustedLifecycle.cleanupPending && cleanupUntrustedHost.sessionIsActive)
+    cleanupUntrustedHost.accessStatus = .granted
+    cleanupUntrustedHost.allAppsTrust = true
+    let cleanupUntrustedChecks = cleanupUntrustedHost.checkAccessCount
+    cleanupUntrustedLifecycle.handleApplicationActivated()
+    check(
+        cleanupUntrustedHost.checkAccessCount == cleanupUntrustedChecks
+            && !cleanupUntrustedLifecycle.trusted && !cleanupUntrustedHost.isRemapperRunning)
+
+    // When paused (enabled == false) while untrusted, handleApplicationActivated() performs ZERO checkAccessStatus() calls.
+    check(!untrustedLifecycle.toggleEnabled())
+    check(!untrustedLifecycle.enabled && !untrustedLifecycle.trusted)
+    untrustedHost.accessStatus = .granted
+    untrustedHost.allAppsTrust = true
+    let pausedUntrustedChecks = untrustedHost.checkAccessCount
+    let pausedUntrustedSnaps = untrustedHost.snapshots.count
+    untrustedLifecycle.handleApplicationActivated()
+    check(
+        untrustedHost.checkAccessCount == pausedUntrustedChecks
+            && untrustedHost.snapshots.count == pausedUntrustedSnaps
+            && !untrustedLifecycle.trusted && !untrustedHost.isRemapperRunning
+            && untrustedLifecycle.safetyMode == .off && !untrustedLifecycle.safetyTimerArmed)
+    untrustedHost.accessStatus = .denied
+    untrustedHost.allAppsTrust = false
+    check(untrustedLifecycle.toggleEnabled())
+    check(untrustedLifecycle.enabled && !untrustedLifecycle.trusted)
+
+    // macOS 13-27.2 / live grant (.denied -> .granted): switching back from System Settings activates immediately.
+    untrustedHost.accessStatus = .granted
+    untrustedHost.allAppsTrust = true
+    let grantChecksBefore = untrustedHost.checkAccessCount
+    let grantStartsBefore = untrustedHost.startCount
+    untrustedLifecycle.handleApplicationActivated()
+    check(
+        untrustedHost.checkAccessCount == grantChecksBefore + 1
+            && untrustedHost.startCount == grantStartsBefore + 1
+            && untrustedLifecycle.trusted && untrustedLifecycle.accessStatus == .granted
+            && untrustedHost.isRemapperRunning
+            && untrustedLifecycle.statusSnapshot.statusText == "active"
+            && untrustedLifecycle.safetyMode == .activeTrailing(step: 0)
+            && untrustedLifecycle.safetyTimerArmed)
+
+    // Once trusted, normal app activation performs ZERO checkAccessStatus() calls.
+    let trustedChecksBefore = untrustedHost.checkAccessCount
+    untrustedLifecycle.handleApplicationActivated()
+    check(untrustedHost.checkAccessCount == trustedChecksBefore && untrustedHost.isRemapperRunning)
+
+    // Direct .limitedToSelectedApps -> .granted transition on app activation also activates immediately.
+    let limitedGrantHost = MockLifecycleHost()
+    limitedGrantHost.accessStatus = .limitedToSelectedApps
+    limitedGrantHost.allAppsTrust = false
+    let limitedGrantLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: limitedGrantHost)
+    check(limitedGrantLifecycle.launch(preflightedStatus: { .limitedToSelectedApps }))
+    limitedGrantLifecycle.refresh(checkPermission: false)
+    limitedGrantHost.accessStatus = .granted
+    limitedGrantHost.allAppsTrust = true
+    let directGrantChecks = limitedGrantHost.checkAccessCount
+    limitedGrantLifecycle.handleApplicationActivated()
+    check(
+        limitedGrantHost.checkAccessCount == directGrantChecks + 1
+            && limitedGrantLifecycle.trusted && limitedGrantHost.isRemapperRunning
+            && limitedGrantLifecycle.safetyMode == .activeTrailing(step: 0))
 }
 
 private func checkScreenSleepSessionAndMenu() {
@@ -825,13 +1003,77 @@ private func checkScreenSleepSessionAndMenu() {
     lifecycle.handleSessionChanged(.didWake)
     check(host.sessionIsActive && lifecycle.screenAsleep && !host.isRemapperRunning)
 
-    // Screen wake while unlocked resumes remapping and checks permissions without querying isScreenLocked().
+    // Screen wake reconciles isScreenLocked() unconditionally, resumes remapping when unlocked, and checks permissions.
     let accessBefore = host.checkAccessCount
     let lockChecksBeforeWake = host.screenLockedCheckCount
     lifecycle.handleScreenSleepChanged(sleeping: false)
     check(
-        !lifecycle.screenAsleep && host.isRemapperRunning && host.checkAccessCount == accessBefore + 1
-            && host.screenLockedCheckCount == lockChecksBeforeWake
+        !lifecycle.screenAsleep && !lifecycle.screenLocked && host.isRemapperRunning
+            && host.checkAccessCount == accessBefore + 1
+            && host.screenLockedCheckCount == lockChecksBeforeWake + 1
+            && lifecycle.safetyMode == .activeTrailing(step: 0))
+
+    // Dropped com.apple.screenIsLocked during display-only sleep is caught unconditionally on screensDidWake,
+    // preventing remapping on the Lock Screen even without a prior screenIsLocked notification or system sleep.
+    lifecycle.handleScreenSleepChanged(sleeping: true)
+    check(lifecycle.screenAsleep && !lifecycle.screenLocked && !host.isRemapperRunning)
+    host.screenLocked = true
+    let lockChecksDroppedLock = host.screenLockedCheckCount
+    let startsBeforeDroppedLock = host.startCount
+    lifecycle.handleScreenSleepChanged(sleeping: false)
+    check(
+        host.screenLockedCheckCount == lockChecksDroppedLock + 1
+            && !lifecycle.screenAsleep && lifecycle.screenLocked && lifecycle.isPaused
+            && !host.isRemapperRunning && host.startCount == startsBeforeDroppedLock
+            && lifecycle.safetyMode == .off && !lifecycle.safetyTimerArmed
+            && lifecycle.statusSnapshot.statusText == "paused while screen is locked")
+    host.screenLocked = false
+    lifecycle.handleScreenLockChanged(locked: false)
+    check(!lifecycle.screenLocked && host.isRemapperRunning)
+
+    // Dropped com.apple.screenIsUnlocked when screensDidWake fired before didWake heals cleanly on didWake.
+    lifecycle.handleScreenSleepChanged(sleeping: true)
+    lifecycle.handleSessionChanged(.willSleep)
+    host.screenLocked = true
+    lifecycle.handleScreenSleepChanged(sleeping: false)
+    check(!host.sessionIsActive && !lifecycle.screenAsleep && lifecycle.screenLocked && !host.isRemapperRunning)
+    host.screenLocked = false
+    let lockChecksBeforeDidWakeHeal = host.screenLockedCheckCount
+    lifecycle.handleSessionChanged(.didWake)
+    check(
+        host.screenLockedCheckCount == lockChecksBeforeDidWakeHeal + 1
+            && host.sessionIsActive && !lifecycle.screenAsleep && !lifecycle.screenLocked
+            && host.isRemapperRunning && lifecycle.statusSnapshot.statusText == "active"
+            && lifecycle.safetyMode == .activeTrailing(step: 0))
+
+    // Dropped com.apple.screenIsLocked when awake before willSleep/didWake is caught on didWake when !screenAsleep.
+    lifecycle.handleSessionChanged(.willSleep)
+    check(!host.sessionIsActive && !lifecycle.screenAsleep && !lifecycle.screenLocked && !host.isRemapperRunning)
+    host.screenLocked = true
+    let startsBeforeLockedDidWake = host.startCount
+    lifecycle.handleSessionChanged(.didWake)
+    check(
+        host.sessionIsActive && !lifecycle.screenAsleep && lifecycle.screenLocked && !host.isRemapperRunning
+            && host.startCount == startsBeforeLockedDidWake && lifecycle.safetyMode == .off
+            && lifecycle.statusSnapshot.statusText == "paused while screen is locked")
+    host.screenLocked = false
+    lifecycle.handleScreenLockChanged(locked: false)
+    check(!lifecycle.screenLocked && host.isRemapperRunning)
+
+    // Dark-wake latch preserves an already-latched screenLocked == true while screenAsleep is still true,
+    // even if live isScreenLocked() transiently reads false during dark wake, and clears once display wakes unlocked.
+    lifecycle.handleScreenSleepChanged(sleeping: true)
+    host.screenLocked = true
+    lifecycle.handleScreenLockChanged(locked: true)
+    lifecycle.handleSessionChanged(.willSleep)
+    host.screenLocked = false
+    lifecycle.handleSessionChanged(.didWake)
+    check(
+        host.sessionIsActive && lifecycle.screenAsleep && lifecycle.screenLocked && !host.isRemapperRunning
+            && lifecycle.safetyMode == .off)
+    lifecycle.handleScreenSleepChanged(sleeping: false)
+    check(
+        !lifecycle.screenAsleep && !lifecycle.screenLocked && host.isRemapperRunning
             && lifecycle.safetyMode == .activeTrailing(step: 0))
 
     // Lock Screen restores Caps Lock immediately before display sleep and stays paused across display wake & dark wake.

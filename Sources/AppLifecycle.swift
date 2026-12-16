@@ -373,7 +373,16 @@ final class AppLifecycle {
     }
 
     func handleApplicationActivated() {
-        guard host.sessionIsActive, !cleanupPending, enabled, trusted, !screenAsleep else {
+        guard host.sessionIsActive, !cleanupPending, enabled, !screenAsleep else {
+            return
+        }
+        if !trusted {
+            guard !screenLocked else { return }
+            let nextStatus = host.checkAccessStatus()
+            if nextStatus != accessStatus {
+                accessStatus = nextStatus
+                refresh()
+            }
             return
         }
         if screenLocked {
@@ -420,7 +429,7 @@ final class AppLifecycle {
 
     func handleScreenSleepChanged(sleeping: Bool) {
         screenAsleep = sleeping
-        if !sleeping, screenLocked {
+        if !sleeping {
             screenLocked = host.isScreenLocked()
         }
         refresh(checkPermission: !sleeping)
@@ -437,8 +446,12 @@ final class AppLifecycle {
         if event == .didBecomeActive, consoleSession {
             screenAsleep = false
             screenLocked = host.isScreenLocked()
-        } else if event == .didWake, consoleSession, host.isScreenLocked() {
-            screenLocked = true
+        } else if event == .didWake, consoleSession {
+            if !screenAsleep {
+                screenLocked = host.isScreenLocked()
+            } else if host.isScreenLocked() {
+                screenLocked = true
+            }
         }
         do {
             try host.updateSession(isActive: consoleSession)

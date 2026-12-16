@@ -1509,6 +1509,46 @@ private final class FakeTapController {
     }
 }
 
+private final class RemapperLifecycleHost: AppLifecycleHost {
+    let remapper: KeyRemapper
+    var schedules: [AppLifecycle.TimerSchedule] = []
+
+    init(remapper: KeyRemapper) {
+        self.remapper = remapper
+    }
+
+    var sessionIsActive: Bool { remapper.sessionIsActive }
+    var isRemapperRunning: Bool { remapper.isRunning }
+    var hasRemapperEventTap: Bool { remapper.hasEventTap }
+    var isRemapperIdle: Bool { remapper.isIdle }
+    var isRemapperKeyPressed: Bool { remapper.isKeyPressed }
+    var hasModalWindow: Bool { false }
+
+    func isConsoleSession() -> Bool { true }
+    func isScreenLocked() -> Bool { false }
+    func isSecureInputEnabled() -> Bool { false }
+    func checkAccessStatus() -> KeyboardAccess.AccessStatus { .granted }
+    func hasAllApplicationsTrust() -> Bool { true }
+    func consumeRecentInput() -> Bool { remapper.consumeRecentInput() }
+    func checkEventTapEnabled() -> Bool { remapper.checkEventTapEnabled() }
+    func verifyMapping() throws -> Bool { try remapper.verifyMapping() }
+    func verifyMappingIfNeeded() throws -> Bool { try remapper.verifyMappingIfNeeded() }
+    func enterIdle() -> Bool { remapper.enterIdle() }
+    func disableIdleMouseTap() { remapper.disableIdleMouseTap() }
+    func rearmIdleMouseTap() { remapper.rearmIdleMouseTap() }
+    func startRemapper() throws -> Int { try remapper.start() }
+    func stopRemapper() throws -> Bool { try remapper.stop() }
+    func updateSession(isActive: Bool) throws { try remapper.updateSession(isActive: isActive) }
+    func scheduleSafetyTimer(_ schedule: AppLifecycle.TimerSchedule) -> Bool {
+        schedules.append(schedule)
+        return true
+    }
+    func cancelSafetyTimer() {}
+    func reclaimMemory() {}
+    func statusDidChange(_: AppLifecycle.StatusSnapshot) {}
+    func focusModalWindow() {}
+}
+
 private func checkEventTapValidationAndRecovery(in directory: URL) throws {
     let src = KeyboardMapping.sourceKey
     let dst = KeyboardMapping.destinationKey
@@ -1641,6 +1681,147 @@ private func checkEventTapValidationAndRecovery(in directory: URL) throws {
     check(
         !remapper.isRunning && !remapper.hasEventTap && !CFMachPortIsValid(seventhTap)
             && current == [caps] && !FileManager.default.fileExists(atPath: journalURL.path))
+
+    // (c5) mapping.apply() failure always runs complete rollback (abortStart(restoreMapping: true)):
+    // (a) mid-way across 2 keyboards, (b) reusedTap == true, (c) hadInvalidTap == true,
+    // and (d) restore failure inside abortStart preserves the journal so AppLifecycle arms .cleanupRetry.
+    let c5JournalURL = directory.appendingPathComponent("tap-apply-rollback.plist")
+    let caps1: KeyboardMapping.Entry = [src: KeyboardMapping.capsUsage, dst: 0x7_0000_0004]
+    let caps2: KeyboardMapping.Entry = [src: KeyboardMapping.capsUsage, dst: 0x7_0000_0005]
+    var current1 = [caps1]
+    var current2 = [caps2]
+    var kbd1Writes: [[KeyboardMapping.Entry]] = []
+    var includeKbd2 = true
+    var failKbd1Restore = false
+    var failKbd2Write = true
+    let kbd1 = KeyboardMapping.Keyboard(
+        id: "c5-kbd-1",
+        readProperty: { current1 as CFArray },
+        writeMappings: { next in
+            if failKbd1Restore && next == [caps1] {
+                throw NoCapsError("kbd1 restore failed")
+            }
+            kbd1Writes.append(next)
+            current1 = next
+        })
+    let kbd2 = KeyboardMapping.Keyboard(
+        id: "c5-kbd-2",
+        readProperty: { current2 as CFArray },
+        writeMappings: { next in
+            if failKbd2Write {
+                throw NoCapsError("kbd2 write failed")
+            }
+            current2 = next
+        })
+    let c5Mapping = KeyboardMapping(journalURL: c5JournalURL, keyboards: { includeKbd2 ? [kbd1, kbd2] : [kbd1] })
+    let c5Controller = FakeTapController()
+    var c5Suspends = 0
+    let c5Remapper = KeyRemapper(
+        mapping: c5Mapping,
+        secureInputEnabled: { false },
+        physicalFlags: { [] },
+        tapDriver: c5Controller.makeDriver())
+    c5Remapper.onInputSuspended = { error in
+        check(error == nil)
+        c5Suspends += 1
+    }
+    try c5Remapper.updateSession(isActive: true)
+
+    // (c5a) Fresh start fails mid-way across 2 keyboards (after writing kbd1 to F20):
+    // tears down the new tap, resets inputState = .stopped, restores kbd1, and deletes the journal.
+    do {
+        _ = try c5Remapper.start()
+        failCheck("Expected NoCapsError when kbd2 write fails mid-way during mapping.apply()")
+    } catch let error as NoCapsError {
+        check(error.errorDescription == "kbd2 write failed")
+    }
+    check(c5Controller.ports(for: .keyboard).count == 1)
+    let c5FreshTap = c5Controller.ports(for: .keyboard)[0]
+    check(
+        kbd1Writes == [[owned], [caps1]]
+            && current1 == [caps1] && current2 == [caps2]
+            && !c5Remapper.isRunning && !c5Remapper.hasEventTap
+            && !CFMachPortIsValid(c5FreshTap)
+            && !FileManager.default.fileExists(atPath: c5JournalURL.path))
+
+    // (c5b) mapping.apply() fails with reusedTap == true (e.g. hotplugging a failing keyboard while running):
+    // tears down the reused tap and heldMouseTap, resets inputState = .stopped, restores kbd1, and deletes the journal.
+    includeKbd2 = false
+    failKbd2Write = false
+    kbd1Writes.removeAll()
+    let c5bStartCount = try c5Remapper.start()
+    check(c5bStartCount == 1 && c5Remapper.isRunning && c5Remapper.hasEventTap && current1 == [owned])
+    check(c5Controller.ports(for: .keyboard).count == 2 && c5Controller.ports(for: .heldMouse).count == 1)
+    let c5ReusedTap = c5Controller.ports(for: .keyboard)[1]
+    let c5HeldTap = c5Controller.ports(for: .heldMouse)[0]
+    check(CFMachPortIsValid(c5ReusedTap) && CFMachPortIsValid(c5HeldTap))
+    includeKbd2 = true
+    failKbd2Write = true
+    do {
+        _ = try c5Remapper.start()
+        failCheck("Expected NoCapsError when mapping.apply() fails with reusedTap == true")
+    } catch let error as NoCapsError {
+        check(error.errorDescription == "kbd2 write failed")
+    }
+    check(
+        c5Controller.ports(for: .keyboard).count == 2
+            && !c5Remapper.isRunning && !c5Remapper.hasEventTap
+            && !CFMachPortIsValid(c5ReusedTap) && !CFMachPortIsValid(c5HeldTap)
+            && current1 == [caps1] && current2 == [caps2]
+            && !FileManager.default.fileExists(atPath: c5JournalURL.path))
+
+    // (c5c) mapping.apply() fails with hadInvalidTap == true:
+    // tears down both the invalidated tap and recreated tap, resets inputState = .stopped, restores kbd1, and deletes journal.
+    includeKbd2 = false
+    failKbd2Write = false
+    let c5cStartCount = try c5Remapper.start()
+    check(c5cStartCount == 1 && c5Remapper.isRunning && c5Remapper.hasEventTap && current1 == [owned])
+    check(c5Controller.ports(for: .keyboard).count == 3)
+    let c5InvalidatedTap = c5Controller.ports(for: .keyboard)[2]
+    CFMachPortInvalidate(c5InvalidatedTap)
+    check(!c5Remapper.checkEventTapEnabled())
+    waitOnMainRunLoop { c5Suspends == 1 }
+    check(!c5Remapper.isRunning && c5Remapper.hasEventTap)
+    includeKbd2 = true
+    failKbd2Write = true
+    do {
+        _ = try c5Remapper.start()
+        failCheck("Expected NoCapsError when mapping.apply() fails with hadInvalidTap == true")
+    } catch let error as NoCapsError {
+        check(error.errorDescription == "kbd2 write failed")
+    }
+    check(c5Controller.ports(for: .keyboard).count == 4)
+    let c5RecreatedTap = c5Controller.ports(for: .keyboard)[3]
+    check(
+        !c5Remapper.isRunning && !c5Remapper.hasEventTap
+            && !CFMachPortIsValid(c5InvalidatedTap) && !CFMachPortIsValid(c5RecreatedTap)
+            && current1 == [caps1] && current2 == [caps2]
+            && !FileManager.default.fileExists(atPath: c5JournalURL.path))
+
+    // (c5d) If restore inside abortStart fails, the recovery journal remains intact so
+    // AppLifecycle.handleError() -> stopRemapping() still arms .cleanupRetry and later restores kbd1 cleanly.
+    includeKbd2 = true
+    failKbd2Write = true
+    failKbd1Restore = true
+    let c5LifecycleHost = RemapperLifecycleHost(remapper: c5Remapper)
+    let c5Lifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: c5LifecycleHost)
+    check(!c5Lifecycle.launch(preflightedStatus: { .granted }))
+    check(
+        !c5Lifecycle.enabled && c5Lifecycle.cleanupPending
+            && c5Lifecycle.lastError == "kbd2 write failed"
+            && c5Lifecycle.safetyMode == .cleanupRetry(step: 0) && c5Lifecycle.safetyTimerArmed
+            && !c5Remapper.isRunning && !c5Remapper.hasEventTap
+            && current1 == [owned] && current2 == [caps2]
+            && FileManager.default.fileExists(atPath: c5JournalURL.path))
+    failKbd1Restore = false
+    c5Lifecycle.handleSafetyTimerFired()
+    check(
+        !c5Lifecycle.enabled && !c5Lifecycle.cleanupPending
+            && c5Lifecycle.lastError == "kbd2 write failed"
+            && c5Lifecycle.safetyMode == .off && !c5Lifecycle.safetyTimerArmed
+            && current1 == [caps1] && current2 == [caps2]
+            && !FileManager.default.fileExists(atPath: c5JournalURL.path))
+    check(c5Controller.createdByKind.values.flatMap { $0 }.allSatisfy { !CFMachPortIsValid($0) })
 
     // (d) Invalidated and un-reenableable heldMouseTap & idleMouseTap recreation.
     controller.failCreateKinds.remove(.keyboard)

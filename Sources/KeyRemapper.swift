@@ -296,7 +296,7 @@ final class KeyRemapper {
         do {
             count = try mapping.apply()
         } catch {
-            if !reusedTap { removeEventTap() }
+            abortStart(restoreMapping: true)
             throw error
         }
         lastVerifyNs = currentUptimeNs()
