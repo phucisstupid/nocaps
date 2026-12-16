@@ -99,11 +99,13 @@ done
         mkdir -p ".build/ModuleCache/render-icons"
         "${compiler[@]}" -module-cache-path ".build/ModuleCache/render-icons" \
             -target "${host_architecture}-apple-macosx13.0" \
+            -O \
             Sources/Icon.swift scripts/render-icons.swift -o "$staging_dir/RenderIcons"
         mv -f "$staging_dir/RenderIcons" .build/RenderIcons
     fi
     .build/RenderIcons "$staging_dir/NoCaps.iconset"
     iconutil -c icns "$staging_dir/NoCaps.iconset" -o "$app_bundle/Contents/Resources/NoCaps.icns"
+    .build/RenderIcons --repack-icns "$app_bundle/Contents/Resources/NoCaps.icns" "$staging_dir/NoCaps.iconset"
 ) &
 build_pids+=("$!")
 build_status=0
