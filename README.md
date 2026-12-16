@@ -1,8 +1,8 @@
 # NoCaps
 
-Make Caps Lock **tap for Escape, hold for Control** — native, dependency-free, and lightweight on macOS 13+ (Apple silicon & Intel) and Windows 10/11 (x64).
+A highly optimized, dependency-free native app that makes Caps Lock **tap for Escape, hold for Control** on macOS 13+ (Apple silicon & Intel) and Windows 10/11 (x64).
 
-https://github.com/user-attachments/assets/2d6eead7-736c-41bb-a0d2-f86ebb927150
+https://github.com/user-attachments/assets/44eed200-64a3-4cf2-9ce1-3c5b7e4020dc
 
 ## macOS
 
