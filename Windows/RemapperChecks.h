@@ -33,7 +33,10 @@ std::vector<TrayCall> trayCalls;
 bool traySucceeds = true;
 int hookInstalls = 0, hookUninstalls = 0, nextHookCalls = 0;
 bool hookInstallSucceeds = true;
-SHORT fakeAsyncCapsState = 0, fakeAsyncLeftControlState = 0;
+SHORT fakeAsyncKeyStates[256]{};
+int asyncKeyStateCalls = 0;
+SHORT& fakeAsyncCapsState = fakeAsyncKeyStates[VK_CAPITAL];
+SHORT& fakeAsyncLeftControlState = fakeAsyncKeyStates[VK_LCONTROL];
 SHORT fakeCapsKeyState = 0;
 int messageBoxCalls = 0, destroyWindowCalls = 0;
 std::wstring lastMessageBoxText;
@@ -137,9 +140,9 @@ HHOOK WINAPI mockSetHook(int, HOOKPROC, HINSTANCE, DWORD) {
 }
 BOOL WINAPI mockUnhook(HHOOK h) { assert(h == fakeKeyHook()); ++hookUninstalls; return TRUE; }
 SHORT WINAPI mockAsyncKeyState(int vk) {
-    if (vk == VK_CAPITAL) return fakeAsyncCapsState;
-    if (vk == VK_LCONTROL) return fakeAsyncLeftControlState;
-    return 0;
+    assert(vk > 0 && vk <= 0xFF);
+    ++asyncKeyStateCalls;
+    return fakeAsyncKeyStates[vk];
 }
 SHORT WINAPI mockGetKeyState(int vk) { return vk == VK_CAPITAL ? fakeCapsKeyState : 0; }
 LRESULT WINAPI mockNextHook(HHOOK, int, WPARAM, LPARAM) { ++nextHookCalls; return 0; }
@@ -301,7 +304,9 @@ void resetCheck() {
     trayCalls.clear();
     hookInstalls = hookUninstalls = nextHookCalls = 0;
     hookInstallSucceeds = true;
-    fakeAsyncCapsState = fakeAsyncLeftControlState = fakeCapsKeyState = 0;
+    std::memset(fakeAsyncKeyStates, 0, sizeof(fakeAsyncKeyStates));
+    asyncKeyStateCalls = 0;
+    fakeCapsKeyState = 0;
     messageBoxCalls = destroyWindowCalls = 0;
     lastMessageBoxText.clear();
     loadImageSucceeds = true;
@@ -330,6 +335,11 @@ void resetCheck() {
     modalUiOpenDuringTrack = false;
     unhookWinEventCalls = wtsUnregisterCalls = postQuitMessageCalls = 0;
     lastQuitCode = -1;
+}
+
+void setAsyncKeyDown(DWORD vk, bool down) {
+    assert(vk > 0u && vk <= 0xFFu);
+    fakeAsyncKeyStates[vk] = down ? static_cast<SHORT>(0x8000) : SHORT{0};
 }
 
 KBDLLHOOKSTRUCT makeKey(DWORD vk, DWORD scan = 0, DWORD flags = 0, ULONG_PTR extra = 0) {
@@ -463,6 +473,143 @@ int main() {
     acceptingInput = false;
     assert(!interceptKey(caps, true));
 
+    // Hardware autorepeat of already-held keys during pending Caps Lock tap must not promote or drop Escape.
+    auto checkHeldAutorepeatAllowsEscape = [&caps](const KBDLLHOOKSTRUCT& heldKey, WPARAM repeatMsg, SHORT asyncState) {
+        resetCheck();
+        assert(heldKey.vkCode > 0u && heldKey.vkCode <= 0xFFu);
+        fakeAsyncKeyStates[heldKey.vkCode] = asyncState;
+        assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+        assert(behavior.isPending() && capsDown && holdTimerRunning && !safetyTimerRunning);
+        nextHookCalls = 0;
+        asyncKeyStateCalls = 0;
+        for (int i = 0; i < 3; ++i) {
+            auto repeatKey = heldKey;
+            assert(keyboardHook(HC_ACTION, repeatMsg, reinterpret_cast<LPARAM>(&repeatKey)) == 0);
+        }
+        assert(nextHookCalls == 3 && asyncKeyStateCalls == 3);
+        assert(behavior.isPending() && holdTimerRunning && !safetyTimerRunning && capturedInputs.empty());
+        fakeTicks = 1050;
+        assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 1);
+        assert(!behavior.isPressed() && !capsDown && !holdTimerRunning && !safetyTimerRunning);
+        assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+        expectKey(capturedInputs[0][0], VK_ESCAPE, false);
+        expectKey(capturedInputs[0][1], VK_ESCAPE, true);
+    };
+    checkHeldAutorepeatAllowsEscape(makeKey(VK_BACK, 0x0E), WM_KEYDOWN, static_cast<SHORT>(0x8000));
+    checkHeldAutorepeatAllowsEscape(makeKey('J', 0x24), WM_KEYDOWN, static_cast<SHORT>(0x8001));
+    checkHeldAutorepeatAllowsEscape(makeKey(VK_RIGHT, 0x4D, LLKHF_EXTENDED), WM_KEYDOWN, static_cast<SHORT>(0x8000));
+    checkHeldAutorepeatAllowsEscape(makeKey(VK_LSHIFT, 0x2A), WM_KEYDOWN, static_cast<SHORT>(0x8000));
+    checkHeldAutorepeatAllowsEscape(makeKey(VK_LMENU, 0x38), WM_SYSKEYDOWN, static_cast<SHORT>(0x8000));
+
+    // Held physical VK_LCONTROL autorepeating during pending Caps Lock tap preserves physicalLeftDown and emits Escape.
+    resetCheck();
+    auto heldLeftCtrl = makeKey(VK_LCONTROL, 0x1D);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&heldLeftCtrl)) == 0);
+    assert(control.physicalLeftDown);
+    setAsyncKeyDown(VK_LCONTROL, true);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(behavior.isPending() && holdTimerRunning && !safetyTimerRunning);
+    nextHookCalls = 0;
+    for (int i = 0; i < 3; ++i) {
+        assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&heldLeftCtrl)) == 0);
+    }
+    assert(nextHookCalls == 3 && behavior.isPending() && holdTimerRunning && !safetyTimerRunning);
+    assert(control.physicalLeftDown && !control.syntheticLeftDown && capturedInputs.empty());
+    fakeTicks = 1040;
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(!behavior.isPressed() && !holdTimerRunning && control.physicalLeftDown && !control.syntheticLeftDown);
+    assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_ESCAPE, false);
+    expectKey(capturedInputs[0][1], VK_ESCAPE, true);
+
+    // Key previously pressed & released (LSB 0x0001 only, MSB 0x8000 clear) still promotes immediately on fresh press.
+    resetCheck();
+    fakeAsyncKeyStates['J'] = 0x0001;
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&keyJ)) == 1);
+    assert(behavior.isHoldingControl() && !holdTimerRunning && safetyTimerRunning);
+    assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, false);
+    assert(capturedInputs[0][1].ki.wScan == 0x24 && capturedInputs[0][1].ki.dwFlags == KEYEVENTF_SCANCODE);
+
+    // Autorepeats AFTER promotion to holding Control take the fast path with zero GetAsyncKeyState/desktop overhead.
+    setAsyncKeyDown('J', true);
+    asyncKeyStateCalls = 0;
+    nextHookCalls = 0;
+    openDesktopCalls = 0;
+    for (int i = 0; i < 5; ++i) {
+        assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&keyJ)) == 0);
+    }
+    assert(nextHookCalls == 5 && asyncKeyStateCalls == 0 && openDesktopCalls == 0);
+    assert(behavior.isHoldingControl() && control.syntheticLeftDown && capturedInputs.size() == 1);
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(!behavior.isPressed() && !control.syntheticLeftDown && !safetyTimerRunning && capturedInputs.size() == 2);
+    expectKey(capturedInputs[1][0], VK_LCONTROL, true);
+
+    // Fresh non-held modifier (VK_LSHIFT) and fresh WM_SYSKEYDOWN chord (while VK_LMENU is held) promote immediately.
+    resetCheck();
+    auto leftShift = makeKey(VK_LSHIFT, 0x2A);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&leftShift)) == 1);
+    assert(behavior.isHoldingControl() && !holdTimerRunning && safetyTimerRunning);
+    assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, false);
+    assert(capturedInputs[0][1].ki.wScan == 0x2A && capturedInputs[0][1].ki.dwFlags == KEYEVENTF_SCANCODE);
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 1);
+
+    resetCheck();
+    auto leftAlt = makeKey(VK_LMENU, 0x38);
+    auto keyF = makeKey('F', 0x21);
+    setAsyncKeyDown(VK_LMENU, true);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(keyboardHook(HC_ACTION, WM_SYSKEYDOWN, reinterpret_cast<LPARAM>(&leftAlt)) == 0);
+    assert(behavior.isPending() && holdTimerRunning && capturedInputs.empty());
+    assert(keyboardHook(HC_ACTION, WM_SYSKEYDOWN, reinterpret_cast<LPARAM>(&keyF)) == 1);
+    assert(behavior.isHoldingControl() && !holdTimerRunning && safetyTimerRunning);
+    assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, false);
+    assert(capturedInputs[0][1].ki.wScan == 0x21 && capturedInputs[0][1].ki.dwFlags == KEYEVENTF_SCANCODE);
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 1);
+
+    // Releasing a held key and pressing it freshly while Caps Lock is still pending promotes immediately.
+    resetCheck();
+    auto backKey = makeKey(VK_BACK, 0x0E);
+    setAsyncKeyDown(VK_BACK, true);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&backKey)) == 0);
+    assert(behavior.isPending() && holdTimerRunning && capturedInputs.empty());
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&backKey)) == 0);
+    setAsyncKeyDown(VK_BACK, false);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&backKey)) == 1);
+    assert(behavior.isHoldingControl() && !holdTimerRunning && safetyTimerRunning);
+    assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, false);
+    assert(capturedInputs[0][1].ki.wScan == 0x0E && capturedInputs[0][1].ki.dwFlags == KEYEVENTF_SCANCODE);
+
+    // Desktop switch arriving during a held-key autorepeat still cancels the pending press safely.
+    resetCheck();
+    setAsyncKeyDown(VK_BACK, true);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+    fakeInputDesktop = L"Winlogon";
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&backKey)) == 0);
+    assert(!acceptingInput && !behavior.isPressed() && !holdTimerRunning && capturedInputs.empty());
+    assert(!postedMessages.empty() && postedMessages.back() == refreshMessage);
+
+    // Out-of-range vkCode (0 and > 0xFF) skips GetAsyncKeyState cleanly and promotes without asserting.
+    resetCheck();
+    auto zeroVk = makeKey(0, 0x1E);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+    asyncKeyStateCalls = 0;
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&zeroVk)) == 1);
+    assert(asyncKeyStateCalls == 0 && behavior.isHoldingControl() && capturedInputs.size() == 1);
+
+    resetCheck();
+    auto overVk = makeKey(0x100, 0x1E);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+    asyncKeyStateCalls = 0;
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&overVk)) == 1);
+    assert(asyncKeyStateCalls == 0 && behavior.isHoldingControl() && capturedInputs.size() == 1);
+
     // 3. Deferred safetyTimer: zero churn on Escape tap, promotion on chord/hold, failures, and physical Control.
     resetCheck();
     assert(interceptKey(caps, true) && !safetyTimerRunning && safetyTimerSets == 0 && holdTimerRunning);
@@ -548,13 +695,30 @@ int main() {
     assert(!interceptKey(keyA, true));
     assert(!behavior.isPressed() && capturedInputs.empty() && !enabled && safetyTimerInterval == slowSafetyInterval);
 
-    // Physical Left Control handoff still starts safetyTimer on promotion even without synthetic Control down.
+    // Physical Left Control handoff still starts safetyTimer on promotion even without synthetic Control down,
+    // including when physical Left Control autorepeats before the fresh chord or hold timeout.
     resetCheck();
     auto leftCtrl = makeKey(VK_LCONTROL, 0x1D);
     assert(!interceptKey(leftCtrl, true) && control.physicalLeftDown);
+    setAsyncKeyDown(VK_LCONTROL, true);
     assert(interceptKey(caps, true) && holdTimerRunning && !safetyTimerRunning);
+    assert(!interceptKey(leftCtrl, true) && behavior.isPending() && holdTimerRunning && !safetyTimerRunning);
     assert(!interceptKey(keyA, true) && behavior.isHoldingControl() && !holdTimerRunning);
     assert(safetyTimerRunning && safetyTimerInterval == fastSafetyInterval && capturedInputs.empty());
+    setAsyncKeyDown(VK_LCONTROL, false);
+    assert(interceptKey(leftCtrl, false) && !control.physicalLeftDown && control.syntheticLeftDown);
+    assert(interceptKey(caps, false) && !control.syntheticLeftDown && !safetyTimerRunning);
+    assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, true);
+
+    resetCheck();
+    assert(!interceptKey(leftCtrl, true) && control.physicalLeftDown);
+    setAsyncKeyDown(VK_LCONTROL, true);
+    assert(interceptKey(caps, true) && holdTimerRunning && !safetyTimerRunning);
+    assert(!interceptKey(leftCtrl, true) && behavior.isPending() && holdTimerRunning && !safetyTimerRunning);
+    assert(windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
+    assert(behavior.isHoldingControl() && !holdTimerRunning && safetyTimerRunning && capturedInputs.empty());
+    setAsyncKeyDown(VK_LCONTROL, false);
     assert(interceptKey(leftCtrl, false) && !control.physicalLeftDown && control.syntheticLeftDown);
     assert(interceptKey(caps, false) && !control.syntheticLeftDown && !safetyTimerRunning);
     assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
@@ -1409,7 +1573,7 @@ int main() {
     assert(lastTrackFlags == static_cast<UINT>(TPM_RETURNCMD | TPM_RIGHTBUTTON));
     assert(modalUiOpenDuringTrack && !modalUiOpen);
     assert(menuItems.size() == 6);
-    assert(menuItems[0].flags == static_cast<UINT>(MF_STRING | MF_DISABLED)
+    assert(menuItems[0].flags == static_cast<UINT>(MF_STRING | MF_DISABLED | MF_GRAYED)
            && menuItems[0].text == std::wstring(appTitle) + L" - Active");
     assert(menuItems[2].id == toggleCommand && (menuItems[2].flags & static_cast<UINT>(MF_CHECKED)) != 0);
     assert(menuItems[3].id == loginCommand && (menuItems[3].flags & static_cast<UINT>(MF_CHECKED)) != 0);
@@ -1434,7 +1598,7 @@ int main() {
            && trayCalls[0].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
            && trayCalls[0].icon == initialPaused && trayCalls[0].tip == capsLockOnError);
     assert(menuItems.size() == 7);
-    assert(menuItems[0].flags == static_cast<UINT>(MF_STRING | MF_DISABLED)
+    assert(menuItems[0].flags == static_cast<UINT>(MF_STRING | MF_DISABLED | MF_GRAYED)
            && menuItems[0].text == std::wstring(appTitle) + L" - Needs attention");
     assert(menuItems[2].id == toggleCommand && (menuItems[2].flags & static_cast<UINT>(MF_CHECKED)) == 0);
     assert(menuItems[4].id == errorCommand && menuItems[4].text == L"Show Error...");
@@ -1503,7 +1667,9 @@ int main() {
            && trayCalls[0].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
            && trayCalls[0].icon == initialPaused
            && trayCalls[0].tip == std::wstring(appTitle) + L" - Waiting for your desktop");
-    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Waiting for your desktop");
+    assert(menuItems.size() == 6
+           && menuItems[0].flags == static_cast<UINT>(MF_STRING | MF_DISABLED | MF_GRAYED)
+           && menuItems[0].text == std::wstring(appTitle) + L" - Waiting for your desktop");
     assert(workingSetTrims == 1);
 
     // Paused state + NIN_KEYSELECT anchor + Caps Lock ON stays Paused (user intentionally paused) and trims working set on cancel.
@@ -1515,7 +1681,8 @@ int main() {
     assert(windowProcedure(nullptr, trayMessage, packAnchor(900, 1040), MAKELPARAM(NIN_KEYSELECT, 1)) == 0);
     assert(getCursorPosCalls == 0 && lastTrackPoint.x == 900 && lastTrackPoint.y == 1040);
     assert(lastError == nullptr && !enabled && menuItems.size() == 6);
-    assert(menuItems[0].text == std::wstring(appTitle) + L" - Paused");
+    assert(menuItems[0].flags == static_cast<UINT>(MF_STRING | MF_DISABLED | MF_GRAYED)
+           && menuItems[0].text == std::wstring(appTitle) + L" - Paused");
     assert(menuItems[2].id == toggleCommand && (menuItems[2].flags & static_cast<UINT>(MF_CHECKED)) == 0);
     assert(menuItems[3].id == loginCommand && (menuItems[3].flags & static_cast<UINT>(MF_CHECKED)) == 0);
     assert(postedMessages.size() == 1 && postedMessages[0] == WM_NULL && workingSetTrims == 1);
@@ -1526,7 +1693,9 @@ int main() {
     behavior.press(1000);
     assert(windowProcedure(nullptr, trayMessage, packAnchor(12, -34), MAKELPARAM(NIN_SELECT, 1)) == 0);
     assert(getCursorPosCalls == 0 && lastTrackPoint.x == 12 && lastTrackPoint.y == -34);
-    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Waiting for your desktop");
+    assert(menuItems.size() == 6
+           && menuItems[0].flags == static_cast<UINT>(MF_STRING | MF_DISABLED | MF_GRAYED)
+           && menuItems[0].text == std::wstring(appTitle) + L" - Waiting for your desktop");
     assert(menuItems[2].id == toggleCommand && (menuItems[2].flags & static_cast<UINT>(MF_CHECKED)) != 0);
     assert(workingSetTrims == 0);
 
@@ -1540,7 +1709,7 @@ int main() {
     assert(windowProcedure(nullptr, trayMessage, 0, MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
     assert(getCursorPosCalls == 1 && lastTrackPoint.x == 640 && lastTrackPoint.y == 480);
     assert(menuItems.size() == 7);
-    assert(menuItems[0].flags == static_cast<UINT>(MF_STRING | MF_DISABLED)
+    assert(menuItems[0].flags == static_cast<UINT>(MF_STRING | MF_DISABLED | MF_GRAYED)
            && menuItems[0].text == std::wstring(appTitle) + L" - Needs attention");
     assert(menuItems[2].id == toggleCommand && (menuItems[2].flags & static_cast<UINT>(MF_CHECKED)) == 0);
     assert(menuItems[4].id == errorCommand && menuItems[4].text == L"Show Error...");

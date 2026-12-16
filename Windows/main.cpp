@@ -564,6 +564,8 @@ bool interceptTrackedKey(const KBDLLHOOKSTRUCT& key, bool down) {
         return true;
     }
     if (down && behavior.isPending()) {
+        // Ignore hardware autorepeat of keys already physically held down.
+        if (vk > 0u && vk <= 0xFFu && (getAsyncKeyState(static_cast<int>(vk)) & 0x8000)) return false;
         killTimer(window, holdTimer);
         return promotePending(&key);
     }
@@ -852,7 +854,7 @@ void showMenu(WPARAM anchor) {
     }
     wchar_t header[trayTipCapacity];
     formatTrayTip(header, trayStatusText());
-    appendMenu(menu, MF_STRING | MF_DISABLED, 0, header);
+    appendMenu(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, header);
     appendMenu(menu, MF_SEPARATOR, 0, nullptr);
     appendMenu(menu, MF_STRING | (enabled ? MF_CHECKED : 0), toggleCommand, L"Enable NoCaps");
     appendMenu(menu, MF_STRING | (atLogin ? MF_CHECKED : 0), loginCommand, L"Launch at Login");
