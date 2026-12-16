@@ -107,6 +107,7 @@ decltype(&AppendMenuW) appendMenu = AppendMenuW;
 decltype(&TrackPopupMenu) trackPopupMenu = TrackPopupMenu;
 decltype(&DestroyMenu) destroyMenu = DestroyMenu;
 decltype(&SetForegroundWindow) setForegroundWindow = SetForegroundWindow;
+decltype(&GetLastActivePopup) getLastActivePopup = GetLastActivePopup;
 decltype(&GetCursorPos) getCursorPos = GetCursorPos;
 decltype(&UnhookWinEvent) unhookWinEvent = UnhookWinEvent;
 decltype(&RegisterSuspendResumeNotification) registerSuspendResumeNotification =
@@ -150,6 +151,7 @@ decltype(&PostQuitMessage) postQuitMessage = PostQuitMessage;
 #define trackPopupMenu TrackPopupMenu
 #define destroyMenu DestroyMenu
 #define setForegroundWindow SetForegroundWindow
+#define getLastActivePopup GetLastActivePopup
 #define getCursorPos GetCursorPos
 #define unhookWinEvent UnhookWinEvent
 #define registerSuspendResumeNotification RegisterSuspendResumeNotification
@@ -443,8 +445,18 @@ void fail(const wchar_t* message) {
     postMessage(window, refreshMessage, 0, 0);
 }
 
+void focusModalPopup() noexcept {
+    if (!window) return;
+    HWND popup = getLastActivePopup(window);
+    if (popup && popup != window) setForegroundWindow(popup);
+}
+
 void showWarning(HWND owner, const wchar_t* message) {
-    if (!message || modalUiOpen) return;
+    if (!message) return;
+    if (modalUiOpen) {
+        focusModalPopup();
+        return;
+    }
     {
         ScopedFlag guard(modalUiOpen);
         messageBox(owner, message, L"NoCaps", MB_OK | MB_ICONWARNING);
@@ -947,7 +959,10 @@ void handleClose(HWND handle) {
 }
 
 void showMenu(WPARAM anchor) {
-    if (modalUiOpen) return;
+    if (modalUiOpen) {
+        focusModalPopup();
+        return;
+    }
     HMENU menu = createPopupMenu();
     if (!menu) return;
     // Recover from a missed resume or session-activate broadcast when the user opens the tray menu.

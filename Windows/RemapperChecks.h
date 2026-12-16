@@ -40,6 +40,7 @@ SHORT& fakeAsyncLeftControlState = fakeAsyncKeyStates[VK_LCONTROL];
 SHORT fakeCapsKeyState = 0;
 int messageBoxCalls = 0, destroyWindowCalls = 0;
 std::wstring lastMessageBoxText;
+void (*onMessageBox)() = nullptr;
 bool loadImageSucceeds = true;
 bool loadPausedImageSucceeds = true;
 int loadImageCalls = 0, destroyIconCalls = 0;
@@ -59,12 +60,17 @@ int regGetCalls = 0, regSetCalls = 0, regDeleteCalls = 0;
 struct MenuItem { UINT flags; UINT_PTR id; std::wstring text; };
 std::vector<MenuItem> menuItems;
 bool createPopupMenuSucceeds = true;
-int createMenuCalls = 0, destroyMenuCalls = 0, setForegroundCalls = 0, getCursorPosCalls = 0, trackMenuCalls = 0;
+int createMenuCalls = 0, destroyMenuCalls = 0, setForegroundCalls = 0, getLastActivePopupCalls = 0,
+    getCursorPosCalls = 0, trackMenuCalls = 0;
+HWND lastForegroundWindow = nullptr;
+HWND lastActivePopupQuery = nullptr;
+HWND fakeLastActivePopup = nullptr;
 POINT fakeCursorPos{320, 240};
 POINT lastTrackPoint{0, 0};
 UINT lastTrackFlags = 0;
 BOOL fakeTrackCommand = 0;
 bool modalUiOpenDuringTrack = false;
+void (*onTrackPopupMenu)() = nullptr;
 int unhookWinEventCalls = 0, wtsUnregisterCalls = 0, postQuitMessageCalls = 0;
 int lastQuitCode = -1;
 bool powerNotifySucceeds = true;
@@ -90,6 +96,7 @@ HDEVNOTIFY fakeDeviceNotify() { return reinterpret_cast<HDEVNOTIFY>(&deviceNotif
 HHOOK fakeKeyHook() { return reinterpret_cast<HHOOK>(&control); }
 HMENU fakeMenuHandle() { return reinterpret_cast<HMENU>(&menuItems); }
 HWND fakeWindow() { return reinterpret_cast<HWND>(&window); }
+HWND fakePopupWindow() { return reinterpret_cast<HWND>(&fakeLastActivePopup); }
 WPARAM packAnchor(short x, short y) noexcept {
     return MAKEWPARAM(static_cast<WORD>(x), static_cast<WORD>(y));
 }
@@ -166,6 +173,7 @@ LRESULT WINAPI mockNextHook(HHOOK, int, WPARAM, LPARAM) { ++nextHookCalls; retur
 int WINAPI mockMessageBox(HWND, LPCWSTR text, LPCWSTR, UINT) {
     ++messageBoxCalls;
     lastMessageBoxText = text ? text : L"";
+    if (onMessageBox) onMessageBox();
     return IDOK;
 }
 BOOL WINAPI mockDestroyWindow(HWND) { ++destroyWindowCalls; return TRUE; }
@@ -249,10 +257,16 @@ BOOL WINAPI mockAppendMenu(HMENU menu, UINT flags, UINT_PTR itemId, LPCWSTR text
     menuItems.push_back({flags, itemId, text ? text : L""});
     return TRUE;
 }
-BOOL WINAPI mockSetForegroundWindow(HWND) {
+BOOL WINAPI mockSetForegroundWindow(HWND target) {
     assert(modalUiOpen);
     ++setForegroundCalls;
+    lastForegroundWindow = target;
     return TRUE;
+}
+HWND WINAPI mockGetLastActivePopup(HWND owner) {
+    ++getLastActivePopupCalls;
+    lastActivePopupQuery = owner;
+    return fakeLastActivePopup;
 }
 BOOL WINAPI mockTrackPopupMenu(HMENU menu, UINT flags, int x, int y, int reserved, HWND, const RECT* rect) {
     assert(menu == fakeMenuHandle() && reserved == 0 && rect == nullptr);
@@ -260,6 +274,7 @@ BOOL WINAPI mockTrackPopupMenu(HMENU menu, UINT flags, int x, int y, int reserve
     lastTrackFlags = flags;
     lastTrackPoint = {x, y};
     modalUiOpenDuringTrack = modalUiOpen;
+    if (onTrackPopupMenu) onTrackPopupMenu();
     return fakeTrackCommand;
 }
 BOOL WINAPI mockDestroyMenu(HMENU menu) {
@@ -341,6 +356,7 @@ void resetCheck() {
     trayRegistered = true;
     formatTrayTip(lastTrayTip, L"Active");
     lastTrayIcon = nullptr;
+    window = nullptr;
     desktopHook = fakeDesktopHook();
     powerNotify = fakePowerNotify();
     deviceNotify = fakeDeviceNotify();
@@ -372,6 +388,7 @@ void resetCheck() {
     fakeCapsKeyState = 0;
     messageBoxCalls = destroyWindowCalls = 0;
     lastMessageBoxText.clear();
+    onMessageBox = nullptr;
     loadImageSucceeds = true;
     loadPausedImageSucceeds = true;
     loadImageCalls = destroyIconCalls = 0;
@@ -390,12 +407,17 @@ void resetCheck() {
     regGetCalls = regSetCalls = regDeleteCalls = 0;
     menuItems.clear();
     createPopupMenuSucceeds = true;
-    createMenuCalls = destroyMenuCalls = setForegroundCalls = getCursorPosCalls = trackMenuCalls = 0;
+    createMenuCalls = destroyMenuCalls = setForegroundCalls = getLastActivePopupCalls = getCursorPosCalls =
+        trackMenuCalls = 0;
+    lastForegroundWindow = nullptr;
+    lastActivePopupQuery = nullptr;
+    fakeLastActivePopup = nullptr;
     fakeCursorPos = {320, 240};
     lastTrackPoint = {0, 0};
     lastTrackFlags = 0;
     fakeTrackCommand = 0;
     modalUiOpenDuringTrack = false;
+    onTrackPopupMenu = nullptr;
     unhookWinEventCalls = wtsUnregisterCalls = postQuitMessageCalls = 0;
     lastQuitCode = -1;
     powerNotifySucceeds = true;
@@ -477,6 +499,7 @@ int main() {
     trackPopupMenu = mockTrackPopupMenu;
     destroyMenu = mockDestroyMenu;
     setForegroundWindow = mockSetForegroundWindow;
+    getLastActivePopup = mockGetLastActivePopup;
     getCursorPos = mockGetCursorPos;
     unhookWinEvent = mockUnhookWinEvent;
     registerSuspendResumeNotification = mockRegisterSuspendResumeNotification;
@@ -2201,12 +2224,144 @@ int main() {
     assert(windowProcedure(nullptr, trayMessage, 0, MAKELPARAM(NIN_SELECT, 1)) == 0);
     assert(getCursorPosCalls == 2 && lastTrackPoint.x == 111 && lastTrackPoint.y == 222);
 
-    // modalUiOpen guard and CreatePopupMenu failure both abort cleanly.
+    // modalUiOpen guard focuses an owned modal popup instead of silently dropping tray clicks or stacking dialogs.
     resetCheck();
     modalUiOpen = true;
+    // window == nullptr aborts safely without querying GetLastActivePopup or focusing.
     showMenu(packAnchor(10, 20));
+    assert(createMenuCalls == 0 && trackMenuCalls == 0 && getLastActivePopupCalls == 0 && setForegroundCalls == 0
+           && postedMessages.empty() && workingSetTrims == 0 && modalUiOpen);
+
+    // Owned modal popup (popup != nullptr && popup != window) is surfaced across WM_CONTEXTMENU, NIN_SELECT, NIN_KEYSELECT.
+    resetCheck();
+    window = fakeWindow();
+    fakeLastActivePopup = fakePopupWindow();
+    modalUiOpen = true;
+    sleeping = true;
+    sessionActive = false;
+    assert(windowProcedure(fakeWindow(), trayMessage, packAnchor(10, 20), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(getLastActivePopupCalls == 1 && lastActivePopupQuery == fakeWindow());
+    assert(setForegroundCalls == 1 && lastForegroundWindow == fakePopupWindow());
+    assert(createMenuCalls == 0 && trackMenuCalls == 0 && destroyMenuCalls == 0 && getCursorPosCalls == 0
+           && postedMessages.empty() && workingSetTrims == 0 && wtsQueryCalls == 0);
+    assert(sleeping && !sessionActive && modalUiOpen);
+    assert(windowProcedure(fakeWindow(), trayMessage, packAnchor(30, 40), MAKELPARAM(NIN_SELECT, 1)) == 0);
+    assert(getLastActivePopupCalls == 2 && setForegroundCalls == 2 && lastForegroundWindow == fakePopupWindow());
+    assert(windowProcedure(fakeWindow(), trayMessage, packAnchor(50, 60), MAKELPARAM(NIN_KEYSELECT, 1)) == 0);
+    assert(getLastActivePopupCalls == 3 && setForegroundCalls == 3 && lastForegroundWindow == fakePopupWindow());
     assert(createMenuCalls == 0 && trackMenuCalls == 0 && postedMessages.empty());
-    modalUiOpen = false;
+
+    // GetLastActivePopup returning window itself (e.g. open popup menu) or nullptr does not call SetForegroundWindow or open a second menu.
+    fakeLastActivePopup = fakeWindow();
+    lastForegroundWindow = nullptr;
+    showMenu(packAnchor(70, 80));
+    assert(getLastActivePopupCalls == 4 && lastActivePopupQuery == fakeWindow()
+           && setForegroundCalls == 3 && lastForegroundWindow == nullptr
+           && createMenuCalls == 0 && trackMenuCalls == 0 && postedMessages.empty());
+    fakeLastActivePopup = nullptr;
+    showMenu(packAnchor(90, 100));
+    assert(getLastActivePopupCalls == 5 && lastActivePopupQuery == fakeWindow()
+           && setForegroundCalls == 3 && lastForegroundWindow == nullptr
+           && createMenuCalls == 0 && trackMenuCalls == 0 && postedMessages.empty());
+
+    // showWarning while modalUiOpen == true focuses the active popup instead of stacking a second MessageBoxW.
+    resetCheck();
+    window = fakeWindow();
+    fakeLastActivePopup = fakePopupWindow();
+    modalUiOpen = true;
+    showWarning(fakeWindow(), L"Second warning");
+    assert(messageBoxCalls == 0 && workingSetTrims == 0);
+    assert(getLastActivePopupCalls == 1 && lastActivePopupQuery == fakeWindow());
+    assert(setForegroundCalls == 1 && lastForegroundWindow == fakePopupWindow());
+    // Null warning message is a pure no-op even while modalUiOpen is true.
+    showWarning(fakeWindow(), nullptr);
+    assert(messageBoxCalls == 0 && getLastActivePopupCalls == 1 && setForegroundCalls == 1);
+    // Popup equal to window, null popup, and null window do not call SetForegroundWindow.
+    fakeLastActivePopup = fakeWindow();
+    showWarning(fakeWindow(), L"Popup is owner");
+    assert(messageBoxCalls == 0 && getLastActivePopupCalls == 2 && setForegroundCalls == 1);
+    fakeLastActivePopup = nullptr;
+    showWarning(fakeWindow(), L"No popup");
+    assert(messageBoxCalls == 0 && getLastActivePopupCalls == 3 && setForegroundCalls == 1);
+    window = nullptr;
+    fakeLastActivePopup = fakePopupWindow();
+    showWarning(nullptr, L"No window");
+    assert(messageBoxCalls == 0 && getLastActivePopupCalls == 3 && setForegroundCalls == 1);
+
+    // WM_COMMAND / WM_CLOSE warning paths while modalUiOpen == true focus the existing modal popup without stacking dialogs.
+    resetCheck();
+    window = fakeWindow();
+    fakeLastActivePopup = fakePopupWindow();
+    modalUiOpen = true;
+    lastError = capsLockOnError;
+    assert(windowProcedure(fakeWindow(), WM_COMMAND, MAKEWPARAM(errorCommand, 0), 0) == 0);
+    assert(messageBoxCalls == 0 && getLastActivePopupCalls == 1 && setForegroundCalls == 1
+           && lastForegroundWindow == fakePopupWindow());
+    enabled = false;
+    acceptingInput = false;
+    fakeCapsKeyState = 1;
+    assert(windowProcedure(fakeWindow(), WM_COMMAND, MAKEWPARAM(toggleCommand, 0), 0) == 0);
+    assert(messageBoxCalls == 0 && getLastActivePopupCalls == 2 && setForegroundCalls == 2
+           && lastForegroundWindow == fakePopupWindow());
+    regSetStatus = ERROR_ACCESS_DENIED;
+    assert(windowProcedure(fakeWindow(), WM_COMMAND, MAKEWPARAM(loginCommand, 0), 0) == 0);
+    assert(messageBoxCalls == 0 && getLastActivePopupCalls == 3 && setForegroundCalls == 3
+           && lastForegroundWindow == fakePopupWindow());
+    escapeReleasePending = true;
+    acceptedCount = 0;
+    assert(windowProcedure(fakeWindow(), WM_CLOSE, 0, 0) == 0);
+    assert(destroyWindowCalls == 0 && messageBoxCalls == 0 && getLastActivePopupCalls == 4
+           && setForegroundCalls == 4 && lastForegroundWindow == fakePopupWindow());
+
+    // Re-entrant tray click and warning during an active MessageBoxW focus the dialog without stacking UI.
+    resetCheck();
+    window = fakeWindow();
+    fakeLastActivePopup = fakePopupWindow();
+    onMessageBox = []() {
+        assert(modalUiOpen);
+        assert(windowProcedure(fakeWindow(), trayMessage, packAnchor(15, 25), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+        assert(windowProcedure(fakeWindow(), trayMessage, packAnchor(16, 26), MAKELPARAM(NIN_SELECT, 1)) == 0);
+        showWarning(fakeWindow(), L"Nested warning");
+        assert(messageBoxCalls == 1 && createMenuCalls == 0 && trackMenuCalls == 0);
+        assert(getLastActivePopupCalls == 3 && setForegroundCalls == 3 && lastForegroundWindow == fakePopupWindow());
+    };
+    showWarning(fakeWindow(), L"First warning");
+    assert(!modalUiOpen && messageBoxCalls == 1 && lastMessageBoxText == L"First warning");
+    assert(getLastActivePopupCalls == 3 && setForegroundCalls == 3 && lastForegroundWindow == fakePopupWindow());
+    assert(createMenuCalls == 0 && trackMenuCalls == 0 && workingSetTrims == 1);
+
+    // Re-entrant showMenu/showWarning during an active TrackPopupMenu (GetLastActivePopup returns window) leave menu undisturbed.
+    resetCheck();
+    window = fakeWindow();
+    fakeLastActivePopup = fakeWindow();
+    fakeTrackCommand = 0;
+    onTrackPopupMenu = []() {
+        assert(modalUiOpen && setForegroundCalls == 1 && lastForegroundWindow == fakeWindow());
+        showMenu(packAnchor(20, 30));
+        showWarning(fakeWindow(), L"Warning during menu");
+        assert(getLastActivePopupCalls == 2 && setForegroundCalls == 1 && lastForegroundWindow == fakeWindow());
+        assert(createMenuCalls == 1 && trackMenuCalls == 1 && messageBoxCalls == 0);
+    };
+    showMenu(packAnchor(10, 20));
+    assert(!modalUiOpen && createMenuCalls == 1 && trackMenuCalls == 1 && destroyMenuCalls == 1);
+    assert(getLastActivePopupCalls == 2 && setForegroundCalls == 1 && lastForegroundWindow == fakeWindow());
+    assert(messageBoxCalls == 0 && workingSetTrims == 1);
+
+    // Normal showMenu and showWarning when modalUiOpen == false do not query GetLastActivePopup.
+    resetCheck();
+    window = fakeWindow();
+    fakeLastActivePopup = fakePopupWindow();
+    fakeTrackCommand = 0;
+    showMenu(packAnchor(10, 20));
+    assert(!modalUiOpen && getLastActivePopupCalls == 0 && setForegroundCalls == 1
+           && lastForegroundWindow == fakeWindow() && createMenuCalls == 1 && trackMenuCalls == 1
+           && destroyMenuCalls == 1 && workingSetTrims == 1);
+    showWarning(fakeWindow(), L"Normal warning");
+    assert(!modalUiOpen && getLastActivePopupCalls == 0 && setForegroundCalls == 1
+           && messageBoxCalls == 1 && lastMessageBoxText == L"Normal warning" && workingSetTrims == 2);
+
+    // CreatePopupMenu failure aborts cleanly.
+    resetCheck();
     createPopupMenuSucceeds = false;
     showMenu(packAnchor(10, 20));
     assert(createMenuCalls == 1 && trackMenuCalls == 0 && destroyMenuCalls == 0 && postedMessages.empty());
