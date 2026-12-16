@@ -49,6 +49,7 @@ func runKeyRemapperChecks() throws {
     try withTestDirectory("session", checkInactiveSessionCleanup)
     try withTestDirectory("dispatch", checkEventDispatch)
     try withTestDirectory("idle", checkIdleAndTapDisabled)
+    try withTestDirectory("idle-mouse", checkIdleMouseTapAndThrottledVerify)
 }
 
 private func checkInactiveSessionCleanup(in directory: URL) throws {
@@ -317,6 +318,152 @@ private func checkIdleAndTapDisabled(in directory: URL) throws {
         assertControlEvents(tapDelivered)
         waitOnMainRunLoop { tapRefreshes == 1 }
         assert(tapRefreshes == 1)
+    }
+}
+
+private func checkIdleMouseTapAndThrottledVerify(in directory: URL) throws {
+    let owned: KeyboardMapping.Entry = [
+        KeyboardMapping.sourceKey: KeyboardMapping.capsUsage,
+        KeyboardMapping.destinationKey: KeyboardMapping.reservedUsage,
+    ]
+    var current: [KeyboardMapping.Entry] = []
+    var reads = 0
+    var failWrite = false
+    var tapStates: [Bool] = []
+    var tapDisabledBeforeRestore = false
+    var nowNs: UInt64 = 100_000_000_000
+    let kbd = KeyboardMapping.Keyboard(
+        id: "mouse",
+        readProperty: {
+            reads += 1
+            return current as CFArray
+        },
+        writeMappings: {
+            if failWrite {
+                tapDisabledBeforeRestore = tapStates.last == false
+                throw SimulatedRestoreFailure()
+            }
+            current = $0
+        })
+    let mapping = KeyboardMapping(journalURL: directory.appendingPathComponent("im.plist"), keyboards: { [kbd] })
+    _ = try mapping.apply()
+
+    var suspends = 0
+    var mouseWakes = 0
+    let remapper = KeyRemapper(
+        mapping: mapping, acceptingInput: true, secureInputEnabled: { false },
+        uptimeNanoseconds: { nowNs }, idleMouseTapEnable: { tapStates.append($0) })
+    try remapper.updateSession(isActive: true)
+    remapper.onInputSuspended = { _ in suspends += 1 }
+    remapper.onIdleMouseWake = { mouseWakes += 1 }
+
+    // Throttled active mapping verification catches competing edits without F20 after 10 s.
+    reads = 0
+    nowNs += KeyRemapper.activeVerifyIntervalNanoseconds - 1
+    assert(reads == 0)
+    let skippedActive = try remapper.verifyMappingIfNeeded()
+    assert(skippedActive && reads == 0)
+    current = []
+    nowNs += 1
+    expectMappingError { _ = try remapper.verifyMappingIfNeeded() }
+    assert(reads == 1)
+    current = [owned]
+    let verifiedAfterFix = try remapper.verifyMappingIfNeeded()
+    assert(verifiedAfterFix && reads == 2)
+    nowNs += 1_000_000_000
+    let throttledAgain = try remapper.verifyMappingIfNeeded()
+    assert(throttledAgain && reads == 2)
+
+    // Waking from Deep Idle on an ordinary key triggers verifyMappingIfNeeded() immediately even within 10 s.
+    assert(remapper.enterIdle() && remapper.isIdle && tapStates == [true])
+    let ordinaryKey = keyboardEvent(kVK_ANSI_A, type: .keyDown)
+    assert(remapper.handle(proxy: nil, type: .keyDown, event: ordinaryKey)?.takeUnretainedValue() === ordinaryKey)
+    assert(!remapper.isIdle)
+    waitOnMainRunLoop { tapStates == [true, false] }
+    assert(tapStates == [true, false])
+    nowNs += 100_000_000
+    let verifiedAfterWake = try remapper.verifyMappingIfNeeded()
+    assert(verifiedAfterWake && reads == 3)
+    nowNs += 100_000_000
+    let skippedAfterWake = try remapper.verifyMappingIfNeeded()
+    assert(skippedAfterWake && reads == 3)
+
+    // .tapDisabledByTimeout rearms idleMouseTap off-callback only when idle & armed; never suspends keyboard tap.
+    let mouseDown = CGEvent(
+        mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left)!
+    tapStates.removeAll()
+    assert(remapper.enterIdle() && tapStates == [true])
+    assert(remapper.handleIdleMouse(type: .tapDisabledByTimeout, event: mouseDown)?.takeUnretainedValue() === mouseDown)
+    waitOnMainRunLoop { tapStates == [true, true] }
+    assert(tapStates == [true, true] && suspends == 0 && remapper.isIdle)
+
+    // .tapDisabledByUserInput is never overridden and never suspends keyboard tap.
+    tapStates.removeAll()
+    assert(
+        remapper.handleIdleMouse(type: .tapDisabledByUserInput, event: mouseDown)?.takeUnretainedValue() === mouseDown)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    assert(tapStates.isEmpty && suspends == 0 && remapper.isIdle)
+
+    // Left-click disarms idleMouseTap immediately so a subsequent timeout does not rearm during probe.
+    assert(remapper.handleIdleMouse(type: .leftMouseDown, event: mouseDown)?.takeUnretainedValue() === mouseDown)
+    assert(remapper.handleIdleMouse(type: .tapDisabledByTimeout, event: mouseDown)?.takeUnretainedValue() === mouseDown)
+    waitOnMainRunLoop { mouseWakes == 1 }
+    assert(mouseWakes == 1 && tapStates == [false] && remapper.isIdle)
+    // Timeout while disarmed during idleMouseProbe does not rearm until rearmIdleMouseTap().
+    assert(remapper.handleIdleMouse(type: .tapDisabledByTimeout, event: mouseDown)?.takeUnretainedValue() === mouseDown)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    assert(tapStates == [false])
+    remapper.rearmIdleMouseTap()
+    assert(tapStates == [false, true])
+
+    // Queued timeout rearm does not re-enable idleMouseTap if disarmed or woken before the block runs.
+    tapStates.removeAll()
+    assert(remapper.handleIdleMouse(type: .tapDisabledByTimeout, event: mouseDown)?.takeUnretainedValue() === mouseDown)
+    remapper.disableIdleMouseTap()
+    assert(tapStates == [false])
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    assert(tapStates == [false])
+    remapper.rearmIdleMouseTap()
+    assert(tapStates == [false, true])
+
+    // stop() synchronously disables idleMouseTap BEFORE mapping.restore(), even if restore() throws.
+    tapStates.removeAll()
+    failWrite = true
+    do {
+        _ = try remapper.stop()
+        assertionFailure("Expected restore failure")
+    } catch is SimulatedRestoreFailure {}
+    assert(tapDisabledBeforeRestore && tapStates == [false] && !remapper.isIdle)
+    failWrite = false
+    try remapper.stop()
+
+    // suspendInput() clears idleMouseTapArmed and unconditionally disables idleMouseTap async while idle or active.
+    current = []
+    _ = try mapping.apply()
+    for testWhileIdle in [true, false] {
+        var subTapStates: [Bool] = []
+        var subSuspends = 0
+        let subRemapper = KeyRemapper(
+            mapping: mapping, acceptingInput: true, secureInputEnabled: { false },
+            uptimeNanoseconds: { nowNs }, idleMouseTapEnable: { subTapStates.append($0) })
+        try subRemapper.updateSession(isActive: true)
+        subRemapper.onInputSuspended = { _ in subSuspends += 1 }
+        if testWhileIdle {
+            assert(subRemapper.enterIdle() && subTapStates == [true])
+            subTapStates.removeAll()
+            // Queue a timeout rearm right before suspendInput() to ensure suspendInput() suppresses it.
+            assert(
+                subRemapper.handleIdleMouse(type: .tapDisabledByTimeout, event: mouseDown)?.takeUnretainedValue()
+                    === mouseDown)
+        }
+        let disabledEv = keyboardEvent(kVK_F20, type: .keyDown)
+        assert(
+            subRemapper.handle(proxy: nil, type: .tapDisabledByTimeout, event: disabledEv)?.takeUnretainedValue()
+                === disabledEv)
+        waitOnMainRunLoop { subSuspends == 1 && subTapStates == [false] }
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+        assert(subSuspends == 1 && subTapStates == [false] && !subRemapper.isIdle)
+        try subRemapper.stop()
     }
 }
 

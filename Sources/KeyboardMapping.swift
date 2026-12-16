@@ -473,7 +473,7 @@ final class KeyboardMapping {
     }
 
     private static func readFileBytes(atPath path: String) throws -> [UInt8]? {
-        let fd = open(path, O_RDONLY | O_CLOEXEC)
+        let fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
         if fd < 0 {
             if errno == ENOENT { return nil }
             throw unreadable
@@ -525,8 +525,7 @@ final class KeyboardMapping {
                 let saved = bytes[index]
                 bytes[index] = 0
                 let created = mkdir(bytes, 0o755) == 0
-                let existsDir =
-                    !created && errno == EEXIST && stat(bytes, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+                let existsDir = !created && stat(bytes, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
                 bytes[index] = saved
                 if !created && !existsDir {
                     throw NoCapsError("NoCaps could not create its recovery directory: \(directory)")

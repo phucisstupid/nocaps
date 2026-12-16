@@ -131,9 +131,18 @@ private func checkKeyboardMapping(in directory: URL) throws {
     ]
     let staleData = try PropertyListSerialization.data(fromPropertyList: staleFields, format: .xml, options: 0)
     try staleData.write(to: journalURL)
+    current["first"] = [unrelated, owned]
     let staleRecovery = KeyboardMapping(journalPath: journalURL.path, keyboards: { keyboards })
     try staleRecovery.restore()
+    assert(current["first"] == [unrelated, owned])
     assert(!FileManager.default.fileExists(atPath: journalURL.path))
+
+    // Non-regular FIFO journals fail immediately without blocking on open().
+    let fifoPath = directory.appendingPathComponent("journal.fifo").path
+    assert(mkfifo(fifoPath, 0o600) == 0)
+    let fifoMapping = KeyboardMapping(journalPath: fifoPath, keyboards: { keyboards })
+    expectMappingError { _ = try fifoMapping.apply() }
+    expectMappingError { try fifoMapping.restore() }
 
     // Empty and corrupt non-plist journals fail apply() and restore() without modifying or deleting the file.
     for corrupt in [Data(), Data("not a plist".utf8)] {

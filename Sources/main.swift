@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case secureInput(elapsed: Int)
         case activeTrailing(step: Int)
         case idleMouseProbe(step: Int)
+        case idleSecureInput
     }
 
     private static let activeCheckInterval: CFTimeInterval = 1
@@ -20,6 +21,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let trailingFinalTolerance: CFTimeInterval = 0.5
     private static let backoffCheckInterval: CFTimeInterval = 5
     private static let backoffCheckTolerance: CFTimeInterval = 0.5
+    private static let idleSecureInputInterval: CFTimeInterval = 15
+    private static let idleSecureInputTolerance: CFTimeInterval = 5
     private static let secureInputBackoffSeconds = 15
     private static let cleanupFastRetries = 3
     private static let mouseProbeDelays: [CFTimeInterval] = [0.2, 1.3, 2.5]
@@ -157,10 +160,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateStatus()
     }
 
-    private func handleSafetyTimerFired() {
-        timer = nil
+    private func handleSafetyTimerFired(_ firedTimer: CFRunLoopTimer?) {
+        guard let firedTimer, timer === firedTimer else { return }
+        if CFRunLoopTimerGetInterval(firedTimer) == 0 {
+            timer = nil
+        }
         switch safetyMode {
         case .off:
+            cancelSafetyTimer()
             return
         case .cleanupRetry(let step):
             safetyMode = .cleanupRetry(step: min(step + 1, Self.cleanupFastRetries))
@@ -196,12 +203,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 refresh(checkPermission: false)
                 return
             }
-            guard remapper.checkEventTapEnabled() else {
-                safetyMode = .off
-                return
-            }
             let hadInput = remapper.consumeRecentInput()
             if remapper.isKeyPressed || hadInput {
+                do {
+                    guard try remapper.verifyMappingIfNeeded() else {
+                        safetyMode = .off
+                        return
+                    }
+                } catch {
+                    safetyMode = .off
+                    handleError(error)
+                    updateStatus()
+                    return
+                }
                 scheduleSafetyTimer(
                     after: Self.activeCheckInterval, tolerance: Self.activeCheckTolerance,
                     mode: .activeTrailing(step: 0))
@@ -209,16 +223,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             switch step {
             case 0:
+                guard remapper.checkEventTapEnabled() else {
+                    safetyMode = .off
+                    return
+                }
                 scheduleSafetyTimer(
                     after: Self.trailingSecondDelay, tolerance: Self.trailingSecondTolerance,
                     mode: .activeTrailing(step: 1))
             case 1:
+                guard remapper.checkEventTapEnabled() else {
+                    safetyMode = .off
+                    return
+                }
                 scheduleSafetyTimer(
                     after: Self.trailingFinalDelay, tolerance: Self.trailingFinalTolerance,
                     mode: .activeTrailing(step: 2))
             default:
+                do {
+                    guard try remapper.verifyMapping() else {
+                        safetyMode = .off
+                        return
+                    }
+                } catch {
+                    safetyMode = .off
+                    handleError(error)
+                    updateStatus()
+                    return
+                }
                 safetyMode = .off
-                if remapper.enterIdle() { malloc_zone_pressure_relief(nil, 0) }
+                let enteredIdle = remapper.enterIdle()
+                updateSafetyTimer()
+                if enteredIdle { malloc_zone_pressure_relief(nil, 0) }
             }
         case .idleMouseProbe(let step):
             guard remapper.sessionIsActive, !cleanupPending, !isPaused, remapper.isRunning, remapper.isIdle else {
@@ -243,6 +278,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 safetyMode = .off
                 remapper.rearmIdleMouseTap()
+                updateSafetyTimer()
+            }
+        case .idleSecureInput:
+            guard remapper.sessionIsActive, !cleanupPending, !isPaused, remapper.isRunning, remapper.isIdle else {
+                cancelSafetyTimer()
+                updateSafetyTimer()
+                return
+            }
+            if IsSecureEventInputEnabled() {
+                cancelSafetyTimer()
+                refresh(checkPermission: false)
             }
         }
     }
@@ -274,7 +320,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         safetyMode = .off
     }
 
-    private func scheduleSafetyTimer(after delay: CFTimeInterval, tolerance: CFTimeInterval, mode: SafetyMode) {
+    private func scheduleSafetyTimer(
+        after delay: CFTimeInterval, interval: CFTimeInterval = 0, tolerance: CFTimeInterval, mode: SafetyMode
+    ) {
         if let timer {
             CFRunLoopTimerInvalidate(timer)
             self.timer = nil
@@ -284,10 +332,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             retain: nil, release: nil, copyDescription: nil)
         guard
             let next = CFRunLoopTimerCreate(
-                kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + delay, 0, 0, 0,
-                { _, info in
+                kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + delay, interval, 0, 0,
+                { firedTimer, info in
                     guard let info else { return }
-                    Unmanaged<AppDelegate>.fromOpaque(info).takeUnretainedValue().handleSafetyTimerFired()
+                    Unmanaged<AppDelegate>.fromOpaque(info).takeUnretainedValue().handleSafetyTimerFired(firedTimer)
                 }, &context)
         else {
             safetyMode = .off
@@ -335,8 +383,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if remapper.isIdle {
-            if case .idleMouseProbe = safetyMode, timer != nil { return }
-            cancelSafetyTimer()
+            if timer != nil {
+                switch safetyMode {
+                case .idleMouseProbe, .idleSecureInput: return
+                default: break
+                }
+            }
+            scheduleSafetyTimer(
+                after: Self.idleSecureInputInterval, interval: Self.idleSecureInputInterval,
+                tolerance: Self.idleSecureInputTolerance, mode: .idleSecureInput)
             return
         }
         if case .activeTrailing = safetyMode, timer != nil { return }
@@ -477,7 +532,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func applicationActivated(_: NSNotification) {
-        guard remapper.sessionIsActive, !screenAsleep, remapper.isRunning || secureInput else { return }
+        guard remapper.sessionIsActive, !cleanupPending, !screenAsleep, remapper.isRunning || secureInput else {
+            return
+        }
         let nextSecureInput = IsSecureEventInputEnabled()
         if secureInput != nextSecureInput {
             refresh(checkPermission: !nextSecureInput)
@@ -485,7 +542,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         guard remapper.isRunning else { return }
         do {
-            try remapper.verifyMapping()
+            guard try remapper.verifyMapping() else {
+                cancelSafetyTimer()
+                return
+            }
         } catch {
             handleError(error)
             updateStatus()
@@ -584,19 +644,18 @@ private func appVersion() -> String {
     return Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? String ?? "?"
 }
 
-let instanceLockFD = acquireInstanceLock()
+// Keep the lock file descriptor open for the process lifetime; the kernel releases the flock on exit.
+_ = acquireInstanceLock()
 let delegate = AppDelegate()
 delegate.beginAccessPreflight()
 let app = NSApplication.shared
-if instanceLockFD == nil {
-    let pid = getpid()
-    if let bundleID = CFBundleGetMainBundle().flatMap(CFBundleGetIdentifier) as String?,
-        NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).contains(where: {
-            $0.processIdentifier != pid
-        })
-    {
-        _exit(0)
-    }
+let pid = getpid()
+if let bundleID = CFBundleGetMainBundle().flatMap(CFBundleGetIdentifier) as String?,
+    NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).contains(where: {
+        $0.processIdentifier != pid
+    })
+{
+    _exit(0)
 }
 app.setActivationPolicy(.accessory)
 app.delegate = delegate
