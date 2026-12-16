@@ -40,6 +40,13 @@ compiler=(xcrun swiftc -swift-version 5)
 .build/NoCapsChecks
 # Cloud providers add bundle metadata that breaks signing; build the app locally.
 staging_dir="$(mktemp -d "${TMPDIR:-/tmp}/nocaps.XXXXXX")"
+keep_staging=false
+cleanup_staging() {
+    if [[ "$keep_staging" != true ]]; then
+        rm -rf "$staging_dir"
+    fi
+}
+trap cleanup_staging EXIT
 app_bundle="$staging_dir/NoCaps.app"
 mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources"
 binaries=()
@@ -102,5 +109,7 @@ if [[ "$nocaps_identity" != "-" ]]; then
         "$staging_dir/verify-zip/NoCaps.app"
 fi
 (cd build && shasum -a 256 NoCaps.zip > NoCaps.zip.sha256)
+rm -rf "${binaries[@]}" "$staging_dir/NoCaps.iconset" "$staging_dir/verify-zip"
+keep_staging=true
 printf '%s\n' "$app_bundle" > .build/app-path
 printf 'Built %s\nArchive: %s/build/NoCaps.zip\n' "$app_bundle" "$PWD"

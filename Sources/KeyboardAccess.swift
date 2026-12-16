@@ -26,9 +26,8 @@ enum KeyboardAccess {
     }
 
     private struct TargetCheckSymbols {
-        let targetBundleIdentifierKey: UnsafeRawPointer
-        let allApplicationsTarget: UnsafeRawPointer
         let allApplicationsOptions: CFDictionary
+        let allApplicationsPromptOptions: CFDictionary
 
         // Resolve the macOS 27.3 public constants dynamically so builds stay compatible with Xcode 27.0 and 27.3.
         static let resolved: TargetCheckSymbols? = {
@@ -40,25 +39,35 @@ enum KeyboardAccess {
                 let all = allSymbol.assumingMemoryBound(to: UnsafeRawPointer?.self).pointee
             else { return nil }
             let stringTypeID = CFStringGetTypeID()
-            let keyValid = Unmanaged<AnyObject>.fromOpaque(key)._withUnsafeGuaranteedRef {
-                CFGetTypeID($0) == stringTypeID
+            let keyRef = Unmanaged<AnyObject>.fromOpaque(key).takeUnretainedValue()
+            let allRef = Unmanaged<AnyObject>.fromOpaque(all).takeUnretainedValue()
+            guard CFGetTypeID(keyRef) == stringTypeID, CFGetTypeID(allRef) == stringTypeID else {
+                return nil
             }
-            let allValid = Unmanaged<AnyObject>.fromOpaque(all)._withUnsafeGuaranteedRef {
-                CFGetTypeID($0) == stringTypeID
-            }
-            guard keyValid, allValid else { return nil }
-            var keyPtr: UnsafeRawPointer? = key
-            var allPtr: UnsafeRawPointer? = all
+            let promptKey: CFString = kAXTrustedCheckOptionPrompt.takeUnretainedValue()
+            let promptValue: CFBoolean = kCFBooleanTrue
             var keyCallbacks = kCFTypeDictionaryKeyCallBacks
             var valueCallbacks = kCFTypeDictionaryValueCallBacks
+            var checkKeys: [UnsafeRawPointer?] = [key]
+            var checkValues: [UnsafeRawPointer?] = [all]
+            var promptKeys: [UnsafeRawPointer?] = [
+                key, UnsafeRawPointer(Unmanaged.passUnretained(promptKey).toOpaque()),
+            ]
+            var promptValues: [UnsafeRawPointer?] = [
+                all, UnsafeRawPointer(Unmanaged.passUnretained(promptValue).toOpaque()),
+            ]
+            let promptOptions = withExtendedLifetime((promptKey, promptValue)) {
+                CFDictionaryCreate(
+                    kCFAllocatorDefault, &promptKeys, &promptValues, 2, &keyCallbacks, &valueCallbacks)
+            }
             guard
                 let options = CFDictionaryCreate(
-                    kCFAllocatorDefault, &keyPtr, &allPtr, 1, &keyCallbacks, &valueCallbacks)
+                    kCFAllocatorDefault, &checkKeys, &checkValues, 1, &keyCallbacks, &valueCallbacks),
+                let promptOptions
             else { return nil }
             return TargetCheckSymbols(
-                targetBundleIdentifierKey: key,
-                allApplicationsTarget: all,
-                allApplicationsOptions: options
+                allApplicationsOptions: options,
+                allApplicationsPromptOptions: promptOptions
             )
         }()
     }
@@ -186,10 +195,12 @@ enum KeyboardAccess {
         if model == .systemProtectionOverride, let symbols = TargetCheckSymbols.resolved {
             let allApps = AXIsProcessTrustedWithOptions(symbols.allApplicationsOptions)
             if !allApps {
+                let anyApp = AXIsProcessTrusted()
+                let postEvent = anyApp ? false : CGPreflightPostEventAccess()
                 return evaluateStatus(
                     model: model,
-                    postEventAccess: false,
-                    anyAppAccessibilityTrust: AXIsProcessTrusted(),
+                    postEventAccess: postEvent,
+                    anyAppAccessibilityTrust: anyApp,
                     allAppsAccessibilityTrust: false
                 )
             }
@@ -208,7 +219,7 @@ enum KeyboardAccess {
         guard model == .systemProtectionOverride, let symbols = TargetCheckSymbols.resolved else {
             return postEvent ? .granted : .denied
         }
-        let allApps = isTrustedForAllApplications(prompt: true, symbols: symbols)
+        let allApps = AXIsProcessTrustedWithOptions(symbols.allApplicationsPromptOptions)
         if postEvent && allApps {
             return .granted
         }
@@ -219,39 +230,5 @@ enum KeyboardAccess {
             anyAppAccessibilityTrust: anyApp,
             allAppsAccessibilityTrust: allApps
         )
-    }
-
-    private static func isTrustedForAllApplications(prompt: Bool, symbols: TargetCheckSymbols) -> Bool {
-        if !prompt {
-            return AXIsProcessTrustedWithOptions(symbols.allApplicationsOptions)
-        }
-        guard let options = makeAllApplicationsPromptOptions(symbols: symbols) else {
-            return AXIsProcessTrustedWithOptions(symbols.allApplicationsOptions)
-        }
-        return AXIsProcessTrustedWithOptions(options)
-    }
-
-    private static func makeAllApplicationsPromptOptions(symbols: TargetCheckSymbols) -> CFDictionary? {
-        var keyCallbacks = kCFTypeDictionaryKeyCallBacks
-        var valueCallbacks = kCFTypeDictionaryValueCallBacks
-        let promptKey: CFString = kAXTrustedCheckOptionPrompt.takeUnretainedValue()
-        let promptValue: CFBoolean = kCFBooleanTrue
-        var keys: (UnsafeRawPointer?, UnsafeRawPointer?) = (
-            symbols.targetBundleIdentifierKey,
-            UnsafeRawPointer(Unmanaged.passUnretained(promptKey).toOpaque())
-        )
-        var values: (UnsafeRawPointer?, UnsafeRawPointer?) = (
-            symbols.allApplicationsTarget,
-            UnsafeRawPointer(Unmanaged.passUnretained(promptValue).toOpaque())
-        )
-        return withUnsafeMutablePointer(to: &keys) { kp in
-            withUnsafeMutablePointer(to: &values) { vp in
-                kp.withMemoryRebound(to: UnsafeRawPointer?.self, capacity: 2) { kbuf in
-                    vp.withMemoryRebound(to: UnsafeRawPointer?.self, capacity: 2) { vbuf in
-                        CFDictionaryCreate(kCFAllocatorDefault, kbuf, vbuf, 2, &keyCallbacks, &valueCallbacks)
-                    }
-                }
-            }
-        }
     }
 }

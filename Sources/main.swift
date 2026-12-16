@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case idleSecureInput
     }
 
+    private static let reusableTimerInterval: CFTimeInterval = 31_536_000.0
     private static let activeCheckInterval: CFTimeInterval = 1
     private static let activeCheckTolerance: CFTimeInterval = 0.25
     private static let trailingSecondDelay: CFTimeInterval = 2
@@ -25,8 +26,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let idleSecureInputTolerance: CFTimeInterval = 5
     private static let secureInputBackoffSeconds = 15
     private static let cleanupFastRetries = 3
-    private static let mouseProbeDelays: [CFTimeInterval] = [0.2, 1.3, 2.5]
-    private static let mouseProbeTolerances: [CFTimeInterval] = [0.05, 0.15, 0.25]
+    private static let mouseProbeDelays: [CFTimeInterval] = [0.25, 2.75]
+    private static let mouseProbeTolerances: [CFTimeInterval] = [0.05, 0.3]
 
     private let remapper = KeyRemapper()
     private let appTitle = "NoCaps \(appVersion())"
@@ -36,9 +37,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var launchAtLogin: NSMenuItem?
     private var permissions: NSMenuItem?
     private var details: NSMenuItem?
-    private var menuOpen = false
-    private var menuCleanupPending = false
     private var timer: CFRunLoopTimer?
+    private var safetyTimerArmed = false
     private var safetyMode: SafetyMode = .off
     private var accessStatus: KeyboardAccess.AccessStatus = .denied
     private var trusted: Bool { accessStatus.isGranted }
@@ -130,9 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try remapper.updateSession(isActive: KeyRemapper.isConsoleSession())
             try stopRemapping()
         } catch {
-            enabled = false
-            lastError = errorMessage(for: error)
-            cleanupPending = true
+            handleStopFailure(error)
         }
         var preflightedStatus: KeyboardAccess.AccessStatus?
         if let thread = preflightThread {
@@ -142,7 +140,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let encoded = result.map { UInt(bitPattern: $0) } ?? 0
             preflightedStatus = encoded > 0 ? KeyboardAccess.AccessStatus(rawValue: encoded - 1) : nil
         }
-        refresh(requestingAccess: true, preflightedStatus: preflightedStatus)
+        if enabled {
+            refresh(requestingAccess: true, preflightedStatus: preflightedStatus)
+        } else {
+            accessStatus = preflightedStatus ?? KeyboardAccess.checkStatus()
+            secureInput = IsSecureEventInputEnabled()
+            updateStatus()
+        }
     }
 
     private func refresh(checkPermission: Bool = false, keyboardsChanged: Bool = false) {
@@ -150,27 +154,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             accessStatus = KeyboardAccess.checkStatus()
         }
         secureInput = IsSecureEventInputEnabled()
-        do {
-            if cleanupPending || (isPaused && (remapper.isRunning || keyboardsChanged)) {
+        if cleanupPending || (isPaused && (remapper.isRunning || keyboardsChanged)) {
+            do {
                 try stopRemapping()
+            } catch {
+                handleStopFailure(error)
+                updateStatus()
+                return
             }
-            if !isPaused {
+        }
+        if !isPaused {
+            do {
                 if !remapper.isRunning || keyboardsChanged {
                     hasKeyboard = try remapper.start() > 0
                 }
                 lastError = nil
+            } catch {
+                handleError(error)
             }
-        } catch {
-            handleError(error)
         }
         updateStatus()
     }
 
     private func handleSafetyTimerFired(_ firedTimer: CFRunLoopTimer?) {
         guard let firedTimer, timer === firedTimer else { return }
-        if CFRunLoopTimerGetInterval(firedTimer) == 0 {
-            timer = nil
-        }
+        safetyTimerArmed = false
         switch safetyMode {
         case .off:
             cancelSafetyTimer()
@@ -213,13 +221,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if remapper.isKeyPressed || hadInput {
                 do {
                     guard try remapper.verifyMappingIfNeeded() else {
-                        safetyMode = .off
+                        cancelSafetyTimer()
                         return
                     }
                 } catch {
-                    safetyMode = .off
+                    cancelSafetyTimer()
                     handleError(error)
                     updateStatus()
+                    return
+                }
+                if !KeyboardAccess.hasAllApplicationsTrust() {
+                    safetyMode = .off
+                    refresh(checkPermission: true)
                     return
                 }
                 scheduleSafetyTimer(
@@ -230,7 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             switch step {
             case 0:
                 guard remapper.checkEventTapEnabled() else {
-                    safetyMode = .off
+                    cancelSafetyTimer()
                     return
                 }
                 scheduleSafetyTimer(
@@ -238,20 +251,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     mode: .activeTrailing(step: 1))
             case 1:
                 guard remapper.checkEventTapEnabled() else {
-                    safetyMode = .off
+                    cancelSafetyTimer()
                     return
                 }
                 scheduleSafetyTimer(
                     after: Self.trailingFinalDelay, tolerance: Self.trailingFinalTolerance,
                     mode: .activeTrailing(step: 2))
             default:
+                if !KeyboardAccess.hasAllApplicationsTrust() {
+                    safetyMode = .off
+                    refresh(checkPermission: true)
+                    return
+                }
                 do {
                     guard try remapper.verifyMapping() else {
-                        safetyMode = .off
+                        cancelSafetyTimer()
                         return
                     }
                 } catch {
-                    safetyMode = .off
+                    cancelSafetyTimer()
                     handleError(error)
                     updateStatus()
                     return
@@ -272,35 +290,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 refresh(checkPermission: false)
                 return
             }
-            guard remapper.checkEventTapEnabled() else {
-                safetyMode = .off
-                return
-            }
             let nextStep = step + 1
             if nextStep < Self.mouseProbeDelays.count {
                 scheduleSafetyTimer(
                     after: Self.mouseProbeDelays[nextStep], tolerance: Self.mouseProbeTolerances[nextStep],
                     mode: .idleMouseProbe(step: nextStep))
             } else {
+                if !KeyboardAccess.hasAllApplicationsTrust() {
+                    safetyMode = .off
+                    refresh(checkPermission: true)
+                    return
+                }
+                guard remapper.checkEventTapEnabled() else {
+                    cancelSafetyTimer()
+                    return
+                }
                 safetyMode = .off
                 remapper.rearmIdleMouseTap()
                 updateSafetyTimer()
             }
         case .idleSecureInput:
             guard remapper.sessionIsActive, !cleanupPending, !isPaused, remapper.isRunning, remapper.isIdle else {
-                cancelSafetyTimer()
+                safetyMode = .off
                 updateSafetyTimer()
                 return
             }
             if !KeyboardAccess.hasAllApplicationsTrust() {
-                cancelSafetyTimer()
+                safetyMode = .off
                 refresh(checkPermission: true)
                 return
             }
             if IsSecureEventInputEnabled() {
-                cancelSafetyTimer()
+                safetyMode = .off
                 refresh(checkPermission: false)
+                return
             }
+            guard remapper.checkEventTapEnabled() else {
+                cancelSafetyTimer()
+                return
+            }
+            scheduleSafetyTimer(
+                after: Self.idleSecureInputInterval, tolerance: Self.idleSecureInputTolerance,
+                mode: .idleSecureInput)
         }
     }
 
@@ -310,12 +341,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if IsSecureEventInputEnabled() {
-            cancelSafetyTimer()
+            safetyMode = .off
             refresh(checkPermission: false)
-            return
-        }
-        guard remapper.checkEventTapEnabled() else {
-            cancelSafetyTimer()
             return
         }
         scheduleSafetyTimer(
@@ -328,12 +355,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             CFRunLoopTimerInvalidate(timer)
             self.timer = nil
         }
+        safetyTimerArmed = false
         safetyMode = .off
     }
 
     private func scheduleSafetyTimer(
-        after delay: CFTimeInterval, interval: CFTimeInterval = 0, tolerance: CFTimeInterval, mode: SafetyMode
+        after delay: CFTimeInterval, tolerance: CFTimeInterval, mode: SafetyMode
     ) {
+        let fireDate = CFAbsoluteTimeGetCurrent() + delay
+        if let timer, CFRunLoopTimerIsValid(timer) {
+            safetyMode = mode
+            safetyTimerArmed = true
+            CFRunLoopTimerSetTolerance(timer, tolerance)
+            CFRunLoopTimerSetNextFireDate(timer, fireDate)
+            return
+        }
         if let timer {
             CFRunLoopTimerInvalidate(timer)
             self.timer = nil
@@ -343,18 +379,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             retain: nil, release: nil, copyDescription: nil)
         guard
             let next = CFRunLoopTimerCreate(
-                kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + delay, interval, 0, 0,
+                kCFAllocatorDefault, fireDate, Self.reusableTimerInterval, 0, 0,
                 { firedTimer, info in
                     guard let info else { return }
                     Unmanaged<AppDelegate>.fromOpaque(info).takeUnretainedValue().handleSafetyTimerFired(firedTimer)
                 }, &context)
         else {
+            safetyTimerArmed = false
             safetyMode = .off
             return
         }
         CFRunLoopTimerSetTolerance(next, tolerance)
         timer = next
         safetyMode = mode
+        safetyTimerArmed = true
         CFRunLoopAddTimer(CFRunLoopGetMain(), next, .commonModes)
     }
 
@@ -365,7 +403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if cleanupPending {
             if case .cleanupRetry(let step) = safetyMode {
-                if timer == nil {
+                if !safetyTimerArmed {
                     let delay = step < Self.cleanupFastRetries ? Self.activeCheckInterval : Self.backoffCheckInterval
                     let tolerance =
                         step < Self.cleanupFastRetries ? Self.activeCheckTolerance : Self.backoffCheckTolerance
@@ -383,7 +421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if secureInput {
-            if case .secureInput = safetyMode, timer != nil { return }
+            if case .secureInput = safetyMode, safetyTimerArmed { return }
             scheduleSafetyTimer(
                 after: Self.activeCheckInterval, tolerance: Self.activeCheckTolerance,
                 mode: .secureInput(elapsed: 0))
@@ -394,18 +432,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if remapper.isIdle {
-            if timer != nil {
+            if safetyTimerArmed {
                 switch safetyMode {
                 case .idleMouseProbe, .idleSecureInput: return
                 default: break
                 }
             }
             scheduleSafetyTimer(
-                after: Self.idleSecureInputInterval, interval: Self.idleSecureInputInterval,
-                tolerance: Self.idleSecureInputTolerance, mode: .idleSecureInput)
+                after: Self.idleSecureInputInterval, tolerance: Self.idleSecureInputTolerance,
+                mode: .idleSecureInput)
             return
         }
-        if case .activeTrailing = safetyMode, timer != nil { return }
+        if case .activeTrailing = safetyMode, safetyTimerArmed { return }
         scheduleSafetyTimer(
             after: Self.activeCheckInterval, tolerance: Self.activeCheckTolerance,
             mode: .activeTrailing(step: 0))
@@ -415,6 +453,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         enabled = false
         lastError = errorMessage(for: error)
         try? stopRemapping()
+    }
+
+    private func handleStopFailure(_ error: Error) {
+        enabled = false
+        lastError = errorMessage(for: error)
+        cleanupPending = true
     }
 
     private func stopRemapping() throws {
@@ -458,10 +502,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         launchAtLogin.title = status == .requiresApproval ? "Launch at Login — Allow in Settings…" : "Launch at Login"
     }
 
-    func menuWillOpen(_: NSMenu) {
-        menuOpen = true
-    }
-
     func menuNeedsUpdate(_ menu: NSMenu) {
         screenAsleep = false
         if toggle == nil {
@@ -486,21 +526,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateLoginItem()
     }
 
-    func menuDidClose(_ menu: NSMenu) {
-        menuOpen = false
-        guard !menuCleanupPending else { return }
-        menuCleanupPending = true
-        let mainRunLoop = CFRunLoopGetMain()
-        // Defer teardown to defaultMode so the clicked menu item's action executes first.
-        CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.defaultMode.rawValue) { [weak self, weak menu] in
-            guard let self else { return }
-            menuCleanupPending = false
-            guard !menuOpen, let menu else { return }
-            menu.removeAllItems()
-            (toggle, launchAtLogin, permissions, details) = (nil, nil, nil, nil)
-            malloc_zone_pressure_relief(nil, 0)
-        }
-        CFRunLoopWakeUp(mainRunLoop)
+    func menuDidClose(_: NSMenu) {
+        malloc_zone_pressure_relief(nil, 0)
     }
 
     @objc private func toggleEnabled() {
@@ -574,7 +601,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if remapper.isIdle {
-            remapper.disableIdleMouseTap()
+            if case .idleMouseProbe = safetyMode {
+                // idleMouseTap is already disabled while a probe is active.
+            } else {
+                remapper.disableIdleMouseTap()
+            }
             scheduleSafetyTimer(
                 after: Self.mouseProbeDelays[0], tolerance: Self.mouseProbeTolerances[0],
                 mode: .idleMouseProbe(step: 0))
@@ -597,7 +628,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         do {
             try remapper.updateSession(isActive: consoleSession)
-        } catch { handleError(error) }
+        } catch {
+            handleStopFailure(error)
+            updateStatus()
+            return
+        }
         refresh(checkPermission: resuming)
     }
 
@@ -610,7 +645,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try stopRemapping()
             return .terminateNow
         } catch {
-            handleError(error)
+            handleStopFailure(error)
             updateStatus()
             showError(
                 "Caps Lock could not be restored. \(errorMessage(for: error))\nTry quitting again, or restart your Mac to clear the temporary remap."

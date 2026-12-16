@@ -35,6 +35,7 @@ struct KeyBehavior {
 
     @discardableResult
     mutating func press(atNanoseconds time: UInt64) -> Bool {
+        guard pressedCount < Int32.max else { return false }
         pressedCount += 1
         guard pressedCount == 1 else { return false }
         pending = true
