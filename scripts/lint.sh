@@ -38,7 +38,65 @@ xcrun python3 -c '
 import json, pathlib, xml.etree.ElementTree as ET
 
 json.loads(pathlib.Path(".swift-format").read_text(encoding="utf-8"))
-ET.parse("Windows/NoCaps.manifest")
+manifest = ET.parse("Windows/NoCaps.manifest").getroot()
+asm1 = "urn:schemas-microsoft-com:asm.v1"
+asm3 = "urn:schemas-microsoft-com:asm.v3"
+compat = "urn:schemas-microsoft-com:compatibility.v1"
+ws2005 = "http://schemas.microsoft.com/SMI/2005/WindowsSettings"
+ws2016 = "http://schemas.microsoft.com/SMI/2016/WindowsSettings"
+ns = {"asm1": asm1, "asm3": asm3, "compat": compat, "ws2005": ws2005, "ws2016": ws2016}
+
+assert manifest.tag == f"{{{asm1}}}assembly" and manifest.attrib.get("manifestVersion") == "1.0", (
+    "Windows/NoCaps.manifest: root must be asm.v1 <assembly manifestVersion=\"1.0\">"
+)
+
+common_controls = [
+    el
+    for el in manifest.findall("asm1:dependency/asm1:dependentAssembly/asm1:assemblyIdentity", ns)
+    if el.attrib.get("name") == "Microsoft.Windows.Common-Controls"
+]
+assert len(common_controls) == 1, (
+    "Windows/NoCaps.manifest: must declare exactly one Microsoft.Windows.Common-Controls dependency"
+)
+cc = common_controls[0].attrib
+assert (
+    cc.get("type") == "win32"
+    and cc.get("version") == "6.0.0.0"
+    and cc.get("processorArchitecture") == "*"
+    and cc.get("publicKeyToken") == "6595b64144ccf1df"
+    and cc.get("language") == "*"
+), f"Windows/NoCaps.manifest: unexpected Common-Controls attributes: {cc}"
+
+exec_levels = manifest.findall(
+    "asm3:trustInfo/asm3:security/asm3:requestedPrivileges/asm3:requestedExecutionLevel", ns
+)
+assert (
+    len(exec_levels) == 1
+    and exec_levels[0].attrib.get("level") == "asInvoker"
+    and exec_levels[0].attrib.get("uiAccess") == "false"
+), "Windows/NoCaps.manifest: must declare asInvoker with uiAccess=\"false\""
+
+supported_os_ids = {
+    el.attrib.get("Id") for el in manifest.findall("compat:compatibility/compat:application/compat:supportedOS", ns)
+}
+assert "{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" in supported_os_ids, (
+    "Windows/NoCaps.manifest: must declare Windows 10/11 supportedOS GUID"
+)
+
+dpi_aware = manifest.findall("asm3:application/asm3:windowsSettings/ws2005:dpiAware", ns)
+assert len(dpi_aware) == 1 and (dpi_aware[0].text or "").strip() == "true/pm", (
+    "Windows/NoCaps.manifest: must declare dpiAware=true/pm"
+)
+
+dpi_awareness = manifest.findall("asm3:application/asm3:windowsSettings/ws2016:dpiAwareness", ns)
+assert len(dpi_awareness) == 1 and (dpi_awareness[0].text or "").strip() == "PerMonitorV2", (
+    "Windows/NoCaps.manifest: must declare PerMonitorV2 dpiAwareness"
+)
+
+long_path = manifest.findall("asm3:application/asm3:windowsSettings/ws2016:longPathAware", ns)
+assert len(long_path) == 1 and (long_path[0].text or "").strip() == "true", (
+    "Windows/NoCaps.manifest: must declare longPathAware=true"
+)
 '
 
 if command -v ruby >/dev/null 2>&1; then

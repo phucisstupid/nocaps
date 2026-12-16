@@ -406,7 +406,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
                 alert.informativeText = guidance.message
                 alert.alertStyle = .informational
                 alert.addButton(withTitle: guidance.openButtonTitle)
-                alert.addButton(withTitle: "Later")
+                alert.addButton(withTitle: "Later").keyEquivalent = "\u{1b}"
                 return alert.runModal() == .alertFirstButtonReturn
             }
             malloc_zone_pressure_relief(nil, 0)
