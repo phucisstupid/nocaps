@@ -71,6 +71,11 @@ HWINEVENTHOOK desktopHook = nullptr;
 HWINEVENTHOOK foregroundHook = nullptr;
 HPOWERNOTIFY powerNotify = nullptr;
 HDEVNOTIFY deviceNotify = nullptr;
+HMODULE wtsModule = nullptr;
+decltype(&WTSQuerySessionInformationW) wtsQuerySessionInformation = nullptr;
+decltype(&WTSFreeMemory) wtsFreeMemory = nullptr;
+decltype(&WTSRegisterSessionNotification) wtsRegisterSessionNotification = nullptr;
+decltype(&WTSUnRegisterSessionNotification) wtsUnRegisterSessionNotification = nullptr;
 HICON activeIcon = nullptr;
 HICON pausedIcon = nullptr;
 UINT iconDpi = 0;
@@ -139,10 +144,9 @@ decltype(&UnregisterSuspendResumeNotification) unregisterSuspendResumeNotificati
     UnregisterSuspendResumeNotification;
 decltype(&RegisterDeviceNotificationW) registerDeviceNotification = RegisterDeviceNotificationW;
 decltype(&UnregisterDeviceNotification) unregisterDeviceNotification = UnregisterDeviceNotification;
-decltype(&WTSQuerySessionInformationW) wtsQuerySessionInformation = WTSQuerySessionInformationW;
-decltype(&WTSFreeMemory) wtsFreeMemory = WTSFreeMemory;
-decltype(&WTSRegisterSessionNotification) wtsRegisterSessionNotification = WTSRegisterSessionNotification;
-decltype(&WTSUnRegisterSessionNotification) wtsUnRegisterSessionNotification = WTSUnRegisterSessionNotification;
+decltype(&LoadLibraryExW) loadLibraryEx = LoadLibraryExW;
+decltype(&GetProcAddress) getProcAddress = GetProcAddress;
+decltype(&FreeLibrary) freeLibrary = FreeLibrary;
 decltype(&PostQuitMessage) postQuitMessage = PostQuitMessage;
 #else
 #define sendInput SendInput
@@ -194,10 +198,9 @@ decltype(&PostQuitMessage) postQuitMessage = PostQuitMessage;
 #define unregisterSuspendResumeNotification UnregisterSuspendResumeNotification
 #define registerDeviceNotification RegisterDeviceNotificationW
 #define unregisterDeviceNotification UnregisterDeviceNotification
-#define wtsQuerySessionInformation WTSQuerySessionInformationW
-#define wtsFreeMemory WTSFreeMemory
-#define wtsRegisterSessionNotification WTSRegisterSessionNotification
-#define wtsUnRegisterSessionNotification WTSUnRegisterSessionNotification
+#define loadLibraryEx LoadLibraryExW
+#define getProcAddress GetProcAddress
+#define freeLibrary FreeLibrary
 #define postQuitMessage PostQuitMessage
 #endif
 
@@ -332,10 +335,8 @@ void copyWideString(wchar_t (&destination)[Capacity], const wchar_t* source) noe
 }
 
 template <typename Target>
-Target loadUser32Proc(const char* name) noexcept {
+Target copyProcAddress(FARPROC proc) noexcept {
     static_assert(std::is_trivially_copyable_v<Target> && sizeof(Target) == sizeof(FARPROC));
-    const HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    const FARPROC proc = user32 ? GetProcAddress(user32, name) : nullptr;
     Target fn = nullptr;
     if (proc) {
         const auto* src = reinterpret_cast<const unsigned char*>(&proc);
@@ -343,6 +344,17 @@ Target loadUser32Proc(const char* name) noexcept {
         for (std::size_t i = 0; i < sizeof(Target); ++i) dst[i] = src[i];
     }
     return fn;
+}
+
+template <typename Target>
+Target loadModuleProc(HMODULE module, const char* name) noexcept {
+    return copyProcAddress<Target>(module ? getProcAddress(module, name) : nullptr);
+}
+
+template <typename Target>
+Target loadUser32Proc(const char* name) noexcept {
+    const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    return copyProcAddress<Target>(user32 ? GetProcAddress(user32, name) : nullptr);
 }
 
 UINT queryWindowDpi(HWND handle) noexcept {
@@ -1048,7 +1060,56 @@ bool stopHook() {
     return !control.syntheticLeftDown && !escapeReleasePending;
 }
 
+void clearWtsApi() noexcept {
+    wtsQuerySessionInformation = nullptr;
+    wtsFreeMemory = nullptr;
+    wtsRegisterSessionNotification = nullptr;
+    wtsUnRegisterSessionNotification = nullptr;
+}
+
+void unloadWtsApi() noexcept {
+    clearWtsApi();
+    if (wtsModule) {
+        freeLibrary(wtsModule);
+        wtsModule = nullptr;
+    }
+}
+
+bool ensureWtsApi() noexcept {
+    if (wtsModule && wtsQuerySessionInformation && wtsFreeMemory
+        && wtsRegisterSessionNotification && wtsUnRegisterSessionNotification) {
+        return true;
+    }
+    if (wtsModule) unloadWtsApi();
+    // wtsapi32.dll is not a KnownDLL; load strictly from System32 to block DLL planting.
+    const HMODULE module = loadLibraryEx(L"wtsapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) {
+        clearWtsApi();
+        return false;
+    }
+    const auto query = loadModuleProc<decltype(wtsQuerySessionInformation)>(module, "WTSQuerySessionInformationW");
+    const auto freeMem = query ? loadModuleProc<decltype(wtsFreeMemory)>(module, "WTSFreeMemory") : nullptr;
+    const auto reg = freeMem
+        ? loadModuleProc<decltype(wtsRegisterSessionNotification)>(module, "WTSRegisterSessionNotification")
+        : nullptr;
+    const auto unreg = reg
+        ? loadModuleProc<decltype(wtsUnRegisterSessionNotification)>(module, "WTSUnRegisterSessionNotification")
+        : nullptr;
+    if (!query || !freeMem || !reg || !unreg) {
+        clearWtsApi();
+        freeLibrary(module);
+        return false;
+    }
+    wtsModule = module;
+    wtsQuerySessionInformation = query;
+    wtsFreeMemory = freeMem;
+    wtsRegisterSessionNotification = reg;
+    wtsUnRegisterSessionNotification = unreg;
+    return true;
+}
+
 bool querySessionIsActive() noexcept {
+    if (!wtsQuerySessionInformation || !wtsFreeMemory) return false;
     LPWSTR sessionData = nullptr;
     DWORD sessionBytes = 0;
     const bool active = wtsQuerySessionInformation(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
@@ -1062,7 +1123,8 @@ bool querySessionIsActive() noexcept {
 
 bool ensureSessionMonitoring(HWND handle) noexcept {
     if (sessionNotificationRegistered) return true;
-    if (!handle || wtsRegisterSessionNotification(handle, NOTIFY_FOR_THIS_SESSION) == FALSE) {
+    if (!handle || !ensureWtsApi()
+        || wtsRegisterSessionNotification(handle, NOTIFY_FOR_THIS_SESSION) == FALSE) {
         sessionActive = false;
         return false;
     }
@@ -1409,9 +1471,10 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
         }
         stopSafetyTimer();
         if (sessionNotificationRegistered) {
-            wtsUnRegisterSessionNotification(handle);
+            if (wtsUnRegisterSessionNotification) wtsUnRegisterSessionNotification(handle);
             sessionNotificationRegistered = false;
         }
+        unloadWtsApi();
         auto tray = trayIcon(handle);
         shellNotifyIcon(NIM_DELETE, &tray);
         resetTrayState();

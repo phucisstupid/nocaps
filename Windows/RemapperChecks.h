@@ -140,6 +140,14 @@ int wtsRegisterCalls = 0;
 HWND lastWtsRegisterWindow = nullptr;
 DWORD lastWtsRegisterFlags = 0;
 HWND lastWtsUnregisterWindow = nullptr;
+bool loadLibrarySucceeds = true;
+int loadLibraryCalls = 0, getProcAddressCalls = 0, freeLibraryCalls = 0, openWtsModuleBalance = 0;
+std::wstring lastLoadLibraryName;
+DWORD lastLoadLibraryFlags = 0;
+std::vector<std::string> getProcAddressNames;
+std::string missingWtsProc;
+HMODULE lastFreedModule = nullptr;
+int wtsUnregisterCallsAtFreeLibrary = 0;
 
 HDESK fakeInputDesk() { return reinterpret_cast<HDESK>(&fakeInputDesktop); }
 HDESK fakeThreadDesk() { return reinterpret_cast<HDESK>(&fakeThreadDesktop); }
@@ -147,6 +155,7 @@ HWINEVENTHOOK fakeDesktopHook() { return reinterpret_cast<HWINEVENTHOOK>(&behavi
 HWINEVENTHOOK fakeForegroundHook() { return reinterpret_cast<HWINEVENTHOOK>(&foregroundHook); }
 HPOWERNOTIFY fakePowerNotify() { return reinterpret_cast<HPOWERNOTIFY>(&powerNotifySucceeds); }
 HDEVNOTIFY fakeDeviceNotify() { return reinterpret_cast<HDEVNOTIFY>(&deviceNotifySucceeds); }
+HMODULE fakeWtsModule() { return reinterpret_cast<HMODULE>(&wtsQuerySucceeds); }
 HHOOK fakeKeyHook() { return reinterpret_cast<HHOOK>(&control); }
 HHOOK fakeMouseHook() { return reinterpret_cast<HHOOK>(&mouseHook); }
 HMENU fakeMenuHandle() { return reinterpret_cast<HMENU>(&menuItems); }
@@ -578,6 +587,51 @@ BOOL WINAPI mockWtsUnRegisterSessionNotification(HWND handle) {
     lastWtsUnregisterWindow = handle;
     return TRUE;
 }
+template <typename Source>
+FARPROC toFarProc(Source fn) noexcept {
+    static_assert(std::is_trivially_copyable_v<Source> && sizeof(Source) == sizeof(FARPROC));
+    FARPROC proc = nullptr;
+    std::memcpy(&proc, &fn, sizeof(FARPROC));
+    return proc;
+}
+HMODULE WINAPI mockLoadLibraryEx(LPCWSTR fileName, HANDLE file, DWORD flags) {
+    assert(fileName != nullptr && file == nullptr);
+    ++loadLibraryCalls;
+    lastLoadLibraryName = fileName;
+    lastLoadLibraryFlags = flags;
+    if (!loadLibrarySucceeds) return nullptr;
+    ++openWtsModuleBalance;
+    return fakeWtsModule();
+}
+FARPROC WINAPI mockGetProcAddress(HMODULE module, LPCSTR procName) {
+    assert(module == fakeWtsModule() && procName != nullptr);
+    ++getProcAddressCalls;
+    getProcAddressNames.emplace_back(procName);
+    if (!missingWtsProc.empty() && missingWtsProc == procName) return nullptr;
+    if (std::strcmp(procName, "WTSQuerySessionInformationW") == 0) {
+        return toFarProc(mockWtsQuerySessionInformation);
+    }
+    if (std::strcmp(procName, "WTSFreeMemory") == 0) {
+        return toFarProc(mockWtsFreeMemory);
+    }
+    if (std::strcmp(procName, "WTSRegisterSessionNotification") == 0) {
+        return toFarProc(mockWtsRegisterSessionNotification);
+    }
+    if (std::strcmp(procName, "WTSUnRegisterSessionNotification") == 0) {
+        return toFarProc(mockWtsUnRegisterSessionNotification);
+    }
+    assert(false);
+    return nullptr;
+}
+BOOL WINAPI mockFreeLibrary(HMODULE module) {
+    assert(module == fakeWtsModule());
+    assert(openWtsModuleBalance > 0);
+    --openWtsModuleBalance;
+    ++freeLibraryCalls;
+    lastFreedModule = module;
+    wtsUnregisterCallsAtFreeLibrary = wtsUnregisterCalls;
+    return TRUE;
+}
 void WINAPI mockPostQuitMessage(int exitCode) {
     ++postQuitMessageCalls;
     lastQuitCode = exitCode;
@@ -600,6 +654,11 @@ void resetCheck() {
     foregroundHook = fakeForegroundHook();
     powerNotify = fakePowerNotify();
     deviceNotify = fakeDeviceNotify();
+    wtsModule = fakeWtsModule();
+    wtsQuerySessionInformation = mockWtsQuerySessionInformation;
+    wtsFreeMemory = mockWtsFreeMemory;
+    wtsRegisterSessionNotification = mockWtsRegisterSessionNotification;
+    wtsUnRegisterSessionNotification = mockWtsUnRegisterSessionNotification;
     hook = nullptr;
     mouseHook = nullptr;
     activeIcon = nullptr;
@@ -730,6 +789,21 @@ void resetCheck() {
     lastWtsRegisterWindow = nullptr;
     lastWtsRegisterFlags = 0;
     lastWtsUnregisterWindow = nullptr;
+    loadLibrarySucceeds = true;
+    loadLibraryCalls = getProcAddressCalls = freeLibraryCalls = 0;
+    openWtsModuleBalance = 1;
+    lastLoadLibraryName.clear();
+    lastLoadLibraryFlags = 0;
+    getProcAddressNames.clear();
+    missingWtsProc.clear();
+    lastFreedModule = nullptr;
+    wtsUnregisterCallsAtFreeLibrary = 0;
+}
+
+void resetUnloadedWts() {
+    wtsModule = nullptr;
+    clearWtsApi();
+    openWtsModuleBalance = 0;
 }
 
 void setAsyncKeyDown(DWORD vk, bool down) {
@@ -832,10 +906,9 @@ int main() {
     unregisterSuspendResumeNotification = mockUnregisterSuspendResumeNotification;
     registerDeviceNotification = mockRegisterDeviceNotification;
     unregisterDeviceNotification = mockUnregisterDeviceNotification;
-    wtsQuerySessionInformation = mockWtsQuerySessionInformation;
-    wtsFreeMemory = mockWtsFreeMemory;
-    wtsRegisterSessionNotification = mockWtsRegisterSessionNotification;
-    wtsUnRegisterSessionNotification = mockWtsUnRegisterSessionNotification;
+    loadLibraryEx = mockLoadLibraryEx;
+    getProcAddress = mockGetProcAddress;
+    freeLibrary = mockFreeLibrary;
     postQuitMessage = mockPostQuitMessage;
 
     // 0. Synthetic PS/2 Set 1 hardware scan codes (wVk + wScan without KEYEVENTF_SCANCODE).
@@ -2986,6 +3059,10 @@ int main() {
     assert(deviceNotify == nullptr && unregisterDeviceCalls == 1);
     assert(!safetyTimerRunning && safetyTimerKills == 1);
     assert(!sessionNotificationRegistered && wtsUnregisterCalls == 1 && lastWtsUnregisterWindow == fakeWindow());
+    assert(wtsModule == nullptr && !wtsQuerySessionInformation && !wtsFreeMemory
+           && !wtsRegisterSessionNotification && !wtsUnRegisterSessionNotification);
+    assert(freeLibraryCalls == 1 && lastFreedModule == fakeWtsModule()
+           && wtsUnregisterCallsAtFreeLibrary == 1 && openWtsModuleBalance == 0);
     assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_DELETE);
     assert(!trayRegistered && lastTrayTip[0] == L'\0' && lastTrayIcon == nullptr);
     assert(activeIcon == nullptr && pausedIcon == nullptr && iconDpi == 0);
@@ -3008,6 +3085,9 @@ int main() {
     assert(powerNotify == nullptr && unregisterPowerCalls == 0);
     assert(deviceNotify == nullptr && unregisterDeviceCalls == 0);
     assert(!sessionNotificationRegistered && wtsUnregisterCalls == 0 && lastWtsUnregisterWindow == nullptr);
+    assert(wtsModule == nullptr && !wtsQuerySessionInformation && !wtsFreeMemory
+           && !wtsRegisterSessionNotification && !wtsUnRegisterSessionNotification);
+    assert(freeLibraryCalls == 1 && lastFreedModule == fakeWtsModule() && openWtsModuleBalance == 0);
     assert(activeIcon == nullptr && pausedIcon == nullptr && iconDpi == 0);
     assert(destroyIconCalls == 1 && destroyedIcons.size() == 1 && destroyedIcons[0] == initialActive);
     assert(postQuitMessageCalls == 1 && lastQuitCode == 0);
@@ -4301,6 +4381,170 @@ int main() {
     assert(windowProcedure(fakeWindow(), WM_DESTROY, 0, 0) == 0);
     assert(hook == nullptr && hookUninstalls == 1 && mouseHook == nullptr && mouseHookUninstalls == 1);
     assert(desktopHook == nullptr && foregroundHook == nullptr && unhookWinEventCalls == 2);
+
+    // 14. Dynamic LOAD_LIBRARY_SEARCH_SYSTEM32 loading and cleanup of non-KnownDLL wtsapi32.dll.
+    // 14a. ensureWtsApi() loads strictly from System32, resolves all 4 exports, is idempotent, and unloads cleanly.
+    resetCheck();
+    resetUnloadedWts();
+    assert(!querySessionIsActive() && wtsQueryCalls == 0 && wtsFreeCalls == 0);
+    assert(ensureWtsApi());
+    assert(loadLibraryCalls == 1 && lastLoadLibraryName == L"wtsapi32.dll"
+           && lastLoadLibraryFlags == static_cast<DWORD>(LOAD_LIBRARY_SEARCH_SYSTEM32));
+    assert(getProcAddressCalls == 4 && getProcAddressNames.size() == 4);
+    assert(getProcAddressNames[0] == "WTSQuerySessionInformationW"
+           && getProcAddressNames[1] == "WTSFreeMemory"
+           && getProcAddressNames[2] == "WTSRegisterSessionNotification"
+           && getProcAddressNames[3] == "WTSUnRegisterSessionNotification");
+    assert(wtsModule == fakeWtsModule() && openWtsModuleBalance == 1 && freeLibraryCalls == 0);
+    assert(wtsQuerySessionInformation != nullptr && wtsFreeMemory != nullptr
+           && wtsRegisterSessionNotification != nullptr && wtsUnRegisterSessionNotification != nullptr);
+    fakeSessionState = WTSActive;
+    assert(querySessionIsActive() && wtsQueryCalls == 1 && wtsFreeCalls == 1);
+    // Repeated ensureWtsApi() is an idempotent no-op without re-loading the DLL.
+    assert(ensureWtsApi() && loadLibraryCalls == 1 && getProcAddressCalls == 4 && openWtsModuleBalance == 1);
+    unloadWtsApi();
+    assert(wtsModule == nullptr && !wtsQuerySessionInformation && !wtsFreeMemory
+           && !wtsRegisterSessionNotification && !wtsUnRegisterSessionNotification);
+    assert(freeLibraryCalls == 1 && lastFreedModule == fakeWtsModule() && openWtsModuleBalance == 0);
+    unloadWtsApi();
+    assert(freeLibraryCalls == 1 && openWtsModuleBalance == 0);
+
+    // ensureSessionMonitoring(nullptr) does not load wtsapi32.dll.
+    resetCheck();
+    resetUnloadedWts();
+    sessionNotificationRegistered = false;
+    sessionActive = true;
+    assert(!ensureSessionMonitoring(nullptr));
+    assert(!sessionNotificationRegistered && !sessionActive && loadLibraryCalls == 0 && wtsModule == nullptr
+           && openWtsModuleBalance == 0);
+
+    // 14b. LoadLibraryExW failure stays safely unhooked in "Waiting for your session" with slowSafetyInterval,
+    // then recovers cleanly on retry when LoadLibraryExW succeeds, and WM_DESTROY unregisters before FreeLibrary.
+    resetCheck();
+    resetUnloadedWts();
+    window = fakeWindow();
+    sessionNotificationRegistered = false;
+    sessionActive = false;
+    acceptingInput = false;
+    hook = nullptr;
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    resetTrayState();
+    loadLibrarySucceeds = false;
+    assert(!ensureSessionMonitoring(window));
+    refresh();
+    assert(loadLibraryCalls == 2 && lastLoadLibraryName == L"wtsapi32.dll"
+           && lastLoadLibraryFlags == static_cast<DWORD>(LOAD_LIBRARY_SEARCH_SYSTEM32));
+    assert(getProcAddressCalls == 0 && freeLibraryCalls == 0 && openWtsModuleBalance == 0);
+    assert(wtsModule == nullptr && !wtsQuerySessionInformation && !wtsFreeMemory
+           && !wtsRegisterSessionNotification && !wtsUnRegisterSessionNotification);
+    assert(wtsRegisterCalls == 0 && wtsQueryCalls == 0 && wtsFreeCalls == 0);
+    assert(enabled && !sessionNotificationRegistered && !sessionActive && !acceptingInput);
+    assert(hook == nullptr && hookInstalls == 0 && messageBoxCalls == 0 && lastError == nullptr);
+    assert(safetyTimerRunning && safetyTimerInterval == slowSafetyInterval
+           && lastSafetyInterval == slowSafetyInterval && lastSafetyTolerance == slowSafetyTolerance);
+    assert(trayRegistered && !trayShowsActiveIcon() && wideStringsEqual(trayStatusText(), L"Waiting for your session"));
+    assert(trayCalls.size() == 2 && trayCalls[0].message == NIM_ADD && trayCalls[0].icon == initialPaused
+           && trayCalls[0].tip == std::wstring(appTitle) + L" - Waiting for your session");
+    // Retry succeeds when LoadLibraryExW succeeds -> registers session notifications, queries WTSActive, hooks cleanly.
+    loadLibrarySucceeds = true;
+    fakeSessionState = WTSActive;
+    assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+    assert(loadLibraryCalls == 3 && getProcAddressCalls == 4 && freeLibraryCalls == 0 && openWtsModuleBalance == 1);
+    assert(wtsModule == fakeWtsModule() && sessionNotificationRegistered && sessionActive && acceptingInput);
+    assert(hook == fakeKeyHook() && hookInstalls == 1 && !safetyTimerRunning && safetyTimerKills == 1);
+    assert(wtsRegisterCalls == 1 && lastWtsRegisterWindow == fakeWindow()
+           && lastWtsRegisterFlags == static_cast<DWORD>(NOTIFY_FOR_THIS_SESSION));
+    assert(wtsQueryCalls == 1 && wtsFreeCalls == 1 && trayShowsActiveIcon()
+           && wideStringsEqual(trayStatusText(), L"Active"));
+    // WM_DESTROY unregisters session notification BEFORE freeing wtsModule, leaving zero leaked handles.
+    assert(windowProcedure(fakeWindow(), WM_DESTROY, 0, 0) == 0);
+    assert(!sessionNotificationRegistered && wtsUnregisterCalls == 1 && lastWtsUnregisterWindow == fakeWindow());
+    assert(wtsUnregisterCallsAtFreeLibrary == 1 && freeLibraryCalls == 1 && lastFreedModule == fakeWtsModule());
+    assert(wtsModule == nullptr && !wtsQuerySessionInformation && !wtsFreeMemory
+           && !wtsRegisterSessionNotification && !wtsUnRegisterSessionNotification && openWtsModuleBalance == 0);
+
+    // 14c. Partial GetProcAddress failure (any of the 4 exports missing) frees the loaded module immediately
+    // with zero handle leak, leaves all 4 pointers nullptr, stays safely unhooked, and recovers once exports resolve.
+    constexpr const char* requiredWtsProcs[] = {
+        "WTSQuerySessionInformationW",
+        "WTSFreeMemory",
+        "WTSRegisterSessionNotification",
+        "WTSUnRegisterSessionNotification",
+    };
+    for (const char* missingProc : requiredWtsProcs) {
+        resetCheck();
+        resetUnloadedWts();
+        window = fakeWindow();
+        sessionNotificationRegistered = false;
+        sessionActive = false;
+        acceptingInput = false;
+        hook = nullptr;
+        activeIcon = initialActive;
+        pausedIcon = initialPaused;
+        resetTrayState();
+        missingWtsProc = missingProc;
+        refresh();
+        assert(loadLibraryCalls == 1 && lastLoadLibraryName == L"wtsapi32.dll"
+               && lastLoadLibraryFlags == static_cast<DWORD>(LOAD_LIBRARY_SEARCH_SYSTEM32));
+        assert(freeLibraryCalls == 1 && lastFreedModule == fakeWtsModule() && openWtsModuleBalance == 0);
+        assert(wtsModule == nullptr && !wtsQuerySessionInformation && !wtsFreeMemory
+               && !wtsRegisterSessionNotification && !wtsUnRegisterSessionNotification);
+        assert(wtsRegisterCalls == 0 && wtsQueryCalls == 0 && wtsFreeCalls == 0);
+        assert(enabled && !sessionNotificationRegistered && !sessionActive && !acceptingInput);
+        assert(hook == nullptr && hookInstalls == 0 && messageBoxCalls == 0 && lastError == nullptr);
+        assert(safetyTimerRunning && safetyTimerInterval == slowSafetyInterval);
+        assert(wideStringsEqual(trayStatusText(), L"Waiting for your session"));
+        // Once all exports resolve, safety-timer retry loads cleanly and activates without leaking.
+        missingWtsProc.clear();
+        fakeSessionState = WTSActive;
+        assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+        assert(loadLibraryCalls == 2 && freeLibraryCalls == 1 && openWtsModuleBalance == 1);
+        assert(wtsModule == fakeWtsModule() && sessionNotificationRegistered && sessionActive && acceptingInput
+               && hook == fakeKeyHook() && !safetyTimerRunning);
+        assert(windowProcedure(fakeWindow(), WM_DESTROY, 0, 0) == 0);
+        assert(!sessionNotificationRegistered && wtsUnregisterCalls == 1 && wtsUnregisterCallsAtFreeLibrary == 1);
+        assert(freeLibraryCalls == 2 && wtsModule == nullptr && openWtsModuleBalance == 0);
+    }
+
+    // 14d. LoadLibraryExW succeeds once while WTSRegisterSessionNotification keeps failing (TermSrv not ready):
+    // retries reuse the loaded wtsModule without re-calling LoadLibraryExW, and WM_DESTROY frees wtsModule cleanly
+    // without calling WTSUnRegisterSessionNotification.
+    resetCheck();
+    resetUnloadedWts();
+    window = fakeWindow();
+    sessionNotificationRegistered = false;
+    sessionActive = false;
+    acceptingInput = false;
+    hook = nullptr;
+    wtsRegisterSucceeds = false;
+    refresh();
+    assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+    assert(loadLibraryCalls == 1 && getProcAddressCalls == 4 && freeLibraryCalls == 0 && openWtsModuleBalance == 1);
+    assert(wtsRegisterCalls == 2 && !sessionNotificationRegistered && hook == nullptr
+           && safetyTimerRunning && safetyTimerInterval == slowSafetyInterval);
+    assert(windowProcedure(fakeWindow(), WM_DESTROY, 0, 0) == 0);
+    assert(wtsUnregisterCalls == 0 && freeLibraryCalls == 1 && lastFreedModule == fakeWtsModule());
+    assert(wtsModule == nullptr && !wtsQuerySessionInformation && !wtsFreeMemory
+           && !wtsRegisterSessionNotification && !wtsUnRegisterSessionNotification && openWtsModuleBalance == 0);
+
+    // 14e. WM_DESTROY when wtsapi32.dll never loaded skips both WTSUnRegisterSessionNotification and FreeLibrary;
+    // defensive reload of a stale partial wtsModule frees the old module cleanly before reloading.
+    resetCheck();
+    resetUnloadedWts();
+    sessionNotificationRegistered = false;
+    assert(windowProcedure(fakeWindow(), WM_DESTROY, 0, 0) == 0);
+    assert(wtsUnregisterCalls == 0 && freeLibraryCalls == 0 && openWtsModuleBalance == 0 && wtsModule == nullptr);
+    assert(windowProcedure(fakeWindow(), WM_DESTROY, 0, 0) == 0);
+    assert(wtsUnregisterCalls == 0 && freeLibraryCalls == 0 && openWtsModuleBalance == 0);
+
+    resetCheck();
+    wtsUnRegisterSessionNotification = nullptr;
+    assert(ensureWtsApi());
+    assert(freeLibraryCalls == 1 && loadLibraryCalls == 1 && openWtsModuleBalance == 1 && wtsModule == fakeWtsModule());
+    assert(wtsUnRegisterSessionNotification != nullptr);
+    unloadWtsApi();
+    assert(freeLibraryCalls == 2 && openWtsModuleBalance == 0 && wtsModule == nullptr);
 
     std::puts("Windows remapper checks passed");
 }

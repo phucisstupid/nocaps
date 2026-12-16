@@ -74,7 +74,7 @@ if(WIN32)
         target_compile_definitions(${target} PRIVATE
             UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
             _WIN32_WINNT=0x0A00 NOCAPS_VERSION=L"${PROJECT_VERSION}")
-        target_link_libraries(${target} PRIVATE kernel32 user32 shell32 advapi32 wtsapi32)
+        target_link_libraries(${target} PRIVATE kernel32 user32 shell32 advapi32)
         if(MINGW)
             target_link_options(${target} PRIVATE -static)
         endif()
@@ -97,6 +97,7 @@ if(WIN32)
             /MANIFEST:NO
             /DYNAMICBASE
             /NXCOMPAT
+            /DEPENDENTLOADFLAG:0x800
             $<$<CONFIG:Release,MinSizeRel>:/NODEFAULTLIB>
             $<$<CONFIG:Release,MinSizeRel>:/ENTRY:NoCapsEntry>
             $<$<CONFIG:Release,MinSizeRel>:/LTCG>
