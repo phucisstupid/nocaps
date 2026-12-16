@@ -458,14 +458,29 @@ bool sendAction(KeyAction action, const KBDLLHOOKSTRUCT* chord = nullptr) {
         pressedControl = true;
         inputs[count++] = keyInput(VK_LCONTROL, false);
         if (chord) {
-            // Pause uses an E1 scan sequence rather than an extended E0 key.
-            const bool useScan = chord->scanCode != 0 && chord->scanCode <= 0xFFu && chord->vkCode != VK_PAUSE;
+            const bool hasShortScan = chord->scanCode != 0 && chord->scanCode <= 0xFFu;
+            const bool isPause = chord->vkCode == VK_PAUSE;
+            const bool isNumLock = chord->vkCode == VK_NUMLOCK;
+            const bool isRightShift = chord->vkCode == VK_RSHIFT;
+            // Windows layout tables (ausVK) mark VK_RSHIFT (0x36) and VK_NUMLOCK (0x45) with
+            // KBDEXT even though neither has an 0xE0 entry in aE0VscToVk, while VK_PAUSE uses
+            // an E1 scan sequence. Replaying VK_RSHIFT or VK_NUMLOCK with
+            // KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY fails E0 lookup in SendInput:
+            // - VK_RSHIFT replays via non-extended scan code (0x36, no KEYEVENTF_EXTENDEDKEY).
+            // - VK_NUMLOCK replays via wVk (preserving wScan and KEYEVENTF_EXTENDEDKEY) so it
+            //   avoids E0 scan lookup while keeping the extended flag (0xE045 vs Pause 0x0045).
+            // - VK_PAUSE replays via wVk without KEYEVENTF_SCANCODE or KEYEVENTF_EXTENDEDKEY.
+            const bool useScan = hasShortScan && !isPause && !isNumLock;
             auto replay = keyInput(useScan ? WORD{0} : static_cast<WORD>(chord->vkCode), false);
             if (useScan) {
                 replay.ki.wScan = static_cast<WORD>(chord->scanCode);
                 replay.ki.dwFlags = KEYEVENTF_SCANCODE;
+            } else if (isNumLock && hasShortScan) {
+                replay.ki.wScan = static_cast<WORD>(chord->scanCode);
             }
-            if (chord->flags & LLKHF_EXTENDED) replay.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+            if ((chord->flags & LLKHF_EXTENDED) && !isRightShift && !isPause) {
+                replay.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+            }
             inputs[count++] = replay;
         }
         break;

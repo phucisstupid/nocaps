@@ -499,6 +499,7 @@ int main() {
     checkHeldAutorepeatAllowsEscape(makeKey('J', 0x24), WM_KEYDOWN, static_cast<SHORT>(0x8001));
     checkHeldAutorepeatAllowsEscape(makeKey(VK_RIGHT, 0x4D, LLKHF_EXTENDED), WM_KEYDOWN, static_cast<SHORT>(0x8000));
     checkHeldAutorepeatAllowsEscape(makeKey(VK_LSHIFT, 0x2A), WM_KEYDOWN, static_cast<SHORT>(0x8000));
+    checkHeldAutorepeatAllowsEscape(makeKey(VK_RSHIFT, 0x36, LLKHF_EXTENDED), WM_KEYDOWN, static_cast<SHORT>(0x8000));
     checkHeldAutorepeatAllowsEscape(makeKey(VK_LMENU, 0x38), WM_SYSKEYDOWN, static_cast<SHORT>(0x8000));
 
     // Held physical VK_LCONTROL autorepeating during pending Caps Lock tap preserves physicalLeftDown and emits Escape.
@@ -546,7 +547,7 @@ int main() {
     assert(!behavior.isPressed() && !control.syntheticLeftDown && !safetyTimerRunning && capturedInputs.size() == 2);
     expectKey(capturedInputs[1][0], VK_LCONTROL, true);
 
-    // Fresh non-held modifier (VK_LSHIFT) and fresh WM_SYSKEYDOWN chord (while VK_LMENU is held) promote immediately.
+    // Fresh non-held modifiers (VK_LSHIFT, VK_RSHIFT with LLKHF_EXTENDED) and fresh WM_SYSKEYDOWN chord promote immediately.
     resetCheck();
     auto leftShift = makeKey(VK_LSHIFT, 0x2A);
     assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
@@ -554,8 +555,28 @@ int main() {
     assert(behavior.isHoldingControl() && !holdTimerRunning && safetyTimerRunning);
     assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
     expectKey(capturedInputs[0][0], VK_LCONTROL, false);
-    assert(capturedInputs[0][1].ki.wScan == 0x2A && capturedInputs[0][1].ki.dwFlags == KEYEVENTF_SCANCODE);
+    assert(capturedInputs[0][1].ki.wVk == 0 && capturedInputs[0][1].ki.wScan == 0x2A
+           && capturedInputs[0][1].ki.dwFlags == KEYEVENTF_SCANCODE && capturedInputs[0][1].ki.dwExtraInfo == marker);
     assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 1);
+
+    // VK_RSHIFT carries KBDEXT in ausVK (so WH_KEYBOARD_LL sets LLKHF_EXTENDED), but 0x36 is a non-extended scan code.
+    resetCheck();
+    auto rightShift = makeKey(VK_RSHIFT, 0x36, LLKHF_EXTENDED);
+    auto keyC = makeKey('C', 0x2E);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&rightShift)) == 1);
+    assert(behavior.isHoldingControl() && !holdTimerRunning && safetyTimerRunning);
+    assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, false);
+    assert(capturedInputs[0][1].type == INPUT_KEYBOARD && capturedInputs[0][1].ki.wVk == 0
+           && capturedInputs[0][1].ki.wScan == 0x36 && capturedInputs[0][1].ki.dwFlags == KEYEVENTF_SCANCODE
+           && capturedInputs[0][1].ki.dwExtraInfo == marker);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&keyC)) == 0);
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&keyC)) == 0);
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&rightShift)) == 0);
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(!behavior.isPressed() && !control.syntheticLeftDown && !safetyTimerRunning && capturedInputs.size() == 2);
+    expectKey(capturedInputs[1][0], VK_LCONTROL, true);
 
     resetCheck();
     auto leftAlt = makeKey(VK_LMENU, 0x38);
@@ -626,18 +647,87 @@ int main() {
     assert(safetyTimerRunning && safetyTimerInterval == fastSafetyInterval && safetyTimerSets == 1);
     assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
     expectKey(capturedInputs[0][0], VK_LCONTROL, false);
-    assert(capturedInputs[0][1].ki.wScan == 0x4D
+    assert(capturedInputs[0][1].type == INPUT_KEYBOARD && capturedInputs[0][1].ki.wVk == 0
+           && capturedInputs[0][1].ki.wScan == 0x4D
            && capturedInputs[0][1].ki.dwFlags == (KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY)
            && capturedInputs[0][1].ki.dwExtraInfo == marker);
     assert(interceptKey(caps, false) && !safetyTimerRunning && safetyTimerKills == 1);
     assert(capturedInputs.size() == 2 && capturedInputs[1].size() == 1);
     expectKey(capturedInputs[1][0], VK_LCONTROL, true);
 
-    // Pause and >0xFF scan codes fall back to wVk replay.
+    // True E0-extended keys in aE0VscToVk (PrintScreen 0x37, Ctrl+Break 0x46) preserve KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY.
+    resetCheck();
+    assert(interceptKey(caps, true));
+    auto printScreen = makeKey(VK_SNAPSHOT, 0x37, LLKHF_EXTENDED);
+    assert(interceptKey(printScreen, true) && capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, false);
+    assert(capturedInputs[0][1].type == INPUT_KEYBOARD && capturedInputs[0][1].ki.wVk == 0
+           && capturedInputs[0][1].ki.wScan == 0x37
+           && capturedInputs[0][1].ki.dwFlags == (KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY)
+           && capturedInputs[0][1].ki.dwExtraInfo == marker);
+
+    resetCheck();
+    assert(interceptKey(caps, true));
+    auto ctrlBreak = makeKey(VK_CANCEL, 0x46, LLKHF_EXTENDED);
+    assert(interceptKey(ctrlBreak, true) && capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, false);
+    assert(capturedInputs[0][1].type == INPUT_KEYBOARD && capturedInputs[0][1].ki.wVk == 0
+           && capturedInputs[0][1].ki.wScan == 0x46
+           && capturedInputs[0][1].ki.dwFlags == (KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY)
+           && capturedInputs[0][1].ki.dwExtraInfo == marker);
+
+    // VK_RSHIFT without a valid short scan code falls back to wVk without KEYEVENTF_EXTENDEDKEY.
+    resetCheck();
+    assert(interceptKey(caps, true));
+    auto rightShiftNoScan = makeKey(VK_RSHIFT, 0, LLKHF_EXTENDED);
+    assert(interceptKey(rightShiftNoScan, true) && capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, false);
+    expectKey(capturedInputs[0][1], VK_RSHIFT, false);
+
+    // VK_NUMLOCK (KBDEXT in ausVK without an E0 table entry) replays via wVk while preserving wScan and KEYEVENTF_EXTENDEDKEY.
+    resetCheck();
+    assert(interceptKey(caps, true));
+    auto numLock = makeKey(VK_NUMLOCK, 0x45, LLKHF_EXTENDED);
+    assert(interceptKey(numLock, true) && capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, false);
+    assert(capturedInputs[0][1].type == INPUT_KEYBOARD && capturedInputs[0][1].ki.wVk == VK_NUMLOCK
+           && capturedInputs[0][1].ki.wScan == 0x45 && capturedInputs[0][1].ki.dwFlags == KEYEVENTF_EXTENDEDKEY
+           && capturedInputs[0][1].ki.dwExtraInfo == marker);
+
+    resetCheck();
+    assert(interceptKey(caps, true));
+    auto numLockNoScan = makeKey(VK_NUMLOCK, 0, LLKHF_EXTENDED);
+    assert(interceptKey(numLockNoScan, true) && capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    assert(capturedInputs[0][1].type == INPUT_KEYBOARD && capturedInputs[0][1].ki.wVk == VK_NUMLOCK
+           && capturedInputs[0][1].ki.wScan == 0 && capturedInputs[0][1].ki.dwFlags == KEYEVENTF_EXTENDEDKEY
+           && capturedInputs[0][1].ki.dwExtraInfo == marker);
+
+    resetCheck();
+    assert(interceptKey(caps, true));
+    auto numLockWideScan = makeKey(VK_NUMLOCK, 0x10045, LLKHF_EXTENDED);
+    assert(interceptKey(numLockWideScan, true) && capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    assert(capturedInputs[0][1].type == INPUT_KEYBOARD && capturedInputs[0][1].ki.wVk == VK_NUMLOCK
+           && capturedInputs[0][1].ki.wScan == 0 && capturedInputs[0][1].ki.dwFlags == KEYEVENTF_EXTENDEDKEY
+           && capturedInputs[0][1].ki.dwExtraInfo == marker);
+
+    resetCheck();
+    assert(interceptKey(caps, true));
+    auto numLockPlain = makeKey(VK_NUMLOCK, 0x45, 0);
+    assert(interceptKey(numLockPlain, true) && capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    assert(capturedInputs[0][1].type == INPUT_KEYBOARD && capturedInputs[0][1].ki.wVk == VK_NUMLOCK
+           && capturedInputs[0][1].ki.wScan == 0x45 && capturedInputs[0][1].ki.dwFlags == 0
+           && capturedInputs[0][1].ki.dwExtraInfo == marker);
+
+    // Pause (even if LLKHF_EXTENDED is unexpectedly set) and >0xFF scan codes fall back to wVk replay.
     resetCheck();
     assert(interceptKey(caps, true));
     auto pauseKey = makeKey(VK_PAUSE, 0x45);
     assert(interceptKey(pauseKey, true) && capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][1], VK_PAUSE, false);
+    resetCheck();
+    assert(interceptKey(caps, true));
+    auto pauseKeyExt = makeKey(VK_PAUSE, 0x45, LLKHF_EXTENDED);
+    assert(interceptKey(pauseKeyExt, true) && capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
     expectKey(capturedInputs[0][1], VK_PAUSE, false);
     resetCheck();
     assert(interceptKey(caps, true));
