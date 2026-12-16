@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" fill="none">
+  <defs>
+    <path id="fav-outer-shape" d="M 91.5 50 C 91.5 68.75 91.24 71.57 90.36 75.79 C 89.79 78.56 88.62 82.53 85.58 85.58 C 82.53 88.62 78.56 89.79 75.79 90.36 C 71.57 91.24 68.75 91.5 50 91.5 C 31.25 91.5 28.43 91.24 24.21 90.36 C 21.44 89.79 17.47 88.62 14.42 85.58 C 11.38 82.53 10.21 78.56 9.64 75.79 C 8.76 71.57 8.5 68.75 8.5 50 C 8.5 31.25 8.76 28.43 9.64 24.21 C 10.21 21.44 11.38 17.47 14.42 14.42 C 17.47 11.38 21.44 10.21 24.21 9.64 C 28.43 8.76 31.25 8.5 50 8.5 C 68.75 8.5 71.57 8.76 75.79 9.64 C 78.56 10.21 82.53 11.38 85.58 14.42 C 88.62 17.47 89.79 21.44 90.36 24.21 C 91.24 28.43 91.5 31.25 91.5 50 Z"/>
+    <path id="fav-face-shape" d="M 84 47.75 C 84 62.18 83.77 64.34 83.05 67.58 C 82.63 69.44 81.72 72.76 79.04 75.3 C 76.37 77.83 72.86 78.7 70.9 79.1 C 67.49 79.78 65.21 80 50 80 C 34.79 80 32.51 79.78 29.1 79.1 C 27.14 78.7 23.63 77.83 20.96 75.3 C 18.28 72.76 17.37 69.44 16.95 67.58 C 16.23 64.34 16 62.18 16 47.75 C 16 33.32 16.23 31.16 16.95 27.92 C 17.37 26.06 18.28 22.74 20.96 20.2 C 23.63 17.67 27.14 16.8 29.1 16.4 C 32.51 15.72 34.79 15.5 50 15.5 C 65.21 15.5 67.49 15.72 70.9 16.4 C 72.86 16.8 76.37 17.67 79.04 20.2 C 81.72 22.74 82.63 26.06 83.05 27.92 C 83.77 31.16 84 33.32 84 47.75 Z"/>
+    <clipPath id="fav-outer-clip"><use href="#fav-outer-shape"/></clipPath>
+    <clipPath id="fav-face-clip"><use href="#fav-face-shape"/></clipPath>
+
+    <linearGradient id="fav-outer-fill" x1="34" y1="8.5" x2="66" y2="91.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38383e"/>
+      <stop offset="50%" stop-color="#1a1b20"/>
+      <stop offset="100%" stop-color="#0b0c0e"/>
+    </linearGradient>
+    <radialGradient id="fav-amber" cx="24" cy="20" r="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff9e3d" stop-opacity="0.34"/>
+      <stop offset="52%" stop-color="#d9661f" stop-opacity="0.1"/>
+      <stop offset="100%" stop-color="#66260d" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fav-face-fill" x1="42" y1="15.5" x2="58" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#585860"/>
+      <stop offset="38%" stop-color="#303238"/>
+      <stop offset="78%" stop-color="#1d1f24"/>
+      <stop offset="100%" stop-color="#2e2e35"/>
+    </linearGradient>
+    <radialGradient id="fav-face-amber" cx="31" cy="30" r="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff942e" stop-opacity="0.34"/>
+      <stop offset="60%" stop-color="#ff731a" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#cc4c0d" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fav-rim" x1="20" y1="8.5" x2="80" y2="91.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fff8f0" stop-opacity="0.82"/>
+      <stop offset="30%" stop-color="#dcd2cc" stop-opacity="0.3"/>
+      <stop offset="60%" stop-color="#6b6b7a" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#d8ddeb" stop-opacity="0.48"/>
+    </linearGradient>
+    <linearGradient id="fav-esc" x1="32.5" y1="24" x2="32.5" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffe099"/>
+      <stop offset="100%" stop-color="#ff9233"/>
+    </linearGradient>
+    <linearGradient id="fav-ctrl" x1="50" y1="40" x2="50" y2="65" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="70%" stop-color="#f2f3f8"/>
+      <stop offset="100%" stop-color="#d5d8e2"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer smoked glass squircle -->
+  <g clip-path="url(#fav-outer-clip)">
+    <rect x="8" y="8" width="84" height="84" fill="url(#fav-outer-fill)"/>
+    <rect x="8" y="8" width="84" height="84" fill="url(#fav-amber)"/>
+    <use href="#fav-face-shape" transform="translate(0, 1.8)" fill="#07080b" fill-opacity="0.72"/>
+  </g>
+
+  <!-- Raised glass keycap deck -->
+  <g clip-path="url(#fav-face-clip)">
+    <rect x="15" y="15" width="70" height="66" fill="url(#fav-face-fill)"/>
+    <rect x="15" y="15" width="70" height="66" fill="url(#fav-face-amber)"/>
+    <use href="#fav-face-shape" stroke="url(#fav-rim)" stroke-width="2.8"/>
+  </g>
+  <g clip-path="url(#fav-outer-clip)">
+    <use href="#fav-outer-shape" stroke="url(#fav-rim)" stroke-width="3"/>
+  </g>
+
+  <!-- Warm amber Escape glyph tuned for small-size legibility -->
+  <path
+    d="M 27.182 30.562 A 5.4 5.4 0 1 0 31.936 26.13 M 27.46 26.46 L 32.271 31.271 M 29.247 31.271 L 32.271 31.271 L 32.271 28.247"
+    stroke="url(#fav-esc)"
+    stroke-width="2.7"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Crisp etched Control chevron (9.4 weight matching Sources/Icon.swift small size) -->
+  <path d="M 34 61.6 L 50 44.6 L 66 61.6" stroke="#08090c" stroke-opacity="0.55" stroke-width="9.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 34 60.5 L 50 43.5 L 66 60.5" stroke="url(#fav-ctrl)" stroke-width="9.4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

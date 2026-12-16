@@ -1,0 +1,862 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="auto">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const saved = localStorage.getItem('nocaps-theme');
+      if (saved === 'dark' || saved === 'light') {
+        document.documentElement.dataset.theme = saved;
+        const meta = document.querySelector('meta[name="color-scheme"]');
+        if (meta) meta.content = saved;
+      }
+    } catch {}
+  </script>
+  <title>NoCaps — Tap Caps Lock for Escape, Hold for Control</title>
+  <meta
+    name="description"
+    content="A highly optimized, dependency-free native app for macOS 13+ and Windows 10/11 that makes Caps Lock tap for Escape, hold for Control, and promote chords instantly."
+  >
+  <link rel="canonical" href="https://phucisstupid.github.io/nocaps/">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="NoCaps">
+  <meta property="og:title" content="NoCaps — Tap Caps Lock for Escape. Hold for Control.">
+  <meta
+    property="og:description"
+    content="Native menu bar and notification-area utility for macOS 13+ and Windows 10/11. 180 ms hold threshold, instant chord promotion, zero dependencies."
+  >
+  <meta property="og:url" content="https://phucisstupid.github.io/nocaps/">
+  <meta property="og:image" content="https://phucisstupid.github.io/nocaps/assets/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="NoCaps Smoked Amber Liquid Glass keycap icon featuring amber Escape and luminous white Control glyphs">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="NoCaps — Tap Caps Lock for Escape. Hold for Control.">
+  <meta
+    name="twitter:description"
+    content="Native macOS and Windows utility: tap Caps Lock for Escape, hold for Control, or press another key for an immediate Control chord."
+  >
+  <meta name="twitter:image" content="https://phucisstupid.github.io/nocaps/assets/og-image.png">
+
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body id="top">
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img
+          class="brand-icon"
+          src="./assets/nocaps-icon.svg"
+          alt=""
+          width="30"
+          height="30"
+          fetchpriority="high"
+        >
+        <span class="brand-name">NoCaps</span>
+        <span class="version-pill" aria-label="Version 2.1">v2.1</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Primary">
+        <ul class="nav-list">
+          <li><a href="#playground">Playground</a></li>
+          <li><a href="#how-it-works">How it works</a></li>
+          <li><a href="#install">Install</a></li>
+          <li><a href="#safety">Safety</a></li>
+          <li><a href="#faq">FAQ</a></li>
+        </ul>
+      </nav>
+
+      <div class="header-actions">
+        <a
+          class="nav-github"
+          href="https://github.com/phucisstupid/nocaps"
+          rel="noopener"
+        >
+          <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49 0-.24-.01-1.04-.01-1.88-2.78.62-3.37-1.21-3.37-1.21-.46-1.18-1.11-1.5-1.11-1.5-.91-.63.07-.62.07-.62 1 .07 1.53 1.05 1.53 1.05.9 1.56 2.35 1.11 2.92.85.09-.66.35-1.11.63-1.37-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.71 0 0 .84-.27 2.75 1.05a9.35 9.35 0 0 1 5 0c1.91-1.32 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.63 1.03 2.75 0 3.94-2.34 4.8-4.57 5.06.36.32.68.94.68 1.9 0 1.37-.01 2.47-.01 2.81 0 .27.18.6.69.49A10.22 10.22 0 0 0 22 12.23C22 6.58 17.52 2 12 2Z"
+            />
+          </svg>
+          <span>GitHub</span>
+        </a>
+
+        <button
+          type="button"
+          class="theme-toggle"
+          data-theme-toggle
+          aria-label="Switch color theme"
+        >
+          <span class="theme-icon theme-icon-sun" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
+            </svg>
+          </span>
+          <span class="theme-icon theme-icon-moon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z"/>
+            </svg>
+          </span>
+          <span class="theme-toggle-label" data-theme-label>Auto</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow-pill">
+            <span class="menubar-mark" aria-hidden="true"></span>
+            <span>macOS 13+ &amp; Windows 10/11 · Native · Zero dependencies</span>
+          </p>
+
+          <h1 class="hero-title">
+            Tap Caps Lock for <span class="accent-escape">Escape</span>.
+            Hold for <span class="accent-control">Control</span>.
+          </h1>
+
+          <p class="hero-subtitle">
+            A highly optimized native utility that lives quietly in your macOS menu bar or
+            Windows notification area. Hold for 180&nbsp;ms to act as Control — or press any
+            other key while holding to promote Control immediately with zero wait.
+          </p>
+
+          <div class="hero-command-box">
+            <div class="command-bar">
+              <span class="command-prompt" aria-hidden="true">$</span>
+              <code class="command-code">brew install --cask phucisstupid/tap/nocaps</code>
+              <button
+                type="button"
+                class="copy-btn"
+                data-copy-text="brew install --cask phucisstupid/tap/nocaps"
+              >
+                <svg class="icon-copy" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2"/>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                </svg>
+                <svg class="icon-check" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M20 6 9 17l-5-5"/>
+                </svg>
+                <span data-copy-label>Copy</span>
+                <span class="visually-hidden"> Homebrew install command</span>
+              </button>
+            </div>
+            <p class="command-caption">
+              Universal macOS binary (Apple silicon &amp; Intel) · Standalone Windows <code>NoCaps.exe</code> also in Releases
+            </p>
+          </div>
+
+          <div class="hero-actions">
+            <a
+              class="btn btn-primary"
+              href="https://github.com/phucisstupid/nocaps/releases/latest"
+              rel="noopener"
+            >
+              <span>Download Release</span>
+              <span class="btn-meta">v2.1</span>
+            </a>
+            <a class="btn btn-secondary" href="#install-windows">Windows &amp; Setup</a>
+            <a class="btn btn-ghost" href="#playground">Try Keycap</a>
+          </div>
+        </div>
+
+        <div id="playground" class="simulator-column">
+          <div class="simulator" data-simulator data-state="idle">
+            <div class="sim-header">
+              <div class="sim-heading">
+                <span class="sim-eyebrow">Interactive KeyBehavior</span>
+                <span class="sim-spec">180&nbsp;ms threshold</span>
+              </div>
+              <div class="sim-status-group">
+                <span class="sim-state-badge">
+                  <span class="sim-state-dot" aria-hidden="true"></span>
+                  <span data-sim-state>Idle</span>
+                </span>
+                <output class="sim-timer" data-sim-timer>0 ms</output>
+              </div>
+            </div>
+
+            <div class="sim-switch-plate">
+              <div class="sim-key-row">
+                <button
+                  type="button"
+                  class="keycap keycap-caps"
+                  data-sim-capslock
+                  data-pressed="false"
+                  aria-pressed="false"
+                  aria-describedby="sim-instructions"
+                >
+                  <span class="keycap-top">
+                    <span class="keycap-sub" aria-hidden="true">⎋ Tap</span>
+                    <span class="keycap-led" aria-hidden="true"></span>
+                  </span>
+                  <span class="keycap-glyph" aria-hidden="true">⌃</span>
+                  <span class="keycap-bottom">
+                    <span class="keycap-name">Caps Lock</span>
+                    <span class="keycap-hold-hint" aria-hidden="true">Hold</span>
+                  </span>
+                </button>
+
+                <div class="sim-chord-cluster" role="group" aria-label="Companion chord keys">
+                  <button
+                    type="button"
+                    class="keycap keycap-chord"
+                    data-sim-chord="c"
+                    aria-label="Chord with C"
+                  >
+                    <span class="keycap-chord-prefix" aria-hidden="true">⌃</span>
+                    <span class="keycap-chord-letter">C</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="keycap keycap-chord"
+                    data-sim-chord="w"
+                    aria-label="Chord with W"
+                  >
+                    <span class="keycap-chord-prefix" aria-hidden="true">⌃</span>
+                    <span class="keycap-chord-letter">W</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="keycap keycap-chord"
+                    data-sim-chord="a"
+                    aria-label="Chord with A"
+                  >
+                    <span class="keycap-chord-prefix" aria-hidden="true">⌃</span>
+                    <span class="keycap-chord-letter">A</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="keycap keycap-chord"
+                    data-sim-chord="e"
+                    aria-label="Chord with E"
+                  >
+                    <span class="keycap-chord-prefix" aria-hidden="true">⌃</span>
+                    <span class="keycap-chord-letter">E</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="keycap keycap-chord"
+                    data-sim-chord="["
+                    aria-label="Chord with left bracket"
+                  >
+                    <span class="keycap-chord-prefix" aria-hidden="true">⌃</span>
+                    <span class="keycap-chord-letter">[</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="sim-meter-block">
+                <div class="sim-meter-labels" aria-hidden="true">
+                  <span>0 ms · Tap (⎋)</span>
+                  <span>180 ms · Hold (⌃)</span>
+                </div>
+                <div
+                  class="sim-progress-track"
+                  role="progressbar"
+                  aria-label="180 millisecond hold threshold"
+                  aria-valuemin="0"
+                  aria-valuemax="180"
+                  aria-valuenow="0"
+                  data-sim-progress
+                  style="--progress: 0"
+                >
+                  <div class="sim-progress-fill"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="sim-readout-panel">
+              <div class="sim-output-box">
+                <span class="sim-output-label">Emitted output</span>
+                <div class="sim-output-value" data-sim-output aria-live="polite" aria-atomic="true">
+                  Ready
+                </div>
+              </div>
+
+              <div class="sim-presets" role="group" aria-label="One-click preset demonstrations">
+                <button type="button" class="preset-btn" data-sim-demo="tap">
+                  <span class="preset-glyph" aria-hidden="true">⎋</span>
+                  <span>Tap &lt;180 ms</span>
+                </button>
+                <button type="button" class="preset-btn" data-sim-demo="hold">
+                  <span class="preset-glyph" aria-hidden="true">⌃</span>
+                  <span>Hold &ge;180 ms</span>
+                </button>
+                <button type="button" class="preset-btn" data-sim-demo="chord">
+                  <span class="preset-glyph" aria-hidden="true">⌃C</span>
+                  <span>Fast chord</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="sim-log-section">
+              <div class="sim-log-header">
+                <span class="sim-log-title">Event log</span>
+                <button type="button" class="sim-clear-btn" data-sim-clear>Clear</button>
+              </div>
+              <ol class="sim-log" role="list" data-sim-log aria-label="Simulated key event log"></ol>
+            </div>
+
+            <p id="sim-instructions" class="sim-hint">
+              Tap or hold Caps Lock with your pointer, or focus it, hold <kbd>Space</kbd> / <kbd>Enter</kbd>, and tap <kbd>C</kbd>, <kbd>W</kbd>, <kbd>A</kbd>, <kbd>E</kbd>, or <kbd>[</kbd>.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="how-it-works" class="section">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-eyebrow">How it works</p>
+          <h2 class="section-title">One key, three deterministic rules.</h2>
+          <p class="section-lead">
+            Built around a minimal state machine with a 180&nbsp;ms hold threshold so taps stay
+            snappy, holds feel native, and fast Control chords never wait for a timer.
+          </p>
+        </div>
+
+        <div class="mechanics-grid">
+          <article class="mechanic-card mechanic-escape">
+            <div class="mechanic-top">
+              <span class="mini-keycap mini-keycap-escape" aria-hidden="true">⎋</span>
+              <span class="mechanic-timing">&lt; 180 ms</span>
+            </div>
+            <h3>Tap for Escape</h3>
+            <p>
+              Press and release Caps Lock before 180&nbsp;ms without hitting another key and NoCaps
+              emits <strong>Escape</strong> — right on the home row for Vim, terminals, and dialogs.
+            </p>
+            <div class="timing-diagram" aria-hidden="true">
+              <div class="timing-bar">
+                <span class="timing-fill timing-fill-tap"></span>
+                <span class="timing-marker">180 ms</span>
+              </div>
+              <span class="timing-caption">Release early → ⎋ Escape</span>
+            </div>
+          </article>
+
+          <article class="mechanic-card mechanic-control">
+            <div class="mechanic-top">
+              <span class="mini-keycap" aria-hidden="true">⌃</span>
+              <span class="mechanic-timing">&ge; 180 ms</span>
+            </div>
+            <h3>Hold for Control</h3>
+            <p>
+              Keep Caps Lock held for 180&nbsp;ms or longer and it transitions cleanly into
+              <strong>Control</strong> until you release. Your physical Control keys keep working normally.
+            </p>
+            <div class="timing-diagram" aria-hidden="true">
+              <div class="timing-bar">
+                <span class="timing-fill timing-fill-hold"></span>
+                <span class="timing-marker">180 ms</span>
+              </div>
+              <span class="timing-caption">Cross threshold → ⌃ Control held</span>
+            </div>
+          </article>
+
+          <article class="mechanic-card mechanic-chord">
+            <div class="mechanic-top">
+              <div class="mini-keycap-pair" aria-hidden="true">
+                <span class="mini-keycap">⌃</span>
+                <span class="mini-plus">+</span>
+                <span class="mini-keycap mini-keycap-letter">C</span>
+              </div>
+              <span class="mechanic-timing">0 ms wait</span>
+            </div>
+            <h3>Instant chord promotion</h3>
+            <p>
+              Press any other key while holding Caps Lock and NoCaps promotes to
+              <strong>Control</strong> immediately — no 180&nbsp;ms delay, even on sub-50&nbsp;ms chords.
+            </p>
+            <div class="timing-diagram" aria-hidden="true">
+              <div class="timing-bar">
+                <span class="timing-fill timing-fill-chord"></span>
+                <span class="timing-marker">180 ms</span>
+              </div>
+              <span class="timing-caption">Key pressed at 45 ms → ⌃C immediately</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="section section-tinted">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-eyebrow">Install &amp; setup</p>
+          <h2 class="section-title">Choose your platform.</h2>
+          <p class="section-lead">
+            Native builds for macOS and Windows published directly in GitHub Releases with
+            SHA-256 checksums and honest notes about permissions and signing.
+          </p>
+        </div>
+
+        <div class="os-tabs" data-os-tabs>
+          <div class="os-tablist" role="tablist" aria-label="Operating system">
+            <button
+              type="button"
+              class="os-tab"
+              role="tab"
+              id="install-macos"
+              data-os-tab="macos"
+              aria-selected="true"
+            >
+              <svg class="os-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+                <path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M13 3.5c.73-.83 1.94-1.46 2.94-1.5.13 1.17-.34 2.35-1.04 3.19-.69.85-1.83 1.51-2.95 1.42-.15-1.15.41-2.35 1.05-3.11Z"/>
+              </svg>
+              <span class="os-tab-title">macOS</span>
+              <span class="os-tab-meta">13+ · Apple silicon &amp; Intel</span>
+            </button>
+
+            <button
+              type="button"
+              class="os-tab"
+              role="tab"
+              id="install-windows"
+              data-os-tab="windows"
+              aria-selected="false"
+              tabindex="-1"
+            >
+              <svg class="os-icon" viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true">
+                <path d="M3 5.55 10.64 4.5v7.04H3V5.55Zm8.58-1.18L21 3v8.54h-9.42V4.37ZM3 12.46h7.64v7.04L3 18.45v-5.99Zm8.58 0H21V21l-9.42-1.37v-7.17Z"/>
+              </svg>
+              <span class="os-tab-title">Windows</span>
+              <span class="os-tab-meta">10 &amp; 11 · x64</span>
+            </button>
+          </div>
+
+          <div class="os-panels">
+          <div
+            class="os-panel"
+            role="tabpanel"
+            id="panel-macos"
+            data-os-panel="macos"
+            aria-labelledby="install-macos"
+          >
+            <div class="os-panel-inner">
+              <div class="install-grid">
+                <div class="install-col">
+                  <h3>Install on macOS</h3>
+                  <p class="install-intro">
+                    Install via Homebrew or download the universal release zip. NoCaps lives in your
+                    menu bar on macOS 13 (Ventura) or later, on both Apple silicon and Intel Macs.
+                  </p>
+
+                  <div class="install-block">
+                    <span class="install-block-label">Homebrew Cask</span>
+                    <div class="command-bar">
+                      <span class="command-prompt" aria-hidden="true">$</span>
+                      <code class="command-code">brew install --cask phucisstupid/tap/nocaps</code>
+                      <button
+                        type="button"
+                        class="copy-btn"
+                        data-copy-text="brew install --cask phucisstupid/tap/nocaps"
+                      >
+                        <svg class="icon-copy" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <rect x="9" y="9" width="13" height="13" rx="2"/>
+                          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                        </svg>
+                        <svg class="icon-check" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M20 6 9 17l-5-5"/>
+                        </svg>
+                        <span data-copy-label>Copy</span>
+                        <span class="visually-hidden"> macOS Homebrew command</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="install-block">
+                    <span class="install-block-label">Direct Download</span>
+                    <p class="install-note-text">
+                      Download <code>NoCaps.zip</code> from the latest GitHub Release, unzip it,
+                      and move <code>NoCaps.app</code> to <strong>Applications</strong>.
+                    </p>
+                    <div class="install-cta-row">
+                      <a
+                        class="btn btn-primary"
+                        href="https://github.com/phucisstupid/nocaps/releases/latest"
+                        rel="noopener"
+                      >
+                        Download NoCaps.zip (v2.1)
+                      </a>
+                    </div>
+                  </div>
+
+                  <div class="callout callout-info">
+                    <p>
+                      <strong>Signing notice:</strong> Release builds use a persistent self-signed
+                      NoCaps certificate so updates keep your saved Accessibility permission. They
+                      are <strong>not Apple notarized</strong>, so macOS may ask for approval on
+                      first launch.
+                    </p>
+                  </div>
+                </div>
+
+                <div class="install-col">
+                  <h3>First-time permissions</h3>
+                  <ol class="setup-steps">
+                    <li>
+                      <strong>Turn Caps Lock off</strong> if its indicator light is currently on,
+                      then open NoCaps from Applications.
+                    </li>
+                    <li>
+                      Grant keyboard access in
+                      <strong>System Settings → Privacy &amp; Security → Accessibility</strong>
+                      (called <strong>Device Control and Data Access</strong> on newer macOS).
+                    </li>
+                    <li>
+                      <strong>Quit and reopen NoCaps once</strong> after granting access. Later
+                      launches reuse the saved permission.
+                    </li>
+                  </ol>
+
+                  <p class="install-note-text">
+                    Use the menu bar icon to pause NoCaps, enable <strong>Launch at Login</strong>,
+                    or quit (restoring Caps Lock; reopening after a crash also restores it).
+                  </p>
+
+                  <div class="callout callout-subtle">
+                    <p>
+                      <strong>Upgrading from an older ad hoc build?</strong> Quit NoCaps, remove its
+                      old entry from that settings list, add NoCaps from Applications again, enable
+                      it, and reopen. Future updates signed with the same certificate keep that
+                      approval.
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div
+            class="os-panel"
+            role="tabpanel"
+            id="panel-windows"
+            data-os-panel="windows"
+            aria-labelledby="install-windows"
+            hidden="until-found"
+          >
+            <div class="os-panel-inner">
+              <div class="install-grid">
+                <div class="install-col">
+                  <h3>Install on Windows</h3>
+                  <p class="install-intro">
+                    A native C++17 notification-area app for Windows 10 and 11 (x64). No installer
+                    and no runtime required — published directly in GitHub Releases with SHA-256
+                    checksums.
+                  </p>
+
+                  <ol class="setup-steps">
+                    <li>
+                      Download standalone
+                      <a href="https://github.com/phucisstupid/nocaps/releases/latest/download/NoCaps.exe" rel="noopener">
+                        <code>NoCaps.exe</code>
+                      </a>
+                      (or extract it from
+                      <a href="https://github.com/phucisstupid/nocaps/releases/latest/download/NoCaps-Windows-x64.zip" rel="noopener">
+                        <code>NoCaps-Windows-x64.zip</code>
+                      </a>).
+                    </li>
+                    <li>
+                      Place <code>NoCaps.exe</code> in a <strong>permanent folder</strong> before
+                      enabling <strong>Launch at Login</strong>.
+                    </li>
+                    <li>
+                      Turn Caps Lock off and run it. Right-click the tray icon to pause, enable
+                      <strong>Launch at Login</strong>, or quit.
+                    </li>
+                  </ol>
+
+                  <div class="install-cta-row">
+                    <a
+                      class="btn btn-primary"
+                      href="https://github.com/phucisstupid/nocaps/releases/latest/download/NoCaps.exe"
+                      rel="noopener"
+                    >
+                      Download NoCaps.exe (v2.1)
+                    </a>
+                    <a
+                      class="btn btn-secondary"
+                      href="https://github.com/phucisstupid/nocaps/releases/latest/download/NoCaps-Windows-x64.zip"
+                      rel="noopener"
+                    >
+                      Download x64 Zip
+                    </a>
+                  </div>
+
+                  <div class="callout callout-info">
+                    <p>
+                      <strong>Signing notice:</strong> Windows builds are
+                      <strong>unsigned</strong> executables. SHA-256 checksums for
+                      <code>NoCaps.exe</code> and <code>NoCaps-Windows-x64.zip</code> are attached
+                      to every
+                      <a href="https://github.com/phucisstupid/nocaps/releases/latest" rel="noopener">
+                        GitHub Release
+                      </a>.
+                    </p>
+                  </div>
+                </div>
+
+                <div class="install-col">
+                  <h3>Platform behavior &amp; boundaries</h3>
+                  <ul class="bullet-list">
+                    <li>
+                      Uses a user-mode Windows keyboard hook without modifying system scancode
+                      mappings. Registry writes are limited to NoCaps’s Launch at Login entry.
+                    </li>
+                    <li>
+                      Automatically pauses and releases synthetic Control when your session locks,
+                      sleeps, or switches to a secure desktop, then resumes on your normal desktop.
+                    </li>
+                    <li>
+                      Runs with normal user privileges — it cannot remap elevated applications,
+                      UAC prompts, or the sign-in screen, because
+                      <a
+                        href="https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput"
+                        rel="noopener"
+                      >Windows restricts SendInput to higher-privilege apps</a>.
+                    </li>
+                    <li>
+                      Games reading raw keyboard input may ignore remapping. After a crash, tap and
+                      release <strong>Left Control</strong> before reopening NoCaps if Control stays
+                      held.
+                    </li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+          </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="safety" class="section">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-eyebrow">Built native &amp; safe</p>
+          <h2 class="section-title">Engineered to stay invisible and fail safe.</h2>
+          <p class="section-lead">
+            Keyboard utilities earn trust through restraint: zero external dependencies, strict
+            local privacy, and defensive recovery whenever your system state changes.
+          </p>
+        </div>
+
+        <div class="safety-grid">
+          <article class="safety-card">
+            <div class="safety-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="4" y="4" width="16" height="16" rx="3"/>
+                <rect x="9" y="9" width="6" height="6" rx="1"/>
+                <path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/>
+              </svg>
+            </div>
+            <h3>Zero third-party dependencies</h3>
+            <p>
+              Written directly against system frameworks: Swift with AppKit, Core Graphics, IOKit,
+              and ServiceManagement on macOS; C++17 with Win32 system libraries on Windows.
+            </p>
+          </article>
+
+          <article class="safety-card">
+            <div class="safety-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3 4 6v6c0 5 3.4 8.7 8 10 4.6-1.3 8-5 8-10V6l-8-3Z"/>
+                <path d="M9.5 12.2 11.2 14l3.5-3.8"/>
+              </svg>
+            </div>
+            <h3>Zero logging, zero network</h3>
+            <p>
+              No keystroke logging, no telemetry, no update pings, and no network requests. Every
+              key transition is processed transiently in memory.
+            </p>
+          </article>
+
+          <article class="safety-card">
+            <div class="safety-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/>
+                <path d="M3 3v5h5"/>
+                <path d="M12 7v5l3 2"/>
+              </svg>
+            </div>
+            <h3>Write-ahead journal &amp; crash recovery</h3>
+            <p>
+              On macOS, NoCaps write-ahead journals each keyboard’s original Caps Lock mapping
+              before changing it, preserving unrelated modifier remaps and restoring automatically
+              after a crash. On Windows, system scancode mappings are never altered.
+            </p>
+          </article>
+
+          <article class="safety-card">
+            <div class="safety-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="11" width="18" height="10" rx="2"/>
+                <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+              </svg>
+            </div>
+            <h3>Automatic safe release</h3>
+            <p>
+              Releases synthetic Control and restores Caps Lock automatically on pause, quit, sleep
+              or suspend, inactive user sessions, Windows lock or secure desktop, and macOS Secure
+              Input (password fields). Retains recovery state if restoration fails.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" class="section section-tinted" aria-labelledby="faq-heading">
+      <div class="container faq-container">
+        <div class="section-header">
+          <p class="section-eyebrow">FAQ &amp; troubleshooting</p>
+          <h2 id="faq-heading" class="section-title">Common questions.</h2>
+        </div>
+
+        <div class="faq-list">
+          <details class="faq-item">
+            <summary>Why does macOS ask for approval before opening NoCaps?</summary>
+            <div class="faq-body">
+              <p>
+                macOS release builds are signed with a persistent self-signed certificate
+                (<code>signing/NoCaps.pem</code>) to keep a consistent app identity without an Apple
+                Developer Program account. Because releases are <strong>not Apple notarized</strong>,
+                macOS may require your approval on first launch. Once approved and granted keyboard
+                access in <strong>System Settings → Privacy &amp; Security → Accessibility</strong>
+                (<strong>Device Control and Data Access</strong> on newer macOS), future updates
+                signed with the same certificate retain that permission.
+              </p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>What happens if NoCaps crashes while running?</summary>
+            <div class="faq-body">
+              <p>
+                <strong>On macOS:</strong> Reopen NoCaps. It reads its write-ahead recovery journal
+                and restores your original Caps Lock mapping automatically. Quitting normally always
+                restores Caps Lock before exiting.
+              </p>
+              <p>
+                <strong>On Windows:</strong> If Control stays held after a crash, tap and release
+                your physical <strong>Left Control</strong> key to clear it before reopening NoCaps.
+                Normal Caps Lock behavior returns whenever the app exits.
+              </p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>Why is F20 reserved while NoCaps is active on macOS?</summary>
+            <div class="faq-body">
+              <p>
+                While active on macOS, NoCaps temporarily remaps Caps Lock per keyboard to
+                <code>F20</code> so macOS does not toggle the hardware Caps Lock lock state or light,
+                and intercepts that key in its event tap to emit Escape or Control. Unrelated
+                keyboard mappings stay preserved, and Caps Lock is restored (releasing
+                <code>F20</code>) whenever you pause or quit NoCaps.
+              </p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>Why doesn’t NoCaps remap keys in elevated Windows apps or some games?</summary>
+            <div class="faq-body">
+              <p>
+                NoCaps runs with standard user privileges and never bypasses UAC or secure desktops.
+                By design, Windows prevents normal-privilege processes from injecting input into
+                higher-privilege windows, UAC prompts, or the sign-in screen. Games reading raw
+                hardware keyboard input directly can also bypass user-mode keyboard hooks.
+              </p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>How do I build NoCaps from source?</summary>
+            <div class="faq-body">
+              <p>
+                <strong>macOS</strong> (requires Xcode 27; produces <code>build/NoCaps.zip</code>):
+              </p>
+              <div class="code-card">
+                <pre role="region" aria-label="macOS build commands" tabindex="0"><code>bash scripts/lint.sh &amp;&amp; bash scripts/build.sh</code></pre>
+                <button
+                  type="button"
+                  class="copy-btn copy-btn-compact"
+                  data-copy-text="bash scripts/lint.sh && bash scripts/build.sh"
+                >
+                  <svg class="icon-copy" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="2"/>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                  </svg>
+                  <svg class="icon-check" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M20 6 9 17l-5-5"/>
+                  </svg>
+                  <span data-copy-label>Copy</span>
+                  <span class="visually-hidden"> macOS build commands</span>
+                </button>
+              </div>
+
+              <p>
+                <strong>Windows</strong> (Visual Studio C++ workload, Windows SDK, and CMake 3.21+;
+                runs self-checks and creates <code>build/NoCaps-Windows-x64.zip</code> &amp;
+                <code>NoCaps.exe</code>):
+              </p>
+              <div class="code-card">
+                <pre role="region" aria-label="Windows build command" tabindex="0"><code>powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1</code></pre>
+                <button
+                  type="button"
+                  class="copy-btn copy-btn-compact"
+                  data-copy-text="powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1"
+                >
+                  <svg class="icon-copy" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="2"/>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                  </svg>
+                  <svg class="icon-check" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M20 6 9 17l-5-5"/>
+                  </svg>
+                  <span data-copy-label>Copy</span>
+                  <span class="visually-hidden"> Windows build command</span>
+                </button>
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <span class="footer-mark" aria-hidden="true"></span>
+        <div>
+          <p class="footer-title">NoCaps <span class="footer-version">v2.1</span></p>
+          <p class="footer-note">Native Swift for macOS &amp; C++17 for Windows. Zero dependencies.</p>
+        </div>
+      </div>
+
+      <nav class="footer-nav" aria-label="Project links">
+        <ul class="footer-links">
+          <li><a href="https://github.com/phucisstupid/nocaps" rel="noopener">GitHub</a></li>
+          <li><a href="https://github.com/phucisstupid/nocaps/releases/latest" rel="noopener">Releases</a></li>
+          <li><a href="https://github.com/phucisstupid/nocaps/actions/workflows/windows.yml" rel="noopener">Windows CI</a></li>
+          <li><a href="https://github.com/phucisstupid/homebrew-tap" rel="noopener">Homebrew Tap</a></li>
+        </ul>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

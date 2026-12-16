@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>404 — Page Not Found · NoCaps</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' fill='none'%3E%3Crect x='8.5' y='8.5' width='83' height='83' rx='22' fill='%231a1b1f' stroke='%23fff7f0' stroke-opacity='.45' stroke-width='2'/%3E%3Crect x='16' y='15.5' width='68' height='64.5' rx='16' fill='%232e3036' stroke='%23fffcf7' stroke-opacity='.38' stroke-width='1.8'/%3E%3Ccircle cx='32' cy='31' r='5' stroke='%23ffa340' stroke-width='2.6'/%3E%3Cpath d='M34 60.5L50 43.5L66 60.5' stroke='%23f5f7fc' stroke-width='9.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" type="image/svg+xml">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('nocaps-theme');
+        if (saved === 'dark' || saved === 'light') {
+          document.documentElement.dataset.theme = saved;
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: #0b0c10;
+      --bg-glow: radial-gradient(circle at 50% 0%, rgba(255, 158, 61, 0.08), transparent 55%);
+      --bg-elevated: #14151a;
+      --border: rgba(255, 244, 232, 0.13);
+      --border-strong: rgba(255, 244, 232, 0.24);
+      --text: #f5f7fc;
+      --text-muted: #a4a8b6;
+      --accent: #ffb866;
+      --accent-bg: rgba(255, 158, 61, 0.1);
+      --accent-border: rgba(255, 184, 102, 0.24);
+      --btn-bg: #f5f7fc;
+      --btn-text: #0b0c10;
+      --btn-hover: #e4e7f0;
+      --btn-sec-bg: rgba(255, 255, 255, 0.06);
+      --btn-sec-hover: rgba(255, 255, 255, 0.12);
+      --kbd-bg: #1c1d24;
+      --shadow: 0 28px 70px rgba(0, 0, 0, 0.52);
+      --focus: #ffb866;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root:not([data-theme="dark"]) {
+        --bg: #f5f6f8;
+        --bg-glow: radial-gradient(circle at 50% 0%, rgba(217, 119, 6, 0.06), transparent 55%);
+        --bg-elevated: #ffffff;
+        --border: rgba(18, 19, 24, 0.11);
+        --border-strong: rgba(18, 19, 24, 0.22);
+        --text: #111217;
+        --text-muted: #525666;
+        --accent: #9a4a00;
+        --accent-bg: rgba(180, 83, 9, 0.08);
+        --accent-border: rgba(180, 83, 9, 0.22);
+        --btn-bg: #111217;
+        --btn-text: #f5f7fc;
+        --btn-hover: #252730;
+        --btn-sec-bg: rgba(17, 18, 23, 0.05);
+        --btn-sec-hover: rgba(17, 18, 23, 0.1);
+        --kbd-bg: #eceef2;
+        --shadow: 0 22px 52px rgba(17, 18, 23, 0.08);
+        --focus: #9a4a00;
+      }
+    }
+
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: #f5f6f8;
+      --bg-glow: radial-gradient(circle at 50% 0%, rgba(217, 119, 6, 0.06), transparent 55%);
+      --bg-elevated: #ffffff;
+      --border: rgba(18, 19, 24, 0.11);
+      --border-strong: rgba(18, 19, 24, 0.22);
+      --text: #111217;
+      --text-muted: #525666;
+      --accent: #9a4a00;
+      --accent-bg: rgba(180, 83, 9, 0.08);
+      --accent-border: rgba(180, 83, 9, 0.22);
+      --btn-bg: #111217;
+      --btn-text: #f5f7fc;
+      --btn-hover: #252730;
+      --btn-sec-bg: rgba(17, 18, 23, 0.05);
+      --btn-sec-hover: rgba(17, 18, 23, 0.1);
+      --kbd-bg: #eceef2;
+      --shadow: 0 22px 52px rgba(17, 18, 23, 0.08);
+      --focus: #9a4a00;
+    }
+
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+    }
+
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+    }
+
+    body {
+      display: grid;
+      place-items: center;
+      min-height: 100vh;
+      min-height: 100dvh;
+      padding: 24px;
+      background-color: var(--bg);
+      background-image: var(--bg-glow);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    main {
+      width: 100%;
+      max-width: 480px;
+      padding: 40px 32px;
+      border-radius: 24px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow);
+      text-align: center;
+    }
+
+    .icon {
+      display: block;
+      width: 88px;
+      height: 88px;
+      margin: 0 auto 20px;
+    }
+
+    .code {
+      display: inline-block;
+      margin: 0 0 10px;
+      padding: 4px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--accent-border);
+      background: var(--accent-bg);
+      color: var(--accent);
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 0.8125rem;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+    }
+
+    h1 {
+      margin: 0 0 10px;
+      font-size: clamp(1.5rem, 4vw, 1.875rem);
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1.2;
+    }
+
+    p {
+      margin: 0 0 28px;
+      color: var(--text-muted);
+      font-size: 0.96875rem;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      min-height: 44px;
+      padding: 10px 20px;
+      border-radius: 12px;
+      font-size: 0.9375rem;
+      font-weight: 600;
+      text-decoration: none;
+      transition: background-color 140ms ease, border-color 140ms ease, transform 140ms ease;
+    }
+
+    .btn:focus-visible,
+    .fallback a:focus-visible {
+      outline: 2px solid var(--focus);
+      outline-offset: 3px;
+    }
+
+    .btn-primary {
+      background: var(--btn-bg);
+      color: var(--btn-text);
+      border: 1px solid transparent;
+    }
+
+    .btn-primary:hover {
+      background: var(--btn-hover);
+    }
+
+    .btn-secondary {
+      background: var(--btn-sec-bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+
+    .btn-secondary:hover {
+      background: var(--btn-sec-hover);
+      border-color: var(--border-strong);
+    }
+
+    .fallback {
+      margin: 22px 0 0;
+      font-size: 0.84375rem;
+      color: var(--text-muted);
+    }
+
+    .fallback a {
+      color: var(--text);
+      text-underline-offset: 3px;
+    }
+
+    kbd {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--kbd-bg);
+      color: var(--text);
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 0.8125rem;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .btn {
+        transition: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <svg class="icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" fill="none" role="img" aria-label="NoCaps Smoked Amber Liquid Glass icon">
+      <defs>
+        <path id="nc-outer-shape" d="M 91.5 50 C 91.5 68.75 91.24 71.57 90.36 75.79 C 89.79 78.56 88.62 82.53 85.58 85.58 C 82.53 88.62 78.56 89.79 75.79 90.36 C 71.57 91.24 68.75 91.5 50 91.5 C 31.25 91.5 28.43 91.24 24.21 90.36 C 21.44 89.79 17.47 88.62 14.42 85.58 C 11.38 82.53 10.21 78.56 9.64 75.79 C 8.76 71.57 8.5 68.75 8.5 50 C 8.5 31.25 8.76 28.43 9.64 24.21 C 10.21 21.44 11.38 17.47 14.42 14.42 C 17.47 11.38 21.44 10.21 24.21 9.64 C 28.43 8.76 31.25 8.5 50 8.5 C 68.75 8.5 71.57 8.76 75.79 9.64 C 78.56 10.21 82.53 11.38 85.58 14.42 C 88.62 17.47 89.79 21.44 90.36 24.21 C 91.24 28.43 91.5 31.25 91.5 50 Z"/>
+        <path id="nc-face-shape" d="M 84 47.75 C 84 62.18 83.77 64.34 83.05 67.58 C 82.63 69.44 81.72 72.76 79.04 75.3 C 76.37 77.83 72.86 78.7 70.9 79.1 C 67.49 79.78 65.21 80 50 80 C 34.79 80 32.51 79.78 29.1 79.1 C 27.14 78.7 23.63 77.83 20.96 75.3 C 18.28 72.76 17.37 69.44 16.95 67.58 C 16.23 64.34 16 62.18 16 47.75 C 16 33.32 16.23 31.16 16.95 27.92 C 17.37 26.06 18.28 22.74 20.96 20.2 C 23.63 17.67 27.14 16.8 29.1 16.4 C 32.51 15.72 34.79 15.5 50 15.5 C 65.21 15.5 67.49 15.72 70.9 16.4 C 72.86 16.8 76.37 17.67 79.04 20.2 C 81.72 22.74 82.63 26.06 83.05 27.92 C 83.77 31.16 84 33.32 84 47.75 Z"/>
+        <path id="nc-esc-path" d="M 27.182 30.562 A 5.4 5.4 0 1 0 31.936 26.13 M 27.46 26.46 L 32.271 31.271 M 29.247 31.271 L 32.271 31.271 L 32.271 28.247"/>
+        <path id="nc-ctrl-path" d="M 34 60.5 L 50 43.5 L 66 60.5"/>
+        <clipPath id="nc-outer-clip"><use href="#nc-outer-shape"/></clipPath>
+        <clipPath id="nc-face-clip"><use href="#nc-face-shape"/></clipPath>
+        <linearGradient id="nc-outer-fill" x1="34" y1="8.5" x2="66" y2="91.5" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#36363b" stop-opacity="0.96"/>
+          <stop offset="48%" stop-color="#1a1b1f" stop-opacity="0.97"/>
+          <stop offset="100%" stop-color="#0c0d0f" stop-opacity="0.99"/>
+        </linearGradient>
+        <radialGradient id="nc-outer-amber" cx="22" cy="18" r="46" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#ff9e3d" stop-opacity="0.24"/>
+          <stop offset="50%" stop-color="#d9661f" stop-opacity="0.08"/>
+          <stop offset="100%" stop-color="#66260d" stop-opacity="0"/>
+        </radialGradient>
+        <radialGradient id="nc-outer-cool" cx="78" cy="86" r="44" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#c7d6f2" stop-opacity="0.22"/>
+          <stop offset="55%" stop-color="#7385a6" stop-opacity="0.06"/>
+          <stop offset="100%" stop-color="#262e3d" stop-opacity="0"/>
+        </radialGradient>
+        <linearGradient id="nc-face-fill" x1="42" y1="15.5" x2="58" y2="80" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#57575e" stop-opacity="0.86"/>
+          <stop offset="35%" stop-color="#303238" stop-opacity="0.84"/>
+          <stop offset="76%" stop-color="#1d1f23" stop-opacity="0.88"/>
+          <stop offset="100%" stop-color="#2d2d33" stop-opacity="0.9"/>
+        </linearGradient>
+        <radialGradient id="nc-face-dish" cx="50" cy="51" r="34" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#0d0d11" stop-opacity="0.36"/>
+          <stop offset="62%" stop-color="#14141a" stop-opacity="0.12"/>
+          <stop offset="100%" stop-color="#9999a6" stop-opacity="0"/>
+        </radialGradient>
+        <radialGradient id="nc-face-amber" cx="31" cy="30" r="22" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#ff8f29" stop-opacity="0.28"/>
+          <stop offset="55%" stop-color="#ff731a" stop-opacity="0.08"/>
+          <stop offset="100%" stop-color="#cc4c0d" stop-opacity="0"/>
+        </radialGradient>
+        <linearGradient id="nc-face-rim" x1="26" y1="15.5" x2="74" y2="80" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#fffcf7" stop-opacity="0.78"/>
+          <stop offset="28%" stop-color="#e0dbe0" stop-opacity="0.25"/>
+          <stop offset="55%" stop-color="#7a7a8a" stop-opacity="0.08"/>
+          <stop offset="100%" stop-color="#e0e0eb" stop-opacity="0.42"/>
+        </linearGradient>
+        <linearGradient id="nc-outer-rim" x1="20" y1="8.5" x2="80" y2="91.5" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#fff7f0" stop-opacity="0.72"/>
+          <stop offset="25%" stop-color="#dbd1cc" stop-opacity="0.26"/>
+          <stop offset="55%" stop-color="#6b6b7a" stop-opacity="0.1"/>
+          <stop offset="100%" stop-color="#d6dbeb" stop-opacity="0.42"/>
+        </linearGradient>
+        <linearGradient id="nc-esc-stroke" x1="32.5" y1="23.94" x2="32.5" y2="37.44" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#ffd685"/>
+          <stop offset="100%" stop-color="#ff8f33" stop-opacity="0.96"/>
+        </linearGradient>
+        <linearGradient id="nc-ctrl-stroke" x1="50" y1="39.5" x2="50" y2="64.5" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#ffffff"/>
+          <stop offset="65%" stop-color="#f2f2f7" stop-opacity="0.98"/>
+          <stop offset="100%" stop-color="#d1d4de" stop-opacity="0.94"/>
+        </linearGradient>
+        <filter id="nc-outer-shadow" x="0" y="0" width="100" height="100" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+          <feDropShadow dx="0" dy="1.4" stdDeviation="1.6" flood-color="#000000" flood-opacity="0.45"/>
+        </filter>
+        <filter id="nc-well-shadow" x="0" y="0" width="100" height="100" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+          <feDropShadow dx="0" dy="2" stdDeviation="1.8" flood-color="#000000" flood-opacity="0.68"/>
+        </filter>
+        <filter id="nc-esc-glow" x="0" y="0" width="100" height="100" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+          <feDropShadow dx="0" dy="0" stdDeviation="1.1" flood-color="#ff942e" flood-opacity="0.82"/>
+        </filter>
+        <filter id="nc-ctrl-shadow" x="0" y="0" width="100" height="100" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+          <feDropShadow dx="0" dy="0.9" stdDeviation="0.8" flood-color="#000000" flood-opacity="0.6"/>
+        </filter>
+      </defs>
+      <use href="#nc-outer-shape" fill="#0a0d12" filter="url(#nc-outer-shadow)"/>
+      <g clip-path="url(#nc-outer-clip)">
+        <rect x="8" y="8" width="84" height="84" fill="url(#nc-outer-fill)"/>
+        <rect x="8" y="8" width="84" height="84" fill="url(#nc-outer-amber)"/>
+        <rect x="8" y="8" width="84" height="84" fill="url(#nc-outer-cool)"/>
+        <use href="#nc-face-shape" fill="#0a0d14" filter="url(#nc-well-shadow)"/>
+      </g>
+      <g clip-path="url(#nc-face-clip)">
+        <rect x="15" y="15" width="70" height="66" fill="url(#nc-face-fill)"/>
+        <rect x="15" y="15" width="70" height="66" fill="url(#nc-face-dish)"/>
+        <rect x="15" y="15" width="70" height="66" fill="url(#nc-face-amber)"/>
+        <use href="#nc-face-shape" stroke="url(#nc-face-rim)" stroke-width="2.2"/>
+      </g>
+      <g clip-path="url(#nc-outer-clip)">
+        <use href="#nc-outer-shape" stroke="url(#nc-outer-rim)" stroke-width="2.4"/>
+      </g>
+      <use href="#nc-outer-shape" stroke="#000000" stroke-opacity="0.35" stroke-width="0.75"/>
+      <use href="#nc-esc-path" stroke="#ff942e" stroke-opacity="0.82" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" filter="url(#nc-esc-glow)"/>
+      <use href="#nc-esc-path" stroke="url(#nc-esc-stroke)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+      <use href="#nc-ctrl-path" stroke="#f2f7ff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" filter="url(#nc-ctrl-shadow)"/>
+      <use href="#nc-ctrl-path" stroke="url(#nc-ctrl-stroke)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+
+    <p class="code">ERROR 404</p>
+    <h1>Escape back to safety</h1>
+    <p>The page you’re looking for doesn’t exist on the NoCaps site. Head back home to install NoCaps or try the interactive keycap playground.</p>
+
+    <div class="actions">
+      <a class="btn btn-primary" data-home-link href="/nocaps/">Back to NoCaps</a>
+      <a class="btn btn-secondary" href="https://github.com/phucisstupid/nocaps">View on GitHub</a>
+    </div>
+
+    <p class="fallback">
+      Tap <kbd>⎋ Esc</kbd> or open the <a href="./">site home</a>.
+    </p>
+  </main>
+
+  <script>
+    (function () {
+      var homeLink = document.querySelector('[data-home-link]');
+      if (homeLink && !location.pathname.startsWith('/nocaps/')) {
+        homeLink.setAttribute('href', './');
+      }
+      document.addEventListener('keydown', function (event) {
+        if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+          window.location.href = homeLink ? homeLink.getAttribute('href') : './';
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
