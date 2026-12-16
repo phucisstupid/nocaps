@@ -37,6 +37,15 @@ jobs:
               throw "Checksum format, line ending, or digest mismatch in $checksumPath"
             }
           }
+          $plistText = Get-Content -Raw Info.plist
+          if ($plistText -notmatch '<key>CFBundleShortVersionString</key>\s*<string>([0-9]+\.[0-9]+(?:\.[0-9]+)?)</string>') {
+            throw 'Could not read CFBundleShortVersionString from Info.plist.'
+          }
+          $expectedVersion = $Matches[1]
+          $versionInfo = (Get-Item build/NoCaps.exe).VersionInfo
+          if ($versionInfo.ProductVersion -cne $expectedVersion -or $versionInfo.FileVersion -cne $expectedVersion) {
+            throw "NoCaps.exe version ($($versionInfo.ProductVersion) / $($versionInfo.FileVersion)) does not match Info.plist ($expectedVersion)."
+          }
           $extractDir = Join-Path ([System.IO.Path]::GetTempPath()) ("nocaps-win-verify-" + [System.Guid]::NewGuid().ToString('N'))
           try {
             Expand-Archive -Path build/NoCaps-Windows-x64.zip -DestinationPath $extractDir -Force

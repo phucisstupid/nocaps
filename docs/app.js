@@ -44,6 +44,7 @@ export class KeyBehavior {
   }
 
   press(timeMs) {
+    if (this.#pressedCount >= 0x7fffffff) return false;
     this.#pressedCount += 1;
     if (this.#pressedCount !== 1) return false;
     this.#pending = true;
@@ -174,7 +175,6 @@ function initThemeToggle() {
     for (const toggle of toggles) {
       const resolvedLabel = resolved === 'dark' ? 'Dark' : 'Light';
       toggle.dataset.resolvedTheme = resolved;
-      toggle.setAttribute('aria-pressed', String(resolved === 'dark'));
       toggle.setAttribute(
         'aria-label',
         `${resolvedLabel} theme — switch to ${nextScheme}`,
@@ -218,8 +218,20 @@ function initThemeToggle() {
 
 function getOSFromHash(hash) {
   const normalized = (hash || '').replace(/^#/, '').trim().toLowerCase();
-  if (normalized === 'macos' || normalized === 'install-macos') return 'macos';
-  if (normalized === 'windows' || normalized === 'install-windows') return 'windows';
+  if (
+    normalized === 'macos' ||
+    normalized === 'install-macos' ||
+    normalized === 'panel-macos'
+  ) {
+    return 'macos';
+  }
+  if (
+    normalized === 'windows' ||
+    normalized === 'install-windows' ||
+    normalized === 'panel-windows'
+  ) {
+    return 'windows';
+  }
   return null;
 }
 
@@ -257,7 +269,6 @@ function initOSTabs() {
         const selected = tab === targetTab;
         tab.setAttribute('aria-selected', String(selected));
         tab.tabIndex = selected ? 0 : -1;
-        tab.toggleAttribute('focusgroupstart', selected);
       }
 
       for (const panel of panels) {
@@ -357,6 +368,16 @@ function initOSTabs() {
   }
 
   document.addEventListener('click', (event) => {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
     const link = event.target.closest?.('a[href^="#"]');
     if (!link) return;
     const href = link.getAttribute('href');
@@ -375,6 +396,8 @@ function legacyCopyText(text) {
   const field = document.createElement('textarea');
   field.value = text;
   field.setAttribute('readonly', '');
+  field.setAttribute('aria-hidden', 'true');
+  field.tabIndex = -1;
   field.style.cssText =
     'position:fixed;inset-block-start:0;inset-inline-start:0;opacity:0;pointer-events:none';
   document.body.append(field);
@@ -565,8 +588,20 @@ function initSimulator() {
   let clearClickSuppressTimerId = 0;
 
   let activeDemoRunId = 0;
+  let demoRunning = false;
   let demoTimers = [];
   let demoRafId = 0;
+
+  function isLivePressed() {
+    return behavior.isPressed && !demoRunning;
+  }
+
+  function clearClickSuppressTimer() {
+    if (clearClickSuppressTimerId) {
+      window.clearTimeout(clearClickSuppressTimerId);
+      clearClickSuppressTimerId = 0;
+    }
+  }
 
   const chordPulseTimers = new WeakMap();
   const suppressedChordClicks = new WeakMap();
@@ -749,9 +784,10 @@ function initSimulator() {
   }
 
   function cancelDemo({ resetBehavior = true } = {}) {
-    if (activeDemoRunId === 0 && demoTimers.length === 0 && demoRafId === 0) {
+    if (!demoRunning && demoTimers.length === 0 && demoRafId === 0) {
       return;
     }
+    demoRunning = false;
     activeDemoRunId += 1;
     for (const id of demoTimers) {
       window.clearTimeout(id);
@@ -788,19 +824,22 @@ function initSimulator() {
   }
 
   function tickElapsed() {
-    if (!behavior.isPressed) {
+    if (!isLivePressed()) {
       rafId = 0;
       return;
     }
 
     const elapsed = Math.max(0, performance.now() - pressStartMs);
-    setTimer(elapsed);
 
     if (behavior.isPending && elapsed >= HOLD_DELAY_MS) {
+      setTimer(elapsed);
       promoteFromHoldTimer();
     } else if (behavior.isPending) {
+      // Floor sub-threshold timing so the readout never shows 180 ms before promotion.
+      setTimer(Math.floor(elapsed));
       setProgress(elapsed / HOLD_DELAY_MS);
     } else {
+      setTimer(elapsed);
       setProgress(1);
     }
 
@@ -848,15 +887,18 @@ function initSimulator() {
   }
 
   function triggerLiveChord(rawKey) {
-    if (!behavior.isPressed) return;
+    if (!isLivePressed()) return;
 
     const key = String(rawKey || '').toLowerCase();
     if (!key) return;
 
     const now = performance.now();
-    const elapsed = Math.max(1, Math.round(now - pressStartMs));
-    const displayKey = formatChordDisplay(key);
+    const rawElapsed = Math.max(0, now - pressStartMs);
     const wasPending = behavior.isPending;
+    const elapsed = wasPending
+      ? Math.min(HOLD_DELAY_MS - 1, Math.max(1, Math.floor(rawElapsed)))
+      : Math.max(1, Math.round(rawElapsed));
+    const displayKey = formatChordDisplay(key);
 
     if (wasPending) {
       if (holdTimerId) {
@@ -888,18 +930,19 @@ function initSimulator() {
   }
 
   function endLivePress() {
-    if (!behavior.isPressed) return;
+    if (!isLivePressed()) return;
 
     stopLiveTimers();
     const now = performance.now();
-    const elapsed = Math.max(1, Math.round(now - pressStartMs));
+    const rawElapsed = Math.max(0, now - pressStartMs);
     const action = behavior.release(now);
 
     setCapslockPressed(false);
-    setTimer(elapsed);
 
     if (action === 'escape') {
-      setProgress(elapsed / HOLD_DELAY_MS);
+      const elapsed = Math.min(HOLD_DELAY_MS - 1, Math.max(1, Math.floor(rawElapsed)));
+      setTimer(elapsed);
+      setProgress(Math.min(rawElapsed, HOLD_DELAY_MS - 1) / HOLD_DELAY_MS);
       setReadout({
         state: 'escape',
         stateText: 'Escape tapped',
@@ -907,6 +950,8 @@ function initSimulator() {
       });
       appendLog('escape', '⎋ Escape', `tapped ${elapsed} ms`);
     } else if (action === 'controlTap') {
+      const elapsed = Math.max(HOLD_DELAY_MS, Math.round(rawElapsed));
+      setTimer(elapsed);
       setProgress(1);
       setReadout({
         state: 'control',
@@ -917,12 +962,16 @@ function initSimulator() {
     } else if (action === 'controlUp') {
       setProgress(1);
       if (hadChordDuringPress) {
+        const elapsed = Math.max(1, Math.round(rawElapsed));
+        setTimer(elapsed);
         setReadout({
           state: 'chord',
           stateText: lastChordStateText || 'Control chord',
           outputText: `⌃${lastChordDisplay}`,
         });
       } else {
+        const elapsed = Math.max(HOLD_DELAY_MS, Math.round(rawElapsed));
+        setTimer(elapsed);
         setReadout({
           state: 'control',
           stateText: 'Held Control',
@@ -939,6 +988,7 @@ function initSimulator() {
   function safetyRelease(reason) {
     cancelDemo({ resetBehavior: false });
     stopLiveTimers();
+    clearClickSuppressTimer();
     activePointerId = null;
     activeKeyboardHoldCode = null;
     suppressNextCapslockClick = false;
@@ -952,6 +1002,7 @@ function initSimulator() {
     lastChordStateText = '';
 
     if (action === 'controlUp') {
+      setTimer(0);
       setProgress(0);
       setReadout({
         state: 'idle',
@@ -975,8 +1026,10 @@ function initSimulator() {
   function resetToIdle({ clearLog = false } = {}) {
     cancelDemo();
     stopLiveTimers();
+    clearClickSuppressTimer();
     activePointerId = null;
     activeKeyboardHoldCode = null;
+    suppressNextCapslockClick = false;
     behavior.reset();
     hadChordDuringPress = false;
     lastChordDisplay = '';
@@ -1031,12 +1084,18 @@ function initSimulator() {
   function runDemo(kind, chordKey = 'c') {
     cancelDemo();
     stopLiveTimers();
+    clearClickSuppressTimer();
     activePointerId = null;
     activeKeyboardHoldCode = null;
+    hadChordDuringPress = false;
+    lastChordDisplay = '';
+    lastChordStateText = '';
     behavior.reset();
     clearAllChordPulses();
+    clearAllChordClickSuppressions();
 
     const runId = ++activeDemoRunId;
+    demoRunning = true;
     const demoBtn = demoButtons.find((btn) => btn.dataset.simDemo === kind);
     if (demoBtn) {
       demoBtn.dataset.running = 'true';
@@ -1045,6 +1104,8 @@ function initSimulator() {
     const reducedMotion = reducedMotionMedia.matches;
     const finishDemoMarker = () => {
       if (runId !== activeDemoRunId) return;
+      demoRunning = false;
+      demoTimers = [];
       if (demoBtn) delete demoBtn.dataset.running;
     };
 
@@ -1227,9 +1288,7 @@ function initSimulator() {
   /* -- Pointer events on [data-sim-capslock] -- */
 
   function scheduleClearClickSuppress() {
-    if (clearClickSuppressTimerId) {
-      window.clearTimeout(clearClickSuppressTimerId);
-    }
+    clearClickSuppressTimer();
     clearClickSuppressTimerId = window.setTimeout(() => {
       suppressNextCapslockClick = false;
       clearClickSuppressTimerId = 0;
@@ -1238,8 +1297,9 @@ function initSimulator() {
 
   capslockBtn.addEventListener('pointerdown', (event) => {
     if (event.pointerType === 'mouse' && event.button !== 0) return;
-    if (activePointerId !== null) return;
+    if (activePointerId !== null || activeKeyboardHoldCode !== null) return;
 
+    clearClickSuppressTimer();
     activePointerId = event.pointerId;
     suppressNextCapslockClick = true;
     try {
@@ -1297,7 +1357,7 @@ function initSimulator() {
 
     chordBtn.addEventListener('pointerdown', (event) => {
       if (event.pointerType === 'mouse' && event.button !== 0) return;
-      if (!behavior.isPressed) return;
+      if (!isLivePressed()) return;
       // Keep keyboard focus on Caps Lock when clicking a chord key while holding.
       event.preventDefault();
       suppressChordClickUntilPointerEnds(chordBtn, event.pointerId);
@@ -1309,7 +1369,7 @@ function initSimulator() {
         clearChordClickSuppression(chordBtn);
         return;
       }
-      if (behavior.isPressed) {
+      if (isLivePressed()) {
         triggerLiveChord(key);
       } else {
         // Single-pointer users clicking a companion key get an instant chord preview.
@@ -1343,7 +1403,7 @@ function initSimulator() {
     const focusOnCapslock = activeEl === capslockBtn;
 
     // Never interfere with browser shortcuts or typing outside the simulator.
-    if (!focusInsideSimulator && !behavior.isPressed) return;
+    if (!focusInsideSimulator && !isLivePressed()) return;
     if (event.metaKey || event.altKey) return;
 
     // Preserve native Shift+Tab reverse navigation inside the simulator.
@@ -1361,7 +1421,8 @@ function initSimulator() {
     if (focusOnCapslock && (event.code === 'Space' || event.key === ' ' || event.key === 'Enter')) {
       if (event.ctrlKey) return;
       event.preventDefault();
-      if (event.repeat || activeKeyboardHoldCode !== null) return;
+      if (event.repeat || activeKeyboardHoldCode !== null || activePointerId !== null) return;
+      clearClickSuppressTimer();
       activeKeyboardHoldCode = event.code || event.key;
       suppressNextCapslockClick = true;
       beginLivePress('keyboard');
@@ -1369,7 +1430,7 @@ function initSimulator() {
     }
 
     // Support physical CapsLock or Shift as hold trigger while focus is inside the simulator.
-    if (focusInsideSimulator && activeKeyboardHoldCode === null && !behavior.isPressed) {
+    if (focusInsideSimulator && activeKeyboardHoldCode === null && !isLivePressed()) {
       if (event.code === 'CapsLock' || event.key === 'CapsLock') {
         if (event.repeat) return;
         activeKeyboardHoldCode = 'CapsLock';
@@ -1385,7 +1446,7 @@ function initSimulator() {
     }
 
     // While holding Caps Lock (via pointer or keyboard), any companion key promotes immediately.
-    if (behavior.isPressed) {
+    if (isLivePressed()) {
       if (event.repeat) {
         if (event.code === activeKeyboardHoldCode) {
           event.preventDefault();

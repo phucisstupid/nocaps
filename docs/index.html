@@ -62,7 +62,7 @@
           fetchpriority="high"
         >
         <span class="brand-name">NoCaps</span>
-        <span class="version-pill" aria-label="Version 2.2">v2.2</span>
+        <span class="version-pill"><span class="visually-hidden">Version 2.2</span><span aria-hidden="true">v2.2</span></span>
       </a>
 
       <nav class="site-nav" aria-label="Primary">
@@ -94,7 +94,7 @@
           type="button"
           class="theme-toggle"
           data-theme-toggle
-          aria-label="Switch color theme"
+          aria-label="Auto theme — switch color theme"
         >
           <span class="theme-icon theme-icon-sun" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -114,7 +114,7 @@
   </header>
 
   <main id="main-content">
-    <section class="hero">
+    <section class="hero" aria-labelledby="hero-heading">
       <div class="container hero-grid">
         <div class="hero-copy">
           <p class="eyebrow-pill">
@@ -122,7 +122,7 @@
             <span>macOS 13+ &amp; Windows 10/11 · Native · Zero dependencies</span>
           </p>
 
-          <h1 class="hero-title">
+          <h1 id="hero-heading" class="hero-title">
             Tap Caps Lock for <span class="accent-escape">Escape</span>.
             Hold for <span class="accent-control">Control</span>.
           </h1>
@@ -173,10 +173,10 @@
         </div>
 
         <div id="playground" class="simulator-column">
-          <div class="simulator" data-simulator data-state="idle">
+          <div class="simulator" role="region" aria-labelledby="sim-title" data-simulator data-state="idle">
             <div class="sim-header">
               <div class="sim-heading">
-                <span class="sim-eyebrow">Interactive KeyBehavior</span>
+                <span id="sim-title" class="sim-eyebrow">Interactive KeyBehavior</span>
                 <span class="sim-spec">180&nbsp;ms threshold</span>
               </div>
               <div class="sim-status-group">
@@ -318,11 +318,11 @@
       </div>
     </section>
 
-    <section id="how-it-works" class="section">
+    <section id="how-it-works" class="section" aria-labelledby="how-it-works-heading">
       <div class="container">
         <div class="section-header">
           <p class="section-eyebrow">How it works</p>
-          <h2 class="section-title">One key, three deterministic rules.</h2>
+          <h2 id="how-it-works-heading" class="section-title">One key, three deterministic rules.</h2>
           <p class="section-lead">
             Built around a minimal state machine with a 180&nbsp;ms hold threshold so taps stay
             snappy, holds feel native, and fast Control chords never wait for a timer.
@@ -394,11 +394,11 @@
       </div>
     </section>
 
-    <section id="install" class="section section-tinted">
+    <section id="install" class="section section-tinted" aria-labelledby="install-heading">
       <div class="container">
         <div class="section-header">
           <p class="section-eyebrow">Install &amp; setup</p>
-          <h2 class="section-title">Choose your platform.</h2>
+          <h2 id="install-heading" class="section-title">Choose your platform.</h2>
           <p class="section-lead">
             Native builds for macOS and Windows published directly in GitHub Releases with
             SHA-256 checksums and honest notes about permissions and signing.
@@ -663,11 +663,11 @@
       </div>
     </section>
 
-    <section id="safety" class="section">
+    <section id="safety" class="section" aria-labelledby="safety-heading">
       <div class="container">
         <div class="section-header">
           <p class="section-eyebrow">Built native &amp; safe</p>
-          <h2 class="section-title">Engineered to stay invisible and fail safe.</h2>
+          <h2 id="safety-heading" class="section-title">Engineered to stay invisible and fail safe.</h2>
           <p class="section-lead">
             Keyboard utilities earn trust through restraint: zero external dependencies, strict
             local privacy, and defensive recovery whenever your system state changes.
@@ -776,7 +776,9 @@
                 <strong>Bypass System Protections</strong> (or
                 <strong>Override System Protections</strong>) is required for global Caps Lock
                 remapping, and macOS 27.3 displays a system transparency indicator in the menu bar
-                while NoCaps is active. NoCaps is open source, runs entirely locally, never logs
+                while NoCaps is active. NoCaps is
+                <a href="https://github.com/phucisstupid/nocaps/blob/main/LICENSE" rel="noopener">open source (MIT)</a>,
+                runs entirely locally, never logs
                 keystrokes, and makes no network requests. Permissions granted before upgrading to
                 macOS 27.3 stay active automatically.
               </p>
@@ -895,6 +897,7 @@
           <li><a href="https://github.com/phucisstupid/nocaps/releases/latest" rel="noopener">Releases</a></li>
           <li><a href="https://github.com/phucisstupid/nocaps/actions/workflows/release.yml" rel="noopener">Build CI</a></li>
           <li><a href="https://github.com/phucisstupid/homebrew-tap" rel="noopener">Homebrew Tap</a></li>
+          <li><a href="https://github.com/phucisstupid/nocaps/blob/main/LICENSE" rel="noopener">MIT License</a></li>
         </ul>
       </nav>
     </div>

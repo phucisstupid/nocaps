@@ -29,15 +29,15 @@
   --text-secondary-light: #3d4049;
   --text-muted-light: #555863;
 
-  /* Smoked Amber brand accent (light: rich burnished amber, > 6:1 contrast) */
-  --accent-light: #984900;
-  --accent-hover-light: #7c3b00;
+  /* Smoked Amber brand accent (light: rich burnished amber, > 6.9:1 on white, > 4.7:1 on soft well) */
+  --accent-light: #904400;
+  --accent-hover-light: #743600;
   --accent-ink-light: #ffffff;
-  --accent-soft-light: rgba(152, 73, 0, 0.11);
+  --accent-soft-light: rgba(144, 68, 0, 0.11);
 
-  /* State hues aligned to v2.1 icon: Escape = warm amber, Control = cool steel, Chord = mint */
-  --state-escape-light: #984900;
-  --state-escape-soft-light: rgba(152, 73, 0, 0.12);
+  /* State hues aligned to Sources/Icon.swift: Escape = warm amber, Control = cool steel, Chord = mint */
+  --state-escape-light: #904400;
+  --state-escape-soft-light: rgba(144, 68, 0, 0.12);
   --state-control-light: #1a549e;
   --state-control-soft-light: rgba(26, 84, 158, 0.12);
   --state-chord-light: #0a6b47;
@@ -46,7 +46,7 @@
   --refract-amber-light: rgba(255, 158, 61, 0.13);
   --refract-steel-light: rgba(120, 154, 210, 0.12);
 
-  --focus-ring-light: #984900;
+  --focus-ring-light: #904400;
   --plate-bg-light: #dfddd8;
   --plate-border-light: #bfbcae;
   --plate-shadow-light: inset 0 2px 6px rgba(18, 19, 24, 0.14);
@@ -77,7 +77,7 @@
   --accent-ink-dark: #150b02;
   --accent-soft-dark: rgba(255, 173, 79, 0.14);
 
-  /* State hues aligned to v2.1 icon */
+  /* State hues aligned to Sources/Icon.swift */
   --state-escape-dark: #ffb55c;
   --state-escape-soft-dark: rgba(255, 181, 92, 0.16);
   --state-control-dark: #a6c9ff;
@@ -98,7 +98,7 @@
   --scrollbar-track-dark: #14151b;
   --scrollbar-thumb-dark: #6f7385;
 
-  /* --- Signature Smoked Amber Liquid Glass Keycap Tokens (Sources/Icon.swift v2.1) --- */
+  /* --- Signature Smoked Amber Liquid Glass Keycap Tokens (Sources/Icon.swift) --- */
   --key-body-top: #35353b;
   --key-body-mid: #1a1b1f;
   --key-body-bot: #0c0d0f;
@@ -388,6 +388,7 @@ kbd {
   white-space: nowrap !important;
 }
 
+.skip-link:focus,
 .skip-link:focus-visible {
   position: fixed;
   inset-block-start: 0.75rem;
@@ -993,7 +994,7 @@ kbd {
   align-items: stretch;
 }
 
-/* Sculpted Smoked Amber Liquid Glass Keycap — modeled directly after v2.1 Sources/Icon.swift */
+/* Sculpted Smoked Amber Liquid Glass Keycap — modeled directly after Sources/Icon.swift */
 .keycap {
   position: relative;
   display: flex;
@@ -1424,10 +1425,6 @@ kbd {
   color: var(--state-chord);
 }
 
-.sim-log-sep {
-  display: none;
-}
-
 .sim-log-detail {
   margin-inline-start: auto;
   color: var(--text-muted);
@@ -1762,12 +1759,15 @@ kbd {
 }
 
 .os-panels {
-  display: grid;
+  display: block;
 }
 
 .os-panel {
-  grid-area: 1 / 1;
   min-width: 0;
+}
+
+.os-panel[hidden="until-found"] {
+  pointer-events: none;
 }
 
 .os-panel[hidden]:not([hidden="until-found"]) {
@@ -1808,6 +1808,10 @@ kbd {
   margin: 0;
   color: var(--text-secondary);
   font-size: 0.95rem;
+}
+
+.install-col .command-code {
+  font-size: 0.8125rem;
 }
 
 .install-block {
@@ -2122,16 +2126,18 @@ kbd {
    Responsive Breakpoints & Touch Adaptation
    ========================================================================== */
 
+@media (max-width: 1080px) {
+  .install-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 @media (max-width: 1040px) {
   .hero-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 
   .mechanics-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .install-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }

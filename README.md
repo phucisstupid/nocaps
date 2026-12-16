@@ -1,6 +1,6 @@
 # NoCaps
 
-A highly optimized, dependency-free native app that makes Caps Lock **tap for Escape, hold for Control** on macOS 13+ (Apple silicon & Intel) and Windows 10/11 (x64).
+A highly optimized, dependency-free native app that makes Caps Lock **tap for Escape, hold for Control** on macOS 13+ (Apple silicon & Intel) and Windows 10/11 (x64). Interactive playground and setup guide: [phucisstupid.github.io/nocaps](https://phucisstupid.github.io/nocaps/).
 
 https://github.com/user-attachments/assets/44eed200-64a3-4cf2-9ce1-3c5b7e4020dc
 
@@ -38,4 +38,4 @@ bash scripts/lint.sh && bash scripts/build.sh
 powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1
 ```
 
-See [AGENTS.md](AGENTS.md) for contributor and release guidelines.
+See [AGENTS.md](AGENTS.md) for contributor and release guidelines. Released under the [MIT License](LICENSE).

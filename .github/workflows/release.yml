@@ -81,8 +81,7 @@ jobs:
             if [[ -f "$NOCAPS_SIGNING_DIR/signing.keychain-db" ]]; then
               security delete-keychain "$NOCAPS_SIGNING_DIR/signing.keychain-db" || nocaps_cleanup_status=$?
             fi
-            rm -f "$NOCAPS_SIGNING_DIR/identity.p12"
-            if [[ "$nocaps_cleanup_status" == 0 ]]; then rm -rf "$NOCAPS_SIGNING_DIR"; fi
+            rm -rf "$NOCAPS_SIGNING_DIR" || nocaps_cleanup_status=$?
             exit "$nocaps_cleanup_status"
           fi
       - uses: actions/upload-artifact@v7
@@ -147,6 +146,11 @@ jobs:
             fi
           done
           sha256sum --strict --check NoCaps.zip.sha256 NoCaps-Windows-x64.zip.sha256 NoCaps.exe.sha256
+          win_entries="$(unzip -Z1 NoCaps-Windows-x64.zip)"
+          if [[ "$win_entries" != "NoCaps.exe" ]]; then
+            echo 'NoCaps-Windows-x64.zip must contain only NoCaps.exe.' >&2
+            exit 1
+          fi
           zip_exe_hash="$(unzip -p NoCaps-Windows-x64.zip NoCaps.exe | sha256sum | awk '{print $1}')"
           raw_exe_hash="$(awk '{print $1}' NoCaps.exe.sha256)"
           if [[ "$zip_exe_hash" != "$raw_exe_hash" ]]; then
@@ -156,9 +160,15 @@ jobs:
           zip_entries="$(unzip -Z1 NoCaps.zip)"
           grep -Fxq 'NoCaps.app/Contents/MacOS/NoCaps' <<< "$zip_entries"
           grep -Fxq 'NoCaps.app/Contents/Info.plist' <<< "$zip_entries"
+          grep -Fxq 'NoCaps.app/Contents/Resources/NoCaps.icns' <<< "$zip_entries"
+          grep -Fxq 'NoCaps.app/Contents/_CodeSignature/CodeResources' <<< "$zip_entries"
           unzip -p NoCaps.zip NoCaps.app/Contents/Info.plist | python3 -c '
           import os, plistlib, sys
           plist = plistlib.loads(sys.stdin.buffer.read())
+          expected_id = "app.nocaps.NoCaps"
+          actual_id = plist.get("CFBundleIdentifier")
+          if actual_id != expected_id:
+              sys.exit(f"NoCaps.zip Info.plist CFBundleIdentifier {actual_id!r} != {expected_id!r}")
           expected = os.environ["RELEASE_TAG"].removeprefix("v")
           actual = plist.get("CFBundleShortVersionString")
           if actual != expected:
