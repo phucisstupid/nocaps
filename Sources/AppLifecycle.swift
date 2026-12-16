@@ -330,10 +330,17 @@ final class AppLifecycle {
     }
 
     func handleApplicationActivated() {
-        guard
-            host.sessionIsActive, !cleanupPending, enabled, trusted, !screenInactive,
-            host.isRemapperRunning || secureInput
-        else {
+        guard host.sessionIsActive, !cleanupPending, enabled, trusted, !screenAsleep else {
+            return
+        }
+        if screenLocked {
+            screenLocked = host.isScreenLocked()
+            if !screenLocked {
+                refresh(checkPermission: true)
+            }
+            return
+        }
+        guard host.isRemapperRunning || secureInput else {
             return
         }
         let nextSecureInput = host.isSecureInputEnabled()
@@ -370,6 +377,9 @@ final class AppLifecycle {
 
     func handleScreenSleepChanged(sleeping: Bool) {
         screenAsleep = sleeping
+        if !sleeping, screenLocked {
+            screenLocked = host.isScreenLocked()
+        }
         refresh(checkPermission: !sleeping)
     }
 

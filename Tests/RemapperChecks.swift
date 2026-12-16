@@ -66,6 +66,7 @@ func runKeyRemapperChecks() throws {
     try withTestDirectory("session", checkInactiveSessionCleanup)
     try withTestDirectory("dispatch", checkEventDispatch)
     try withTestDirectory("held-mouse", checkHeldMouseTap)
+    try withTestDirectory("zero-sync-ipc", checkZeroSyncTapIPCInCallbacks)
     try withTestDirectory("idle", checkIdleAndTapDisabled)
     try withTestDirectory("idle-mouse", checkIdleMouseTapAndThrottledVerify)
     try withTestDirectory("disconnect-verify", checkDisconnectedKeyboardVerify)
@@ -431,21 +432,37 @@ private func checkHeldMouseTap(in directory: URL) throws {
         remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_ANSI_A, type: .keyDown, at: 1.02)) != nil)
     check(!remapper.isIdle && heldTapStates.isEmpty)
 
-    // Pressing F20 enables heldMouseTap; overlapping F20 press keeps it enabled until the final release.
+    // Fast Caps Lock -> Escape tap released before runloop drains triggers ZERO heldMouseTap IPCs.
+    check(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 1.5)) == nil)
+    check(heldTapStates.isEmpty)
+    check(remapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 1.52)) == nil)
+    check(heldTapStates.isEmpty && !remapper.isKeyPressed && actions == [.escape, .escape])
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    check(heldTapStates.isEmpty)
+    actions.removeAll()
+    delivered.removeAll()
+
+    // Pressing F20 enables heldMouseTap off-callback; overlapping F20 press keeps it enabled until final release.
     check(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 2.0)) == nil)
+    check(heldTapStates.isEmpty)
+    waitOnMainRunLoop { heldTapStates == [true] }
     check(heldTapStates == [true])
     check(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 2.01)) == nil)
     check(heldTapStates == [true])
     check(remapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 2.02)) == nil)
     check(heldTapStates == [true] && remapper.isKeyPressed)
     check(remapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 2.03)) == nil)
-    check(heldTapStates == [true, false] && !remapper.isKeyPressed && actions == [.escape, .escape])
+    check(heldTapStates == [true] && !remapper.isKeyPressed && actions == [.escape, .escape])
+    waitOnMainRunLoop { heldTapStates == [true, false] }
+    check(heldTapStates == [true, false])
 
     // Rollover mouse drag/up while pending do not promote or add Control flags; Caps release still emits Escape.
     actions.removeAll()
     delivered.removeAll()
     heldTapStates.removeAll()
     check(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 3.0)) == nil)
+    waitOnMainRunLoop { heldTapStates == [true] }
+    check(heldTapStates == [true])
     for (type, button): (CGEventType, CGMouseButton) in [
         (.leftMouseDragged, .left), (.leftMouseUp, .left),
         (.rightMouseDragged, .right), (.rightMouseUp, .right),
@@ -456,7 +473,9 @@ private func checkHeldMouseTap(in directory: URL) throws {
         check(actions.isEmpty && ev.flags == [])
     }
     check(remapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 3.05)) == nil)
-    check(actions == [.escape, .escape] && heldTapStates == [true, false])
+    check(actions == [.escape, .escape] && heldTapStates == [true])
+    waitOnMainRunLoop { heldTapStates == [true, false] }
+    check(heldTapStates == [true, false])
 
     // Left/Right/Other mouseDown while pending promote immediately, OR Control onto down/drag/up, and release cleanly.
     let mouseChords: [(CGEventType, CGEventType, CGEventType, CGMouseButton)] = [
@@ -470,6 +489,8 @@ private func checkHeldMouseTap(in directory: URL) throws {
         heldTapStates.removeAll()
         let t = 4.0 + Double(index)
         check(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: t)) == nil)
+        waitOnMainRunLoop { heldTapStates == [true] }
+        check(heldTapStates == [true])
         let downLoc = CGPoint(x: 120 + index, y: 240 + index)
         let downEv = mouseEvent(chord.0, button: chord.3, at: downLoc, flags: [.maskShift, .maskNumericPad])
         check(remapper.handleHeldMouse(proxy: nil, type: chord.0, event: downEv)?.takeUnretainedValue() === downEv)
@@ -487,7 +508,9 @@ private func checkHeldMouseTap(in directory: URL) throws {
         check(upEv.flags == expectedControlFlags && actions == [.controlDown])
         check(
             remapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: t + 0.05)) == nil)
-        check(actions == [.controlDown, .controlUp] && heldTapStates == [true, false])
+        check(actions == [.controlDown, .controlUp] && heldTapStates == [true])
+        waitOnMainRunLoop { heldTapStates == [true, false] }
+        check(heldTapStates == [true, false])
     }
 
     // ScrollWheel while pending promotes immediately and ORs Control onto scroll events.
@@ -495,6 +518,8 @@ private func checkHeldMouseTap(in directory: URL) throws {
     delivered.removeAll()
     heldTapStates.removeAll()
     check(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 8.0)) == nil)
+    waitOnMainRunLoop { heldTapStates == [true] }
+    check(heldTapStates == [true])
     let scroll1 = scrollEvent(flags: .maskAlternate, at: CGPoint(x: 90, y: 110))
     check(remapper.handleHeldMouse(proxy: nil, type: .scrollWheel, event: scroll1)?.takeUnretainedValue() === scroll1)
     check(
@@ -507,7 +532,9 @@ private func checkHeldMouseTap(in directory: URL) throws {
     check(remapper.handleHeldMouse(proxy: nil, type: .scrollWheel, event: scroll2)?.takeUnretainedValue() === scroll2)
     check(scroll2.flags == expectedControlFlags && actions == [.controlDown])
     check(remapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 8.05)) == nil)
-    check(actions == [.controlDown, .controlUp] && heldTapStates == [true, false])
+    check(actions == [.controlDown, .controlUp] && heldTapStates == [true])
+    waitOnMainRunLoop { heldTapStates == [true, false] }
+    check(heldTapStates == [true, false])
 
     // heldMouseTap timeout rearms off-callback while held without suspending keyboard remapping; userInput ignored.
     actions.removeAll()
@@ -515,6 +542,7 @@ private func checkHeldMouseTap(in directory: URL) throws {
     heldTapStates.removeAll()
     suspends = 0
     check(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 9.0)) == nil)
+    waitOnMainRunLoop { heldTapStates == [true] }
     check(heldTapStates == [true])
     let timeoutEv = mouseEvent(.leftMouseDown)
     check(
@@ -534,8 +562,43 @@ private func checkHeldMouseTap(in directory: URL) throws {
         remapper.handleHeldMouse(proxy: nil, type: .tapDisabledByTimeout, event: timeoutEv)?.takeUnretainedValue()
             === timeoutEv)
     check(remapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 9.05)) == nil)
+    check(heldTapStates.isEmpty)
+    waitOnMainRunLoop { heldTapStates == [false] }
     RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
     check(heldTapStates == [false] && suspends == 0)
+
+    // Hold -> release -> immediate re-press before async disable drains cancels disable cleanly;
+    // if timed out before release, immediate re-press still re-enables off-callback.
+    heldTapStates.removeAll()
+    check(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 9.2)) == nil)
+    waitOnMainRunLoop { heldTapStates == [true] }
+    check(remapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 9.21)) == nil)
+    check(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 9.22)) == nil)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    check(heldTapStates == [true] && remapper.isKeyPressed)
+    // Now simulate timeout -> release -> immediate re-press before drain: must re-enable once off-callback.
+    check(
+        remapper.handleHeldMouse(proxy: nil, type: .tapDisabledByTimeout, event: timeoutEv)?.takeUnretainedValue()
+            === timeoutEv)
+    check(remapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 9.23)) == nil)
+    check(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 9.24)) == nil)
+    waitOnMainRunLoop { heldTapStates == [true, true] }
+    check(heldTapStates == [true, true] && remapper.isKeyPressed)
+    check(remapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 9.25)) == nil)
+    waitOnMainRunLoop { heldTapStates == [true, true, false] }
+    check(heldTapStates == [true, true, false])
+
+    // enterIdle() right after Caps release (before async disable runs) disables synchronously and suppresses duplicate.
+    heldTapStates.removeAll()
+    check(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 9.5)) == nil)
+    waitOnMainRunLoop { heldTapStates == [true] }
+    check(remapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 9.51)) == nil)
+    check(heldTapStates == [true])
+    check(remapper.enterIdle() && remapper.isIdle && heldTapStates == [true, false])
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    check(heldTapStates == [true, false])
+    _ = remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_ANSI_A, type: .keyDown, at: 9.52))
+    check(!remapper.isIdle)
 
     // Secure Input arriving inside handleHeldMouse releases Control, suspends cleanly, and disables heldMouseTap async.
     actions.removeAll()
@@ -543,6 +606,7 @@ private func checkHeldMouseTap(in directory: URL) throws {
     heldTapStates.removeAll()
     suspends = 0
     check(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 10.0)) == nil)
+    waitOnMainRunLoop { heldTapStates == [true] }
     let promoteClick = mouseEvent(.leftMouseDown)
     _ = remapper.handleHeldMouse(proxy: nil, type: .leftMouseDown, event: promoteClick)
     check(actions == [.controlDown] && heldTapStates == [true])
@@ -551,7 +615,9 @@ private func checkHeldMouseTap(in directory: URL) throws {
     check(
         remapper.handleHeldMouse(proxy: nil, type: .leftMouseDragged, event: secureClick)?.takeUnretainedValue()
             === secureClick)
-    check(secureClick.flags == [] && actions == [.controlDown, .controlUp] && !remapper.isKeyPressed)
+    check(
+        secureClick.flags == [] && actions == [.controlDown, .controlUp] && !remapper.isKeyPressed
+            && heldTapStates == [true])
     waitOnMainRunLoop { suspends == 1 && heldTapStates == [true, false] }
     check(suspends == 1 && heldTapStates == [true, false])
     secureInput = false
@@ -576,6 +642,7 @@ private func checkHeldMouseTap(in directory: URL) throws {
     try stopRemapper.updateSession(isActive: true)
     check(
         stopRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 11.0)) == nil)
+    waitOnMainRunLoop { heldTapStates == [true] }
     _ = stopRemapper.handleHeldMouse(proxy: nil, type: .leftMouseDown, event: mouseEvent(.leftMouseDown))
     check(heldTapStates == [true] && actions == [.controlDown])
     failRestore = true
@@ -586,6 +653,238 @@ private func checkHeldMouseTap(in directory: URL) throws {
     check(disabledBeforeRestore && heldTapStates == [true, false] && actions == [.controlDown, .controlUp])
     failRestore = false
     try stopRemapper.stop()
+}
+
+private func checkZeroSyncTapIPCInCallbacks(in directory: URL) throws {
+    let expectedControlFlags: CGEventFlags = [.maskControl, CGEventFlags(rawValue: 1)]
+    let src = KeyboardMapping.sourceKey
+    let dst = KeyboardMapping.destinationKey
+    let caps: KeyboardMapping.Entry = [src: KeyboardMapping.capsUsage, dst: 0x7_0000_0004]
+    var current = [caps]
+    let kbd = KeyboardMapping.Keyboard(
+        id: "zero-ipc",
+        readProperty: { current as CFArray },
+        writeMappings: { current = $0 })
+    let mapping = KeyboardMapping(journalURL: directory.appendingPathComponent("zero-ipc.plist"), keyboards: { [kbd] })
+
+    let controller = FakeTapController()
+    var inCallbackDepth = 0
+    var syncCallsInCallback: [String] = []
+    var totalCreateCalls = 0
+    var totalSetEnabledCalls = 0
+    var totalIsEnabledCalls = 0
+    let baseDriver = controller.makeDriver()
+    let instrumentedDriver = KeyRemapper.TapDriver(
+        create: { kind in
+            totalCreateCalls += 1
+            if inCallbackDepth > 0 { syncCallsInCallback.append("create(\(kind))") }
+            return baseDriver.create(kind)
+        },
+        isValid: { port in
+            if inCallbackDepth > 0 { syncCallsInCallback.append("isValid") }
+            return baseDriver.isValid(port)
+        },
+        setEnabled: { port, enabled in
+            totalSetEnabledCalls += 1
+            if inCallbackDepth > 0 { syncCallsInCallback.append("setEnabled(\(enabled))") }
+            baseDriver.setEnabled(port, enabled)
+        },
+        isEnabled: { port in
+            totalIsEnabledCalls += 1
+            if inCallbackDepth > 0 { syncCallsInCallback.append("isEnabled") }
+            return baseDriver.isEnabled(port)
+        },
+        invalidate: { port in
+            if inCallbackDepth > 0 { syncCallsInCallback.append("invalidate") }
+            baseDriver.invalidate(port)
+        }
+    )
+
+    var actions: [KeyAction] = []
+    var delivered: [CGEvent] = []
+    var secureInput = false
+    var suspends = 0
+    let remapper = KeyRemapper(
+        mapping: mapping,
+        eventCollector: {
+            actions.append($0)
+            delivered.append($1)
+        },
+        secureInputEnabled: { secureInput },
+        physicalFlags: { [] },
+        tapDriver: instrumentedDriver)
+    remapper.onInputSuspended = { _ in suspends += 1 }
+    try remapper.updateSession(isActive: true)
+
+    @discardableResult
+    func callHandle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+        inCallbackDepth += 1
+        defer { inCallbackDepth -= 1 }
+        return remapper.handle(proxy: nil, type: type, event: event)
+    }
+
+    @discardableResult
+    func callHeldMouse(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+        inCallbackDepth += 1
+        defer { inCallbackDepth -= 1 }
+        return remapper.handleHeldMouse(proxy: nil, type: type, event: event)
+    }
+
+    @discardableResult
+    func callIdleMouse(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+        inCallbackDepth += 1
+        defer { inCallbackDepth -= 1 }
+        return remapper.handleIdleMouse(type: type, event: event)
+    }
+
+    // 1. start() pre-creates heldMouseTap OFF-callback and leaves it disabled.
+    let count = try remapper.start()
+    check(count == 1 && remapper.isRunning && controller.ports(for: .heldMouse).count == 1)
+    let precreatedHeldTap = controller.ports(for: .heldMouse)[0]
+    check(CFMachPortIsValid(precreatedHeldTap) && !controller.isEnabled(precreatedHeldTap))
+    check(syncCallsInCallback.isEmpty)
+
+    // 2. Fast Caps Lock -> Escape tap released before runloop drain performs ZERO total Mach IPCs.
+    let createsBeforeFastTap = totalCreateCalls
+    let setEnabledBeforeFastTap = totalSetEnabledCalls
+    let isEnabledBeforeFastTap = totalIsEnabledCalls
+    check(callHandle(.keyDown, keyboardEvent(kVK_F20, type: .keyDown, at: 1.0)) == nil)
+    check(callHandle(.keyUp, keyboardEvent(kVK_F20, type: .keyUp, at: 1.02)) == nil)
+    check(actions == [.escape, .escape] && syncCallsInCallback.isEmpty)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    check(
+        !controller.isEnabled(precreatedHeldTap)
+            && totalCreateCalls == createsBeforeFastTap
+            && totalSetEnabledCalls == setEnabledBeforeFastTap
+            && totalIsEnabledCalls == isEnabledBeforeFastTap
+            && syncCallsInCallback.isEmpty)
+
+    // 3. Caps Lock press -> runloop drain enables pre-created heldMouseTap off-callback for Control+Click/Drag/Scroll.
+    actions.removeAll()
+    delivered.removeAll()
+    check(callHandle(.keyDown, keyboardEvent(kVK_F20, type: .keyDown, at: 2.0)) == nil)
+    check(!controller.isEnabled(precreatedHeldTap) && syncCallsInCallback.isEmpty)
+    waitOnMainRunLoop { controller.isEnabled(precreatedHeldTap) }
+    check(
+        controller.ports(for: .heldMouse).count == 1 && controller.isEnabled(precreatedHeldTap)
+            && syncCallsInCallback.isEmpty)
+    let clickDown = mouseEvent(.leftMouseDown)
+    check(callHeldMouse(.leftMouseDown, clickDown)?.takeUnretainedValue() === clickDown)
+    let clickDrag = mouseEvent(.leftMouseDragged)
+    check(callHeldMouse(.leftMouseDragged, clickDrag)?.takeUnretainedValue() === clickDrag)
+    let scroll = scrollEvent()
+    check(callHeldMouse(.scrollWheel, scroll)?.takeUnretainedValue() === scroll)
+    check(
+        actions == [.controlDown]
+            && clickDown.flags == expectedControlFlags
+            && clickDrag.flags == expectedControlFlags
+            && scroll.flags == expectedControlFlags
+            && syncCallsInCallback.isEmpty)
+
+    // Preserved active hold across start() (e.g. topologyChanged == false refresh) keeps heldMouseTap enabled.
+    let preservedStart = try remapper.start()
+    check(preservedStart == 1 && controller.isEnabled(precreatedHeldTap))
+
+    // 4. Caps Lock release does ZERO sync IPC inside handle(); runloop drain disables heldMouseTap off-callback.
+    check(callHandle(.keyUp, keyboardEvent(kVK_F20, type: .keyUp, at: 2.1)) == nil)
+    check(
+        controller.isEnabled(precreatedHeldTap) && actions == [.controlDown, .controlUp]
+            && syncCallsInCallback.isEmpty)
+    waitOnMainRunLoop { !controller.isEnabled(precreatedHeldTap) }
+    check(!controller.isEnabled(precreatedHeldTap) && syncCallsInCallback.isEmpty)
+
+    // 5. Invalidated heldMouseTap recreates cleanly off-callback on next Caps press (zero sync IPC in handle()).
+    CFMachPortInvalidate(precreatedHeldTap)
+    check(callHandle(.keyDown, keyboardEvent(kVK_F20, type: .keyDown, at: 3.0)) == nil)
+    check(controller.ports(for: .heldMouse).count == 1 && syncCallsInCallback.isEmpty)
+    waitOnMainRunLoop { controller.ports(for: .heldMouse).count == 2 }
+    let recreatedHeldTap = controller.ports(for: .heldMouse)[1]
+    check(CFMachPortIsValid(recreatedHeldTap) && controller.isEnabled(recreatedHeldTap) && syncCallsInCallback.isEmpty)
+
+    // 6. .tapDisabledByTimeout on eventTap while Caps is held (and heldMouseTap enabled): zero sync IPC, disables async.
+    actions.removeAll()
+    suspends = 0
+    _ = callHandle(.keyDown, keyboardEvent(kVK_ANSI_C, type: .keyDown, at: 3.01))
+    check(actions == [.controlDown] && syncCallsInCallback.isEmpty)
+    let timeoutKeyEv = keyboardEvent(kVK_F20, type: .keyDown, at: 3.02)
+    check(callHandle(.tapDisabledByTimeout, timeoutKeyEv)?.takeUnretainedValue() === timeoutKeyEv)
+    check(
+        actions == [.controlDown, .controlUp] && !remapper.isKeyPressed
+            && controller.isEnabled(recreatedHeldTap) && syncCallsInCallback.isEmpty)
+    waitOnMainRunLoop { suspends == 1 && !controller.isEnabled(recreatedHeldTap) }
+    check(suspends == 1 && !controller.isEnabled(recreatedHeldTap) && syncCallsInCallback.isEmpty)
+
+    // 7. .tapDisabledByTimeout on eventTap while Caps was JUST pressed (before enable block ran): zero total IPC.
+    let restartBeforeEarlyTimeout = try remapper.start()
+    check(restartBeforeEarlyTimeout == 1 && !controller.isEnabled(recreatedHeldTap))
+    suspends = 0
+    let setEnabledBeforeEarlyTimeout = totalSetEnabledCalls
+    check(callHandle(.keyDown, keyboardEvent(kVK_F20, type: .keyDown, at: 4.0)) == nil)
+    check(callHandle(.tapDisabledByTimeout, timeoutKeyEv)?.takeUnretainedValue() === timeoutKeyEv)
+    check(syncCallsInCallback.isEmpty)
+    waitOnMainRunLoop { suspends == 1 }
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    check(
+        suspends == 1 && !controller.isEnabled(recreatedHeldTap)
+            && totalSetEnabledCalls == setEnabledBeforeEarlyTimeout
+            && syncCallsInCallback.isEmpty)
+
+    // 8. Secure Input inside handle() while Caps is held: zero sync IPC, releases Control, disables heldMouseTap async.
+    let restartBeforeSecureKey = try remapper.start()
+    check(restartBeforeSecureKey == 1)
+    actions.removeAll()
+    suspends = 0
+    check(callHandle(.keyDown, keyboardEvent(kVK_F20, type: .keyDown, at: 5.0)) == nil)
+    waitOnMainRunLoop { controller.isEnabled(recreatedHeldTap) }
+    _ = callHandle(.keyDown, keyboardEvent(kVK_ANSI_A, type: .keyDown, at: 5.01))
+    check(actions == [.controlDown] && syncCallsInCallback.isEmpty)
+    secureInput = true
+    let secureKeyEv = keyboardEvent(kVK_ANSI_B, type: .keyDown, at: 5.02)
+    check(callHandle(.keyDown, secureKeyEv)?.takeUnretainedValue() === secureKeyEv)
+    check(
+        actions == [.controlDown, .controlUp] && !remapper.isKeyPressed
+            && controller.isEnabled(recreatedHeldTap) && syncCallsInCallback.isEmpty)
+    waitOnMainRunLoop { suspends == 1 && !controller.isEnabled(recreatedHeldTap) }
+    check(suspends == 1 && !controller.isEnabled(recreatedHeldTap) && syncCallsInCallback.isEmpty)
+    secureInput = false
+
+    // 9. Secure Input inside handleHeldMouse() while Caps is held: zero sync IPC, disables heldMouseTap async.
+    let restartBeforeSecureMouse = try remapper.start()
+    check(restartBeforeSecureMouse == 1)
+    actions.removeAll()
+    suspends = 0
+    check(callHandle(.keyDown, keyboardEvent(kVK_F20, type: .keyDown, at: 6.0)) == nil)
+    waitOnMainRunLoop { controller.isEnabled(recreatedHeldTap) }
+    _ = callHeldMouse(.leftMouseDown, mouseEvent(.leftMouseDown))
+    check(actions == [.controlDown] && syncCallsInCallback.isEmpty)
+    secureInput = true
+    let secureMouseEv = mouseEvent(.leftMouseDragged)
+    check(callHeldMouse(.leftMouseDragged, secureMouseEv)?.takeUnretainedValue() === secureMouseEv)
+    check(
+        actions == [.controlDown, .controlUp] && !remapper.isKeyPressed
+            && controller.isEnabled(recreatedHeldTap) && syncCallsInCallback.isEmpty)
+    waitOnMainRunLoop { suspends == 1 && !controller.isEnabled(recreatedHeldTap) }
+    check(suspends == 1 && !controller.isEnabled(recreatedHeldTap) && syncCallsInCallback.isEmpty)
+    secureInput = false
+
+    // 10. Deep Idle callbacks (handleIdleMouse + handle wake on F20) perform zero sync IPC inside callbacks.
+    let restartBeforeIdle = try remapper.start()
+    check(restartBeforeIdle == 1 && remapper.enterIdle() && remapper.isIdle)
+    let idleTap = controller.ports(for: .idleMouse)[0]
+    let idleClickEv = mouseEvent(.leftMouseDown)
+    check(callIdleMouse(.tapDisabledByTimeout, idleClickEv)?.takeUnretainedValue() === idleClickEv)
+    check(callIdleMouse(.leftMouseDown, idleClickEv)?.takeUnretainedValue() === idleClickEv)
+    check(callHandle(.keyDown, keyboardEvent(kVK_F20, type: .keyDown, at: 7.0)) == nil)
+    check(!remapper.isIdle && syncCallsInCallback.isEmpty)
+    waitOnMainRunLoop { controller.isEnabled(recreatedHeldTap) && !controller.isEnabled(idleTap) }
+    check(controller.isEnabled(recreatedHeldTap) && !controller.isEnabled(idleTap) && syncCallsInCallback.isEmpty)
+
+    // 11. stop() off-callback while Caps is held disables synchronously and invalidates all taps cleanly.
+    let stoppedHeld = try remapper.stop()
+    check(stoppedHeld)
+    check(!controller.isEnabled(recreatedHeldTap) && !CFMachPortIsValid(recreatedHeldTap))
+    check(controller.createdByKind.values.flatMap { $0 }.allSatisfy { !CFMachPortIsValid($0) })
+    check(syncCallsInCallback.isEmpty)
 }
 
 private func checkIdleAndTapDisabled(in directory: URL) throws {
@@ -1219,32 +1518,40 @@ private func checkEventTapValidationAndRecovery(in directory: URL) throws {
     let mouseStartCount = try mouseRemapper.start()
     check(mouseStartCount == 1 && mouseRemapper.isRunning)
 
-    // heldMouseTap: first Caps press creates it; release disables it.
-    check(
-        mouseRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 1)) == nil)
+    // heldMouseTap: start() pre-creates it disabled; Caps press enables it off-callback; release disables off-callback.
     check(mouseController.ports(for: .heldMouse).count == 1)
     let heldTap1 = mouseController.ports(for: .heldMouse)[0]
-    check(CFMachPortIsValid(heldTap1) && mouseController.isEnabled(heldTap1))
+    check(CFMachPortIsValid(heldTap1) && !mouseController.isEnabled(heldTap1))
+    check(
+        mouseRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 1)) == nil)
+    check(!mouseController.isEnabled(heldTap1))
+    waitOnMainRunLoop { mouseController.isEnabled(heldTap1) }
+    check(mouseController.ports(for: .heldMouse).count == 1 && mouseController.isEnabled(heldTap1))
     check(
         mouseRemapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 1.02)) == nil)
+    check(mouseController.isEnabled(heldTap1))
+    waitOnMainRunLoop { !mouseController.isEnabled(heldTap1) }
     check(!mouseController.isEnabled(heldTap1))
 
-    // Invalidated heldMouseTap is torn down and recreated on next Caps press.
+    // Invalidated heldMouseTap is torn down and recreated off-callback on next Caps press.
     CFMachPortInvalidate(heldTap1)
     check(
         mouseRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 2)) == nil)
-    check(mouseController.ports(for: .heldMouse).count == 2)
+    check(mouseController.ports(for: .heldMouse).count == 1)
+    waitOnMainRunLoop { mouseController.ports(for: .heldMouse).count == 2 }
     let heldTap2 = mouseController.ports(for: .heldMouse)[1]
     check(!CFMachPortIsValid(heldTap1) && CFMachPortIsValid(heldTap2) && mouseController.isEnabled(heldTap2))
     check(
         mouseRemapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 2.02)) == nil)
+    waitOnMainRunLoop { !mouseController.isEnabled(heldTap2) }
     check(!mouseController.isEnabled(heldTap2))
 
-    // Reused heldMouseTap that stays disabled after tapEnable is torn down and recreated cleanly.
+    // Reused heldMouseTap that stays disabled after tapEnable is torn down and recreated cleanly off-callback.
     mouseController.refuseEnable(heldTap2)
     check(
         mouseRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 3)) == nil)
-    check(mouseController.ports(for: .heldMouse).count == 3)
+    check(mouseController.ports(for: .heldMouse).count == 2)
+    waitOnMainRunLoop { mouseController.ports(for: .heldMouse).count == 3 }
     let heldTap3 = mouseController.ports(for: .heldMouse)[2]
     check(!CFMachPortIsValid(heldTap2) && CFMachPortIsValid(heldTap3) && mouseController.isEnabled(heldTap3))
 
@@ -1259,6 +1566,7 @@ private func checkEventTapValidationAndRecovery(in directory: URL) throws {
     check(CFMachPortIsValid(heldTap4) && mouseController.isEnabled(heldTap4))
     check(
         mouseRemapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 3.05)) == nil)
+    waitOnMainRunLoop { !mouseController.isEnabled(heldTap4) }
     check(!mouseController.isEnabled(heldTap4))
 
     // Un-reenableable fresh heldMouseTap tears down and remembers attempted so keypresses do not spin tapCreate.
@@ -1266,12 +1574,14 @@ private func checkEventTapValidationAndRecovery(in directory: URL) throws {
     mouseController.refuseEnableNewKinds.insert(.heldMouse)
     check(
         mouseRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 4)) == nil)
+    waitOnMainRunLoop { mouseController.ports(for: .heldMouse).count == 5 }
     check(mouseController.ports(for: .heldMouse).count == 5)
     check(!CFMachPortIsValid(mouseController.ports(for: .heldMouse)[4]))
     check(
         mouseRemapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 4.02)) == nil)
     check(
         mouseRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 5)) == nil)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
     check(mouseController.ports(for: .heldMouse).count == 5)
     check(
         mouseRemapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 5.02)) == nil)
@@ -1365,6 +1675,8 @@ private func checkActiveSessionCapsLockToggle(in directory: URL) throws {
 
     reads = 0
     check(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 1.0)) == nil)
+    check(remapper.isKeyPressed && heldTapStates.isEmpty && physicalFlagsCalls == 0)
+    waitOnMainRunLoop { heldTapStates == [true] }
     check(remapper.isKeyPressed && heldTapStates == [true] && physicalFlagsCalls == 0)
     check(
         remapper.handle(
@@ -1377,8 +1689,10 @@ private func checkActiveSessionCapsLockToggle(in directory: URL) throws {
     check(remapper.isKeyPressed && suspendedErrors.isEmpty && physicalFlagsCalls == 0)
     check(remapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 1.03)) == nil)
     check(
-        !remapper.isKeyPressed && actions == [.escape, .escape] && heldTapStates == [true, false]
+        !remapper.isKeyPressed && actions == [.escape, .escape] && heldTapStates == [true]
             && physicalFlagsCalls == 0 && suspendedErrors.isEmpty)
+    waitOnMainRunLoop { heldTapStates == [true, false] }
+    check(heldTapStates == [true, false])
 
     // Initial F20 keyDown with .maskAlphaShift suspends cleanly, forwards the event, and avoids physicalFlags()/verify reads.
     actions.removeAll()
@@ -1422,13 +1736,15 @@ private func checkActiveSessionCapsLockToggle(in directory: URL) throws {
 
     check(
         heldRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 3.0)) == nil)
+    waitOnMainRunLoop { heldTapStates == [true] }
     _ = heldRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_ANSI_A, type: .keyDown, at: 3.01))
     check(heldRemapper.isKeyPressed && actions == [.controlDown] && heldTapStates == [true])
     let heldCapsOn = keyboardEvent(kVK_F20, type: .keyDown, flags: .maskAlphaShift, at: 3.02)
     check(heldRemapper.handle(proxy: nil, type: .keyDown, event: heldCapsOn)?.takeUnretainedValue() === heldCapsOn)
-    check(!heldRemapper.isKeyPressed && actions == [.controlDown, .controlUp] && heldTapStates == [true, false])
+    check(!heldRemapper.isKeyPressed && actions == [.controlDown, .controlUp] && heldTapStates == [true])
     checkControlEvents(delivered)
-    waitOnMainRunLoop { suspendedErrors.count == 1 }
+    waitOnMainRunLoop { suspendedErrors.count == 1 && heldTapStates == [true, false] }
+    check(heldTapStates == [true, false])
     guard let heldError = suspendedErrors[0] as? NoCapsError else {
         failCheck("Expected NoCapsError when .maskAlphaShift arrives during held Control")
     }
@@ -1458,13 +1774,15 @@ private func checkActiveSessionCapsLockToggle(in directory: URL) throws {
     check(
         pendingRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 4.0))
             == nil)
+    waitOnMainRunLoop { heldTapStates == [true] }
     check(pendingRemapper.isKeyPressed && heldTapStates == [true])
     let pendingCapsOn = keyboardEvent(kVK_F20, type: .keyDown, flags: .maskAlphaShift, at: 4.01)
     check(
         pendingRemapper.handle(proxy: nil, type: .keyDown, event: pendingCapsOn)?.takeUnretainedValue()
             === pendingCapsOn)
-    check(!pendingRemapper.isKeyPressed && actions.isEmpty && heldTapStates == [true, false])
-    waitOnMainRunLoop { suspendedErrors.count == 1 }
+    check(!pendingRemapper.isKeyPressed && actions.isEmpty && heldTapStates == [true])
+    waitOnMainRunLoop { suspendedErrors.count == 1 && heldTapStates == [true, false] }
+    check(heldTapStates == [true, false])
     guard let pendingError = suspendedErrors[0] as? NoCapsError else {
         failCheck("Expected NoCapsError when .maskAlphaShift arrives during pending press")
     }

@@ -39,6 +39,7 @@ private final class MockLifecycleHost: AppLifecycleHost {
     var verifyCount = 0
     var verifyIfNeededCount = 0
     var checkAccessCount = 0
+    var screenLockedCheckCount = 0
     var secureInputCheckCount = 0
     var checkTapCount = 0
     var disableIdleMouseTapCount = 0
@@ -49,7 +50,10 @@ private final class MockLifecycleHost: AppLifecycleHost {
     var callOrder: [String] = []
 
     func isConsoleSession() -> Bool { consoleSession }
-    func isScreenLocked() -> Bool { screenLocked }
+    func isScreenLocked() -> Bool {
+        screenLockedCheckCount += 1
+        return screenLocked
+    }
 
     func isSecureInputEnabled() -> Bool {
         secureInputCheckCount += 1
@@ -672,10 +676,13 @@ private func checkApplicationActivatedAndPausedGuards() {
     let lifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: host)
     check(!lifecycle.launch(preflightedStatus: { .granted }))
 
-    // Active app activation verifies mapping without disturbing activeTrailing.
+    // Active app activation verifies mapping without disturbing activeTrailing or querying isScreenLocked().
     let verifiesBefore = host.verifyCount
+    let lockChecksBeforeActive = host.screenLockedCheckCount
     lifecycle.handleApplicationActivated()
-    check(host.verifyCount == verifiesBefore + 1 && lifecycle.safetyMode == .activeTrailing(step: 0))
+    check(
+        host.verifyCount == verifiesBefore + 1 && host.screenLockedCheckCount == lockChecksBeforeActive
+            && lifecycle.safetyMode == .activeTrailing(step: 0))
 
     // Idle app activation disables idleMouseTap once and starts idleMouseProbe(0); second activation skips disable.
     lifecycle.handleSafetyTimerFired()
@@ -739,14 +746,17 @@ private func checkScreenSleepSessionAndMenu() {
     lifecycle.handleSessionChanged(.didWake)
     check(host.sessionIsActive && lifecycle.screenAsleep && !host.isRemapperRunning)
 
-    // Screen wake resumes remapping and checks permissions.
+    // Screen wake while unlocked resumes remapping and checks permissions without querying isScreenLocked().
     let accessBefore = host.checkAccessCount
+    let lockChecksBeforeWake = host.screenLockedCheckCount
     lifecycle.handleScreenSleepChanged(sleeping: false)
     check(
         !lifecycle.screenAsleep && host.isRemapperRunning && host.checkAccessCount == accessBefore + 1
+            && host.screenLockedCheckCount == lockChecksBeforeWake
             && lifecycle.safetyMode == .activeTrailing(step: 0))
 
     // Lock Screen restores Caps Lock immediately before display sleep and stays paused across display wake & dark wake.
+    host.screenLocked = true
     lifecycle.handleScreenLockChanged(locked: true)
     check(
         lifecycle.screenLocked && lifecycle.isPaused && !host.isRemapperRunning && lifecycle.safetyMode == .off
@@ -754,19 +764,98 @@ private func checkScreenSleepSessionAndMenu() {
             && lifecycle.statusSnapshot.menuTitle == "NoCaps 2.2 — Paused while screen is locked"
             && lifecycle.statusSnapshot.accessibilityDescription == "NoCaps 2.2 — Paused while screen is locked")
     let checksWhileLocked = host.secureInputCheckCount
+    let lockChecksWhileLocked = host.screenLockedCheckCount
     lifecycle.handleApplicationActivated()
-    check(host.secureInputCheckCount == checksWhileLocked && !host.isRemapperRunning)
+    check(
+        host.screenLockedCheckCount == lockChecksWhileLocked + 1 && host.secureInputCheckCount == checksWhileLocked
+            && lifecycle.screenLocked && !host.isRemapperRunning)
     lifecycle.handleScreenSleepChanged(sleeping: true)
+    let lockChecksDuringSleep = host.screenLockedCheckCount
     lifecycle.handleScreenSleepChanged(sleeping: false)
-    check(lifecycle.screenLocked && !lifecycle.screenAsleep && !host.isRemapperRunning)
+    check(
+        host.screenLockedCheckCount == lockChecksDuringSleep + 1 && lifecycle.screenLocked && !lifecycle.screenAsleep
+            && !host.isRemapperRunning)
     lifecycle.handleSessionChanged(.willSleep)
     lifecycle.handleSessionChanged(.didWake)
     check(host.sessionIsActive && lifecycle.screenLocked && !host.isRemapperRunning)
     let accessBeforeUnlock = host.checkAccessCount
+    host.screenLocked = false
     lifecycle.handleScreenLockChanged(locked: false)
     check(
         !lifecycle.screenLocked && host.isRemapperRunning && host.checkAccessCount == accessBeforeUnlock + 1
             && lifecycle.safetyMode == .activeTrailing(step: 0))
+
+    // Dropped or out-of-order com.apple.screenIsUnlocked (e.g. Touch ID / Apple Watch unlock during wake)
+    // self-heals immediately on screensDidWake when live isScreenLocked() is false, and stays paused when true.
+    lifecycle.handleScreenSleepChanged(sleeping: true)
+    lifecycle.handleSessionChanged(.willSleep)
+    host.screenLocked = true
+    lifecycle.handleSessionChanged(.didWake)
+    check(host.sessionIsActive && lifecycle.screenAsleep && lifecycle.screenLocked && !host.isRemapperRunning)
+    let lockChecksBeforeLockedWake = host.screenLockedCheckCount
+    lifecycle.handleScreenSleepChanged(sleeping: false)
+    check(
+        host.screenLockedCheckCount == lockChecksBeforeLockedWake + 1 && !lifecycle.screenAsleep
+            && lifecycle.screenLocked && !host.isRemapperRunning && lifecycle.safetyMode == .off)
+    // Simulate display sleep again, unlock completes (screenIsUnlocked dropped), then screensDidWake fires.
+    lifecycle.handleScreenSleepChanged(sleeping: true)
+    host.screenLocked = false
+    let lockChecksBeforeHealedWake = host.screenLockedCheckCount
+    let accessBeforeHealedWake = host.checkAccessCount
+    lifecycle.handleScreenSleepChanged(sleeping: false)
+    check(
+        host.screenLockedCheckCount == lockChecksBeforeHealedWake + 1 && !lifecycle.screenAsleep
+            && !lifecycle.screenLocked && host.isRemapperRunning && host.checkAccessCount == accessBeforeHealedWake + 1
+            && lifecycle.safetyMode == .activeTrailing(step: 0))
+
+    // Dropped com.apple.screenIsUnlocked while display is awake self-heals on didActivateApplication when unlocked,
+    // stays paused when still locked, and does NOT query isScreenLocked() when unlocked or when other guards block.
+    host.screenLocked = true
+    lifecycle.handleScreenLockChanged(locked: true)
+    check(lifecycle.screenLocked && !lifecycle.screenAsleep && !host.isRemapperRunning)
+    // While still locked, didActivateApplication checks isScreenLocked() once, stays paused, and skips secureInput/verify.
+    let lockChecksLockedActivate = host.screenLockedCheckCount
+    let secureChecksLockedActivate = host.secureInputCheckCount
+    let verifyLockedActivate = host.verifyCount
+    let accessLockedActivate = host.checkAccessCount
+    lifecycle.handleApplicationActivated()
+    check(
+        host.screenLockedCheckCount == lockChecksLockedActivate + 1 && lifecycle.screenLocked
+            && !host.isRemapperRunning && host.secureInputCheckCount == secureChecksLockedActivate
+            && host.verifyCount == verifyLockedActivate && host.checkAccessCount == accessLockedActivate)
+    // Guarded states while screenLocked == true must NOT query isScreenLocked().
+    lifecycle.handleScreenSleepChanged(sleeping: true)
+    let lockChecksWhileAsleep = host.screenLockedCheckCount
+    lifecycle.handleApplicationActivated()
+    check(host.screenLockedCheckCount == lockChecksWhileAsleep && !host.isRemapperRunning)
+    lifecycle.handleScreenSleepChanged(sleeping: false)
+    check(lifecycle.screenLocked && !lifecycle.screenAsleep)
+    // Now unlock completes without com.apple.screenIsUnlocked arriving; didActivateApplication self-heals immediately.
+    host.screenLocked = false
+    let lockChecksBeforeHealActivate = host.screenLockedCheckCount
+    let accessBeforeHealActivate = host.checkAccessCount
+    lifecycle.handleApplicationActivated()
+    check(
+        host.screenLockedCheckCount == lockChecksBeforeHealActivate + 1 && !lifecycle.screenLocked
+            && host.isRemapperRunning && host.checkAccessCount == accessBeforeHealActivate + 1
+            && lifecycle.safetyMode == .activeTrailing(step: 0))
+    // Subsequent normal didActivateApplication while unlocked must NOT query isScreenLocked() (zero overhead).
+    let lockChecksAfterHeal = host.screenLockedCheckCount
+    lifecycle.handleApplicationActivated()
+    check(host.screenLockedCheckCount == lockChecksAfterHeal && host.isRemapperRunning)
+    // When user disabled NoCaps while screenLocked == true, didActivateApplication must NOT query isScreenLocked().
+    host.screenLocked = true
+    lifecycle.handleScreenLockChanged(locked: true)
+    check(!lifecycle.toggleEnabled())
+    check(!lifecycle.enabled && lifecycle.screenLocked)
+    host.screenLocked = false
+    let lockChecksWhileDisabled = host.screenLockedCheckCount
+    lifecycle.handleApplicationActivated()
+    check(host.screenLockedCheckCount == lockChecksWhileDisabled && !host.isRemapperRunning)
+    // Re-enabling and clearing screen lock restores normal active state for subsequent checks.
+    check(!lifecycle.toggleEnabled())
+    lifecycle.handleScreenLockChanged(locked: false)
+    check(lifecycle.enabled && !lifecycle.screenLocked && host.isRemapperRunning)
 
     // didBecomeActive on console preserves screenLocked when activating into a locked session, and resumes when unlocked.
     lifecycle.handleScreenSleepChanged(sleeping: true)
