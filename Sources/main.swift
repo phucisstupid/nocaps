@@ -7,6 +7,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
     private static let reusableTimerInterval: CFTimeInterval = 31_536_000.0
     private static let screenIsLockedNotification = Notification.Name("com.apple.screenIsLocked")
     private static let screenIsUnlockedNotification = Notification.Name("com.apple.screenIsUnlocked")
+    static let reopenNotification = Notification.Name("app.nocaps.NoCaps.reopen")
+    static let terminationSignals: [Int32] = [SIGTERM, SIGINT, SIGHUP]
 
     private let remapper = KeyRemapper()
     private let appTitle = "NoCaps \(appVersion())"
@@ -51,6 +53,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
             var presentErrorModal: ((String) -> Void)?
             var presentQuitRestoreFailureModal: ((String) -> Bool)?
             var loginItemStatus: (() -> SMAppService.Status)?
+            var registerLoginItem: (() throws -> Void)?
+            var unregisterLoginItem: (() throws -> Void)?
+            var openLoginItemsSettings: (() -> Void)?
+            var isAppRunning: (() -> Bool)?
+            var exitProcess: ((Int32) -> Void)?
+            var terminateApplication: (() -> Void)?
             var currentAppleEvent: (() -> NSAppleEventDescriptor?)?
             var onSafetyTimerFired: (() -> Void)?
         }
@@ -62,8 +70,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
 
         var testHooks: TestHooks?
         var testStatusButton: NSStatusBarButton?
+        var testStatusMenu: NSMenu?
         var currentSafetyTimer: CFRunLoopTimer? { timer }
         var appLifecycle: AppLifecycle { lifecycle }
+        var hasPreflightThread: Bool { preflightThread != nil }
+        var installedSignalSourceCount: Int { signalSources.count }
         var testTerminatingBySignal: Bool {
             get { terminatingBySignal }
             set { terminatingBySignal = newValue }
@@ -83,6 +94,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
         func testDispatchSafetyTimer(_ firedTimer: CFRunLoopTimer?) {
             handleSafetyTimerFired(firedTimer)
         }
+
+        func testRegisterReopenObserver(name: Notification.Name = AppDelegate.reopenNotification) {
+            registerReopenObserver(name: name)
+        }
+
+        func testSetPreflightThread(_ thread: pthread_t) {
+            preflightThread = thread
+        }
+
+        func testInstallSignalHandlers() {
+            installSignalHandlers()
+        }
+
+        func testHandleTerminationSignal() {
+            handleTerminationSignal()
+        }
     #endif
 
     private var statusButton: NSStatusBarButton? {
@@ -90,6 +117,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
             if let testStatusButton { return testStatusButton }
         #endif
         return statusItem?.button
+    }
+
+    private var statusMenu: NSMenu? {
+        #if NOCAPS_CHECKS
+            if let testStatusMenu { return testStatusMenu }
+        #endif
+        return statusItem?.menu
     }
 
     override init() {
@@ -109,7 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
 
     fileprivate func installSignalHandlers() {
         guard signalSources.isEmpty else { return }
-        for sig in [SIGTERM, SIGINT] {
+        for sig in Self.terminationSignals {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             source.setEventHandler { [weak self] in
@@ -127,17 +161,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
         signalSources.removeAll()
     }
 
+    private func isApplicationRunning() -> Bool {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.isAppRunning { return override() }
+        #endif
+        return NSApp.isRunning
+    }
+
+    private func exitProcess(_ code: Int32) {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.exitProcess {
+                override(code)
+                return
+            }
+        #endif
+        exit(code)
+    }
+
+    private func terminateApplication() {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.terminateApplication {
+                override()
+                return
+            }
+        #endif
+        NSApp.terminate(nil)
+    }
+
     private func handleTerminationSignal() {
         guard !terminatingBySignal else { return }
         terminatingBySignal = true
         cancelSignalHandlers()
         _ = lifecycle.handleSignalTerminate()
         _ = joinAccessPreflight()
-        if lifecycle.isModalAlertOpen || !NSApp.isRunning {
-            exit(0)
+        if lifecycle.isModalAlertOpen || !isApplicationRunning() {
+            exitProcess(0)
+            return
         }
-        statusItem?.menu?.cancelTrackingWithoutAnimation()
-        NSApp.terminate(nil)
+        statusMenu?.cancelTrackingWithoutAnimation()
+        terminateApplication()
     }
 
     fileprivate func beginAccessPreflight() {
@@ -200,7 +262,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
                 self, selector: #selector(screenLockChanged), name: name, object: nil,
                 suspensionBehavior: .deliverImmediately)
         }
-        observersRegistered = true
+        registerReopenObserver(on: distributedCenter, name: Self.reopenNotification)
 
         remapper.onInputSuspended = { [weak self] error in
             self?.lifecycle.handleInputSuspended(error: error)
@@ -457,16 +519,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
         lifecycle.handleSafetyTimerFired()
     }
 
+    private func registerReopenObserver(
+        on center: DistributedNotificationCenter = .default(),
+        name: Notification.Name = AppDelegate.reopenNotification
+    ) {
+        center.addObserver(
+            self, selector: #selector(reopenRequested), name: name, object: nil,
+            suspensionBehavior: .deliverImmediately)
+        observersRegistered = true
+    }
+
     // MARK: - Menu & AppKit Actions
+
+    private func currentLoginItemStatus() -> SMAppService.Status {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.loginItemStatus { return override() }
+        #endif
+        return SMAppService.mainApp.status
+    }
+
+    private func registerLoginItem() throws {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.registerLoginItem {
+                try override()
+                return
+            }
+        #endif
+        try SMAppService.mainApp.register()
+    }
+
+    private func unregisterLoginItem() throws {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.unregisterLoginItem {
+                try override()
+                return
+            }
+        #endif
+        try SMAppService.mainApp.unregister()
+    }
+
+    private func openLoginItemsSettings() {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.openLoginItemsSettings {
+                override()
+                return
+            }
+        #endif
+        SMAppService.openSystemSettingsLoginItems()
+    }
 
     private func updateLoginItem() {
         guard let launchAtLogin else { return }
-        let status: SMAppService.Status
-        #if NOCAPS_CHECKS
-            status = testHooks?.loginItemStatus?() ?? SMAppService.mainApp.status
-        #else
-            status = SMAppService.mainApp.status
-        #endif
+        let status = currentLoginItemStatus()
         launchAtLogin.state = status == .enabled ? .on : .off
         launchAtLogin.title = status == .requiresApproval ? "Launch at Login — Allow in Settings…" : "Launch at Login"
     }
@@ -553,20 +657,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
         }
     }
 
+    @objc private func reopenRequested(_: Notification) {
+        _ = handleReopen()
+    }
+
     @objc private func toggleLaunchAtLogin() {
         guard !lifecycle.focusExistingModalAlert() else { return }
-        let service = SMAppService.mainApp
         do {
-            switch service.status {
-            case .enabled: try service.unregister()
-            case .requiresApproval: SMAppService.openSystemSettingsLoginItems()
+            switch currentLoginItemStatus() {
+            case .enabled: try unregisterLoginItem()
+            case .requiresApproval: openLoginItemsSettings()
             default:
-                try service.register()
-                if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+                try registerLoginItem()
+                if currentLoginItemStatus() == .requiresApproval { openLoginItemsSettings() }
             }
         } catch {
-            if service.status == .requiresApproval {
-                SMAppService.openSystemSettingsLoginItems()
+            if currentLoginItemStatus() == .requiresApproval {
+                openLoginItemsSettings()
             } else {
                 showError("Could not change Launch at Login. \(AppLifecycle.errorMessage(for: error))")
             }
@@ -693,6 +800,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
     }
 }
 
+func postReopenNotification(name: String = AppDelegate.reopenNotification.rawValue) {
+    guard let center = CFNotificationCenterGetDistributedCenter() else { return }
+    CFNotificationCenterPostNotification(center, CFNotificationName(name as CFString), nil, nil, true)
+}
+
+private func signalExistingInstanceAndExit() -> Never {
+    postReopenNotification()
+    _exit(0)
+}
+
 private func acquireInstanceLock() -> Int32? {
     let length = confstr(_CS_DARWIN_USER_TEMP_DIR, nil, 0)
     guard length > 1 else { return nil }
@@ -702,7 +819,10 @@ private func acquireInstanceLock() -> Int32? {
     return acquireInstanceLock(in: String(cString: buffer))
 }
 
-func acquireInstanceLock(in directory: String, onContention: () -> Void = { _exit(0) }) -> Int32? {
+func acquireInstanceLock(
+    in directory: String,
+    onContention: () -> Void = { signalExistingInstanceAndExit() }
+) -> Int32? {
     let dir = directory.hasSuffix("/") ? directory : "\(directory)/"
     let lockPath = "\(dir)app.nocaps.NoCaps.lock"
     let fd = open(lockPath, O_CREAT | O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0o600)
@@ -739,7 +859,7 @@ private func appVersion() -> String {
             $0.processIdentifier != pid
         })
     {
-        _exit(0)
+        signalExistingInstanceAndExit()
     }
     app.setActivationPolicy(.accessory)
     app.delegate = delegate

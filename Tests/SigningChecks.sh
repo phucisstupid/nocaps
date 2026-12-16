@@ -69,4 +69,187 @@ export CI=true SIGNING_CHECK_CASE=matching
 check_build 73
 [[ -e "$SIGNING_CHECK_DIR/compiler-reached" && ! -e "$SIGNING_CHECK_DIR/security-reached" ]]
 [[ "$output" == *'Using ad hoc signing for this development build'* ]]
-printf 'Signing safeguards: missing/wrong identities, keychain failures, pinned identity, development fallback, and CI isolation passed\n'
+
+# Verify Hardened Runtime signing flags, PIE check, and dylib allowlist auditing in an isolated repo copy.
+HARDENING_REPO="$SIGNING_CHECK_DIR/repo"
+HARDENING_BIN="$SIGNING_CHECK_DIR/hardening-bin"
+HARDENING_TMP="$SIGNING_CHECK_DIR/tmp"
+mkdir -p "$HARDENING_REPO/scripts" "$HARDENING_REPO/Sources" "$HARDENING_REPO/Tests" "$HARDENING_BIN" "$HARDENING_TMP"
+cp scripts/build.sh "$HARDENING_REPO/scripts/build.sh"
+cp Info.plist "$HARDENING_REPO/Info.plist"
+cp -R signing "$HARDENING_REPO/signing"
+touch "$HARDENING_REPO/Sources/Icon.swift" "$HARDENING_REPO/Tests/main.swift" "$HARDENING_REPO/scripts/render-icons.swift"
+
+cat > "$HARDENING_BIN/xcrun" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+tool="$1"
+shift
+case "$tool" in
+    swiftc)
+        out=""
+        while (($# > 0)); do
+            if [[ "$1" == "-o" ]]; then
+                out="$2"
+                shift 2
+            else
+                shift
+            fi
+        done
+        printf '#!/bin/sh\nexit 0\n' > "$out"
+        chmod +x "$out"
+        ;;
+    lipo)
+        out=""
+        while (($# > 0)); do
+            if [[ "$1" == "-output" ]]; then
+                out="$2"
+                shift 2
+            else
+                shift
+            fi
+        done
+        if [[ -n "$out" ]]; then
+            printf 'stub-macho\n' > "$out"
+        fi
+        ;;
+    otool)
+        mode="$1"
+        shift
+        arch=""
+        target=""
+        while (($# > 0)); do
+            if [[ "$1" == "-arch" ]]; then
+                arch="$2"
+                shift 2
+            else
+                target="$1"
+                shift
+            fi
+        done
+        if [[ "$mode" == "-hv" ]]; then
+            printf '%s:\nMach header\n' "$target"
+            if [[ "$HARDENING_CASE" == "missing-pie" && "$arch" == "x86_64" ]]; then
+                printf 'MH_MAGIC_64 X86_64 ALL 0x00 EXECUTE 32 4032 NOUNDEFS DYLDLINK TWOLEVEL\n'
+            else
+                printf 'MH_MAGIC_64 %s ALL 0x00 EXECUTE 32 4032 NOUNDEFS DYLDLINK TWOLEVEL PIE\n' "$arch"
+            fi
+        elif [[ "$mode" == "-L" ]]; then
+            printf '%s:\n' "$target"
+            if [[ "$HARDENING_CASE" == "empty-libs" ]]; then
+                exit 0
+            fi
+            printf '\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\n'
+            printf '\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 1.0.0)\n'
+            printf '\t/usr/lib/swift/libswiftCore.dylib (compatibility version 0.0.0, current version 0.0.0)\n'
+            if [[ "$HARDENING_CASE" == "bad-network-lib" && "$arch" == "x86_64" ]]; then
+                printf '\t/System/Library/Frameworks/CFNetwork.framework/Versions/A/CFNetwork (compatibility version 1.0.0, current version 1.0.0)\n'
+            elif [[ "$HARDENING_CASE" == "bad-thirdparty-lib" ]]; then
+                printf '\t@rpath/libInjected.dylib (compatibility version 1.0.0, current version 1.0.0)\n'
+            fi
+        fi
+        ;;
+    *)
+        printf 'Unexpected xcrun tool: %s\n' "$tool" >&2
+        exit 99
+        ;;
+esac
+EOF
+
+cat > "$HARDENING_BIN/iconutil" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+out=""
+while (($# > 0)); do
+    if [[ "$1" == "-o" ]]; then
+        out="$2"
+        shift 2
+    else
+        shift
+    fi
+done
+printf 'icns\n' > "$out"
+EOF
+
+cat > "$HARDENING_BIN/codesign" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+case "$1" in
+    --force)
+        printf '%s\n' "$*" > "$SIGNING_CHECK_DIR/codesign-args"
+        ;;
+    --verify)
+        printf '%s\n' "${!#}" >> "$SIGNING_CHECK_DIR/verified-bundles"
+        ;;
+    -dv)
+        if [[ "$HARDENING_CASE" == "bad-id" ]]; then
+            printf 'Identifier=com.example.Wrong\n' >&2
+        else
+            printf 'Identifier=app.nocaps.NoCaps\n' >&2
+        fi
+        case "$HARDENING_CASE" in
+            missing-runtime)
+                printf 'CodeDirectory v=20400 size=586 flags=0x0(none) hashes=12+3 location=embedded\n' >&2
+                ;;
+            adhoc-runtime)
+                printf 'CodeDirectory v=20500 size=594 flags=0x10002(adhoc,runtime) hashes=12+3 location=embedded\n' >&2
+                ;;
+            *)
+                printf 'CodeDirectory v=20500 size=594 flags=0x10000(runtime) hashes=12+3 location=embedded\n' >&2
+                ;;
+        esac
+        ;;
+    *)
+        printf 'Unexpected codesign invocation: %s\n' "$*" >&2
+        exit 98
+        ;;
+esac
+EOF
+chmod +x "$HARDENING_BIN/xcrun" "$HARDENING_BIN/iconutil" "$HARDENING_BIN/codesign"
+
+check_hardening() {
+    local expected="$1" case_name="$2" result=0
+    shift 2
+    rm -f "$SIGNING_CHECK_DIR/codesign-args" "$SIGNING_CHECK_DIR/verified-bundles"
+    output="$(
+        PATH="$HARDENING_BIN:$PATH" \
+        TMPDIR="$HARDENING_TMP" \
+        HARDENING_CASE="$case_name" \
+        "$BASH" "$HARDENING_REPO/scripts/build.sh" "$@" 2>&1
+    )" || result=$?
+    if [[ "$result" != "$expected" ]]; then
+        printf '%s\n' "$output" >&2
+        printf 'Expected exit %s, got %s for hardening case %s\n' "$expected" "$result" "$case_name" >&2
+        exit 1
+    fi
+}
+
+export CI=false SIGNING_CHECK_CASE=matching
+check_hardening 0 ok --universal --release
+[[ "$(<"$SIGNING_CHECK_DIR/codesign-args")" == *'--options runtime'* ]]
+[[ "$(<"$SIGNING_CHECK_DIR/codesign-args")" == *'--identifier app.nocaps.NoCaps'* ]]
+grep -q '/verify-zip/NoCaps.app$' "$SIGNING_CHECK_DIR/verified-bundles"
+
+export CI=true SIGNING_CHECK_CASE=missing
+check_hardening 0 adhoc-runtime --universal
+[[ "$(<"$SIGNING_CHECK_DIR/codesign-args")" == *'--options runtime'* ]]
+
+check_hardening 1 missing-runtime --universal
+[[ "$output" == *'missing Hardened Runtime (runtime) flag'* ]]
+
+check_hardening 1 bad-id --universal
+[[ "$output" == *'unexpected identifier'* ]]
+
+check_hardening 1 missing-pie --universal
+[[ "$output" == *'missing PIE flag'* ]]
+
+check_hardening 1 bad-network-lib --universal
+[[ "$output" == *'Unexpected linked library'*'CFNetwork'* ]]
+
+check_hardening 1 bad-thirdparty-lib --universal
+[[ "$output" == *'Unexpected linked library'*'libInjected.dylib'* ]]
+
+check_hardening 1 empty-libs --universal
+[[ "$output" == *'No linked libraries found'* ]]
+
+printf 'Signing safeguards: missing/wrong identities, keychain failures, pinned identity, development fallback, CI isolation, Hardened Runtime, PIE, and dylib allowlist checks passed\n'

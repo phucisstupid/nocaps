@@ -684,6 +684,129 @@ private func checkLiveHIDClientLifetime(in directory: URL) throws {
     }
 }
 
+private func checkLiveHIDSetMappingsFailures(in directory: URL) throws {
+    final class DummyClient {}
+    final class DummyService {
+        var property: CFTypeRef?
+        init(property: CFTypeRef?) { self.property = property }
+    }
+
+    let src = KeyboardMapping.sourceKey
+    let dst = KeyboardMapping.destinationKey
+    let unrelated: KeyboardMapping.Entry = [src: 0x7_0000_00E3, dst: 0x7_0000_00E0]
+    let owned: KeyboardMapping.Entry = [src: KeyboardMapping.capsUsage, dst: KeyboardMapping.reservedUsage]
+    let journalURL = directory.appendingPathComponent("set-mappings-failures.plist")
+
+    var service = DummyService(property: [unrelated] as CFArray)
+    var setPropertyResult = true
+    var mutateOnSet = true
+    var readbackOverride: CFTypeRef?
+    var useReadbackOverride = false
+
+    let driver = KeyboardMapping.LiveHIDDriver(
+        createClient: { DummyClient() },
+        copyServices: { _ in [service] },
+        conformsToKeyboard: { _ in true },
+        registryID: { _ in NSNumber(value: 77 as UInt64) },
+        copyProperty: { rawService, _ in
+            if useReadbackOverride { return readbackOverride }
+            return (rawService as! DummyService).property
+        },
+        setProperty: { rawService, _, value in
+            guard setPropertyResult else { return false }
+            if mutateOnSet {
+                (rawService as! DummyService).property = value
+            }
+            return true
+        }
+    )
+
+    func expectExactError(_ expected: String, _ body: () throws -> Void) {
+        do {
+            try body()
+            failCheck("Expected NoCapsError: \(expected)")
+        } catch let error as NoCapsError {
+            check(
+                error.errorDescription == expected,
+                "Expected '\(expected)', got '\(error.errorDescription ?? "<nil>")'")
+        } catch {
+            failCheck("Unexpected error: \(error)")
+        }
+    }
+
+    let mapping = KeyboardMapping(journalURL: journalURL, liveHIDDriver: driver)
+
+    // 1. apply() failure when IOHIDServiceClientSetProperty returns false omits recovery-file wording.
+    setPropertyResult = false
+    mutateOnSet = true
+    useReadbackOverride = false
+    expectExactError("macOS refused to update Caps Lock.") {
+        _ = try mapping.apply()
+    }
+    setPropertyResult = true
+    try mapping.restore()
+    check(!FileManager.default.fileExists(atPath: journalURL.path))
+
+    // 2. apply() failure on readback mismatch omits recovery-file wording.
+    service = DummyService(property: [unrelated] as CFArray)
+    setPropertyResult = true
+    mutateOnSet = false
+    useReadbackOverride = false
+    expectExactError("The Caps Lock mapping could not be verified.") {
+        _ = try mapping.apply()
+    }
+    mutateOnSet = true
+    try mapping.restore()
+    check(!FileManager.default.fileExists(atPath: journalURL.path))
+
+    // 3. restore() failure when IOHIDServiceClientSetProperty returns false keeps recovery-file wording and retains journal.
+    service = DummyService(property: [unrelated] as CFArray)
+    let appliedCount = try mapping.apply()
+    let appliedMappings = try KeyboardMapping.decodeMappings(service.property)
+    check(appliedCount == 1 && appliedMappings == [unrelated, owned])
+    check(FileManager.default.fileExists(atPath: journalURL.path))
+
+    setPropertyResult = false
+    expectExactError(
+        "macOS refused to update Caps Lock. NoCaps kept its recovery file; reopen it to restore the key."
+    ) {
+        try mapping.restore()
+    }
+    check(FileManager.default.fileExists(atPath: journalURL.path))
+    let retainedMappings = try KeyboardMapping.decodeMappings(service.property)
+    check(retainedMappings == [unrelated, owned])
+
+    // 4. restore() failure on readback mismatch keeps recovery-file wording and retains journal.
+    setPropertyResult = true
+    mutateOnSet = false
+    expectExactError(
+        "The Caps Lock mapping could not be verified. NoCaps kept its recovery file; reopen it to restore the key."
+    ) {
+        try mapping.restore()
+    }
+    check(FileManager.default.fileExists(atPath: journalURL.path))
+
+    // 5. Unreadable readback after setProperty succeeds fails as unreadable and retains journal.
+    mutateOnSet = true
+    useReadbackOverride = true
+    readbackOverride = "corrupt" as CFString
+    do {
+        try mapping.restore()
+        failCheck("Expected unreadable error on corrupt readback")
+    } catch let error as NoCapsError {
+        check(error.errorDescription?.contains("unreadable") == true)
+    }
+    check(FileManager.default.fileExists(atPath: journalURL.path))
+
+    // 6. Once writes and readback succeed again, restore() clears the journal cleanly.
+    useReadbackOverride = false
+    service.property = [unrelated, owned] as CFArray
+    try mapping.restore()
+    let restoredMappings = try KeyboardMapping.decodeMappings(service.property)
+    check(restoredMappings == [unrelated])
+    check(!FileManager.default.fileExists(atPath: journalURL.path))
+}
+
 func runNoCapsChecks() throws {
     checkKeyBehavior()
     checkIcon()
@@ -692,6 +815,7 @@ func runNoCapsChecks() throws {
     try withTestDirectory("main-host", checkMainHost)
     try withTestDirectory("mapping", checkKeyboardMapping)
     try withTestDirectory("hid-lifetime", checkLiveHIDClientLifetime)
+    try withTestDirectory("set-mappings", checkLiveHIDSetMappingsFailures)
     try withTestDirectory("monitoring", checkKeyboardMonitoring)
     try runKeyRemapperChecks()
     print(

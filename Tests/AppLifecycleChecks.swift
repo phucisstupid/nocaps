@@ -2291,6 +2291,16 @@ private final class TrackingStatusButton: NSStatusBarButton {
     }
 }
 
+private final class TrackingMenu: NSMenu {
+    var cancelTrackingCount = 0
+    var onCancelTracking: (() -> Void)?
+
+    override func cancelTrackingWithoutAnimation() {
+        cancelTrackingCount += 1
+        onCancelTracking?()
+    }
+}
+
 func checkMainHost(in directory: URL) throws {
     // 1. acquireInstanceLock(in:onContention:): acquire, contention without _exit, release & re-acquire, symlink guard.
     var contentions = 0
@@ -3115,7 +3125,446 @@ func checkMainHost(in directory: URL) throws {
             events.isEmpty && !remapperRunning && !delegate.appLifecycle.cleanupPending
                 && delegate.appLifecycle.safetyMode == .off && delegate.currentSafetyTimer == nil)
     }
+
+    // 9. Duplicate-launch distributed reopen notification wiring and deinit observer cleanup.
+    do {
+        check(AppDelegate.reopenNotification.rawValue == "app.nocaps.NoCaps.reopen")
+        let uniqueName = Notification.Name("app.nocaps.NoCaps.reopen.test.\(UUID().uuidString)")
+        let button = TrackingStatusButton()
+        var focusModalCalls = 0
+        var hasExternalModal = false
+
+        func waitFor(_ predicate: () -> Bool) {
+            let deadline = Date(timeIntervalSinceNow: 1.0)
+            while !predicate(), Date() < deadline {
+                RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.005))
+            }
+        }
+
+        do {
+            let delegate = AppDelegate()
+            delegate.testStatusButton = button
+            delegate.testHooks = AppDelegate.TestHooks(
+                hasModalWindow: { hasExternalModal },
+                focusModalWindow: { focusModalCalls += 1 }
+            )
+            delegate.testRegisterReopenObserver(name: uniqueName)
+
+            // Contention callback posting the distributed reopen notification opens the running menu.
+            guard let lockFD = acquireInstanceLock(in: directory.path, onContention: { failCheck("Unexpected lock") })
+            else { failCheck("Expected lock acquisition") }
+            defer { _ = close(lockFD) }
+            check(
+                acquireInstanceLock(
+                    in: directory.path, onContention: { postReopenNotification(name: uniqueName.rawValue) }) == nil)
+            waitFor { button.performClickCount == 1 }
+            check(button.performClickCount == 1 && focusModalCalls == 0)
+
+            // When a modal window is already open, distributed reopen focuses the modal instead of clicking the menu.
+            hasExternalModal = true
+            postReopenNotification(name: uniqueName.rawValue)
+            waitFor { focusModalCalls == 1 }
+            check(button.performClickCount == 1 && focusModalCalls == 1)
+            hasExternalModal = false
+        }
+
+        // After AppDelegate.deinit unregisters its distributed observer, posting again must be a clean no-op.
+        postReopenNotification(name: uniqueName.rawValue)
+        let drainDeadline = Date(timeIntervalSinceNow: 0.05)
+        while Date() < drainDeadline {
+            RunLoop.main.run(mode: .default, before: drainDeadline)
+        }
+        check(button.performClickCount == 1 && focusModalCalls == 1)
+    }
+
+    // 10. AppDelegate.toggleLaunchAtLogin(): all SMAppService branches, error handling, modal guard, and menu refresh.
+    do {
+        var loginStatus: SMAppService.Status = .notRegistered
+        var registerStatusAfter: SMAppService.Status = .enabled
+        var registerError: Error?
+        var unregisterError: Error?
+        var hasExternalModal = false
+        var events: [String] = []
+
+        let delegate = AppDelegate()
+        delegate.testHooks = AppDelegate.TestHooks(
+            sessionIsActive: { true },
+            isRemapperRunning: { true },
+            hasRemapperEventTap: { true },
+            isRemapperIdle: { false },
+            isRemapperKeyPressed: { false },
+            hasModalWindow: { hasExternalModal },
+            isConsoleSession: { true },
+            isScreenLocked: { false },
+            isSecureInputEnabled: { false },
+            checkAccessStatus: { .granted },
+            hasAllApplicationsTrust: { true },
+            startRemapper: { 1 },
+            stopRemapper: { true },
+            updateSession: { _ in },
+            activateApp: { events.append("activate") },
+            focusModalWindow: { events.append("focusModal") },
+            presentErrorModal: { message in events.append("error:\(message)") },
+            loginItemStatus: { loginStatus },
+            registerLoginItem: {
+                events.append("register")
+                loginStatus = registerStatusAfter
+                if let registerError { throw registerError }
+            },
+            unregisterLoginItem: {
+                events.append("unregister")
+                if let unregisterError { throw unregisterError }
+                loginStatus = .notRegistered
+            },
+            openLoginItemsSettings: { events.append("openLoginSettings") }
+        )
+
+        let menu = NSMenu()
+        delegate.menuNeedsUpdate(menu)
+        let loginItem = menu.items[3]
+        check(loginItem.title == "Launch at Login" && loginItem.state == .off)
+
+        func triggerLoginItem() {
+            guard let action = loginItem.action else { failCheck("Expected Launch at Login action") }
+            check(app.sendAction(action, to: loginItem.target, from: loginItem))
+        }
+
+        // (a) .notRegistered -> register() -> .enabled updates state to .on without opening Settings or erroring.
+        events.removeAll()
+        registerStatusAfter = .enabled
+        registerError = nil
+        triggerLoginItem()
+        check(
+            events == ["register"] && loginStatus == .enabled
+                && loginItem.state == .on && loginItem.title == "Launch at Login")
+
+        // (b) .enabled -> unregister() -> .notRegistered updates state to .off cleanly.
+        events.removeAll()
+        unregisterError = nil
+        triggerLoginItem()
+        check(
+            events == ["unregister"] && loginStatus == .notRegistered
+                && loginItem.state == .off && loginItem.title == "Launch at Login")
+
+        // (c) .notRegistered -> register() -> .requiresApproval opens Login Items settings and updates title.
+        events.removeAll()
+        registerStatusAfter = .requiresApproval
+        registerError = nil
+        triggerLoginItem()
+        check(
+            events == ["register", "openLoginSettings"] && loginStatus == .requiresApproval
+                && loginItem.state == .off && loginItem.title == "Launch at Login — Allow in Settings…")
+
+        // (d) .requiresApproval directly opens Login Items settings without registering or unregistering.
+        events.removeAll()
+        triggerLoginItem()
+        check(
+            events == ["openLoginSettings"] && loginStatus == .requiresApproval
+                && loginItem.state == .off && loginItem.title == "Launch at Login — Allow in Settings…")
+
+        // (e) catch when register() throws while status becomes .requiresApproval opens Settings with zero error modal.
+        loginStatus = .notFound
+        registerStatusAfter = .requiresApproval
+        registerError = NoCapsError("Operation not permitted")
+        events.removeAll()
+        triggerLoginItem()
+        check(
+            events == ["register", "openLoginSettings"] && loginStatus == .requiresApproval
+                && loginItem.state == .off && loginItem.title == "Launch at Login — Allow in Settings…")
+
+        // (f) catch on genuine register() failure surfaces error alert and refreshes menu state.
+        loginStatus = .notRegistered
+        registerStatusAfter = .notRegistered
+        registerError = NoCapsError("Service management unavailable.")
+        events.removeAll()
+        triggerLoginItem()
+        check(
+            events == [
+                "register", "activate", "error:Could not change Launch at Login. Service management unavailable.",
+            ]
+                && loginItem.state == .off && loginItem.title == "Launch at Login")
+        registerError = nil
+
+        // (g) catch on genuine unregister() failure surfaces error alert and preserves .enabled state.
+        loginStatus = .enabled
+        unregisterError = NoCapsError("Unregister denied.")
+        delegate.menuNeedsUpdate(menu)
+        check(loginItem.state == .on)
+        events.removeAll()
+        triggerLoginItem()
+        check(
+            events == ["unregister", "activate", "error:Could not change Launch at Login. Unregister denied."]
+                && loginItem.state == .on && loginItem.title == "Launch at Login")
+        unregisterError = nil
+
+        // (h) Modal-open guards (both performModalAlert and external modalWindow) focus existing modal without mutating login item.
+        events.removeAll()
+        delegate.appLifecycle.performModalAlert(fallback: ()) {
+            triggerLoginItem()
+        }
+        check(events == ["focusModal"] && loginStatus == .enabled)
+
+        events.removeAll()
+        hasExternalModal = true
+        triggerLoginItem()
+        check(events == ["focusModal"] && loginStatus == .enabled)
+        hasExternalModal = false
+        delegate.cancelSafetyTimer()
+    }
+
+    // 11. AppDelegate.handleTerminationSignal() & SIGHUP: idempotency, preflight join, exit(0) vs menu cancel + terminate, live SIGHUP.
+    do {
+        check(AppDelegate.terminationSignals == [SIGTERM, SIGINT, SIGHUP])
+
+        func spawnDelayedPreflightThread(flag: UnsafeMutablePointer<Int32>) -> pthread_t {
+            var thread: pthread_t?
+            check(
+                pthread_create(
+                    &thread, nil,
+                    { raw in
+                        usleep(10_000)
+                        raw.assumingMemoryBound(to: Int32.self).pointee = 1
+                        return UnsafeMutableRawPointer(bitPattern: KeyboardAccess.AccessStatus.granted.rawValue + 1)
+                    }, flag) == 0)
+            guard let thread else { failCheck("Expected preflight thread") }
+            return thread
+        }
+
+        // (a) Running normally: stops remapper, joins preflight thread, cancels menu tracking, terminates, and ignores duplicate signals.
+        do {
+            var sessionActive = true
+            var remapperRunning = false
+            var events: [String] = []
+            let preflightDone = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+            preflightDone.initialize(to: 0)
+            defer { preflightDone.deallocate() }
+
+            let delegate = AppDelegate()
+            let trackingMenu = TrackingMenu()
+            trackingMenu.onCancelTracking = {
+                check(preflightDone.pointee == 1 && !delegate.hasPreflightThread)
+                events.append("cancelMenu")
+            }
+            delegate.testStatusMenu = trackingMenu
+            delegate.testHooks = AppDelegate.TestHooks(
+                sessionIsActive: { sessionActive },
+                isRemapperRunning: { remapperRunning },
+                hasRemapperEventTap: { remapperRunning },
+                isRemapperIdle: { false },
+                isRemapperKeyPressed: { false },
+                hasModalWindow: { false },
+                isConsoleSession: { true },
+                isScreenLocked: { false },
+                isSecureInputEnabled: { false },
+                checkAccessStatus: { .granted },
+                hasAllApplicationsTrust: { true },
+                startRemapper: {
+                    remapperRunning = true
+                    return 1
+                },
+                stopRemapper: {
+                    events.append("stopRemapper")
+                    remapperRunning = false
+                    return sessionActive
+                },
+                updateSession: { sessionActive = $0 },
+                isAppRunning: { true },
+                exitProcess: { code in events.append("exit:\(code)") },
+                terminateApplication: {
+                    check(preflightDone.pointee == 1 && !delegate.hasPreflightThread)
+                    events.append("terminate")
+                }
+            )
+            check(!delegate.appLifecycle.launch(preflightedStatus: { .granted }))
+            check(remapperRunning && delegate.currentSafetyTimer != nil)
+            events.removeAll()
+
+            delegate.testSetPreflightThread(spawnDelayedPreflightThread(flag: preflightDone))
+            check(delegate.hasPreflightThread)
+            delegate.testHandleTerminationSignal()
+            check(
+                delegate.testTerminatingBySignal && !remapperRunning && delegate.currentSafetyTimer == nil
+                    && !delegate.hasPreflightThread && preflightDone.pointee == 1
+                    && trackingMenu.cancelTrackingCount == 1
+                    && events == ["stopRemapper", "cancelMenu", "terminate"])
+
+            // Duplicate signal is completely idempotent, and applicationShouldTerminate short-circuits immediately.
+            delegate.testHandleTerminationSignal()
+            check(delegate.applicationShouldTerminate(app) == .terminateNow)
+            check(trackingMenu.cancelTrackingCount == 1 && events == ["stopRemapper", "cancelMenu", "terminate"])
+        }
+
+        // (b) Modal alert open (via performModalAlert or external modalWindow): calls exit(0) after preflight join, skips menu cancel & terminate.
+        for useExternalModal in [false, true] {
+            var sessionActive = true
+            var remapperRunning = false
+            var events: [String] = []
+            let preflightDone = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+            preflightDone.initialize(to: 0)
+            defer { preflightDone.deallocate() }
+
+            let delegate = AppDelegate()
+            let trackingMenu = TrackingMenu()
+            trackingMenu.onCancelTracking = { events.append("cancelMenu") }
+            delegate.testStatusMenu = trackingMenu
+            delegate.testHooks = AppDelegate.TestHooks(
+                sessionIsActive: { sessionActive },
+                isRemapperRunning: { remapperRunning },
+                hasRemapperEventTap: { remapperRunning },
+                isRemapperIdle: { false },
+                isRemapperKeyPressed: { false },
+                hasModalWindow: { useExternalModal },
+                isConsoleSession: { true },
+                isScreenLocked: { false },
+                isSecureInputEnabled: { false },
+                checkAccessStatus: { .granted },
+                hasAllApplicationsTrust: { true },
+                startRemapper: {
+                    remapperRunning = true
+                    return 1
+                },
+                stopRemapper: {
+                    events.append("stopRemapper")
+                    remapperRunning = false
+                    return sessionActive
+                },
+                updateSession: { sessionActive = $0 },
+                isAppRunning: { true },
+                exitProcess: { code in
+                    check(preflightDone.pointee == 1 && !delegate.hasPreflightThread)
+                    events.append("exit:\(code)")
+                },
+                terminateApplication: { events.append("terminate") }
+            )
+            check(!delegate.appLifecycle.launch(preflightedStatus: { .granted }))
+            events.removeAll()
+            delegate.testSetPreflightThread(spawnDelayedPreflightThread(flag: preflightDone))
+            if useExternalModal {
+                delegate.testHandleTerminationSignal()
+            } else {
+                delegate.appLifecycle.performModalAlert(fallback: ()) {
+                    delegate.testHandleTerminationSignal()
+                }
+            }
+            check(
+                delegate.testTerminatingBySignal && !remapperRunning && !delegate.hasPreflightThread
+                    && preflightDone.pointee == 1 && trackingMenu.cancelTrackingCount == 0
+                    && events == ["stopRemapper", "exit:0"])
+        }
+
+        // (c) !isAppRunning (e.g. signal arrives before NSApp.run()): calls exit(0) even when stopRemapper throws, with no modal.
+        do {
+            var sessionActive = true
+            var events: [String] = []
+            let preflightDone = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+            preflightDone.initialize(to: 0)
+            defer { preflightDone.deallocate() }
+
+            let delegate = AppDelegate()
+            let trackingMenu = TrackingMenu()
+            trackingMenu.onCancelTracking = { events.append("cancelMenu") }
+            delegate.testStatusMenu = trackingMenu
+            delegate.testHooks = AppDelegate.TestHooks(
+                sessionIsActive: { sessionActive },
+                isRemapperRunning: { true },
+                hasRemapperEventTap: { true },
+                isRemapperIdle: { false },
+                isRemapperKeyPressed: { false },
+                hasModalWindow: { false },
+                isConsoleSession: { true },
+                isScreenLocked: { false },
+                isSecureInputEnabled: { false },
+                checkAccessStatus: { .granted },
+                hasAllApplicationsTrust: { true },
+                startRemapper: { 1 },
+                stopRemapper: {
+                    events.append("stopRemapper")
+                    throw NoCapsError("Transient HID failure")
+                },
+                updateSession: { sessionActive = $0 },
+                presentErrorModal: { _ in events.append("errorModal") },
+                isAppRunning: { false },
+                exitProcess: { code in
+                    check(preflightDone.pointee == 1 && !delegate.hasPreflightThread)
+                    events.append("exit:\(code)")
+                },
+                terminateApplication: { events.append("terminate") }
+            )
+            delegate.testSetPreflightThread(spawnDelayedPreflightThread(flag: preflightDone))
+            delegate.testHandleTerminationSignal()
+            check(
+                delegate.testTerminatingBySignal && delegate.appLifecycle.cleanupPending
+                    && delegate.currentSafetyTimer == nil && !delegate.hasPreflightThread
+                    && trackingMenu.cancelTrackingCount == 0
+                    && events == ["stopRemapper", "exit:0"])
+        }
+
+        // (d) Live installSignalHandlers() traps SIGHUP via DispatchSourceSignal and cancels all signal sources on delivery.
+        do {
+            var savedActions: [Darwin.sigaction] = Array(
+                repeating: .init(), count: AppDelegate.terminationSignals.count)
+            for (index, sig) in AppDelegate.terminationSignals.enumerated() {
+                check(sigaction(sig, nil, &savedActions[index]) == 0)
+            }
+            defer {
+                for (index, sig) in AppDelegate.terminationSignals.enumerated() {
+                    _ = sigaction(sig, &savedActions[index], nil)
+                }
+            }
+
+            var sessionActive = true
+            var remapperRunning = false
+            var events: [String] = []
+            let delegate = AppDelegate()
+            let trackingMenu = TrackingMenu()
+            trackingMenu.onCancelTracking = { events.append("cancelMenu") }
+            delegate.testStatusMenu = trackingMenu
+            delegate.testHooks = AppDelegate.TestHooks(
+                sessionIsActive: { sessionActive },
+                isRemapperRunning: { remapperRunning },
+                hasRemapperEventTap: { remapperRunning },
+                isRemapperIdle: { false },
+                isRemapperKeyPressed: { false },
+                hasModalWindow: { false },
+                isConsoleSession: { true },
+                isScreenLocked: { false },
+                isSecureInputEnabled: { false },
+                checkAccessStatus: { .granted },
+                hasAllApplicationsTrust: { true },
+                startRemapper: {
+                    remapperRunning = true
+                    return 1
+                },
+                stopRemapper: {
+                    events.append("stopRemapper")
+                    remapperRunning = false
+                    return sessionActive
+                },
+                updateSession: { sessionActive = $0 },
+                isAppRunning: { true },
+                exitProcess: { code in events.append("exit:\(code)") },
+                terminateApplication: { events.append("terminate") }
+            )
+            check(!delegate.appLifecycle.launch(preflightedStatus: { .granted }))
+            events.removeAll()
+
+            delegate.testInstallSignalHandlers()
+            check(delegate.installedSignalSourceCount == 3)
+            delegate.testInstallSignalHandlers()
+            check(delegate.installedSignalSourceCount == 3)
+
+            check(kill(getpid(), SIGHUP) == 0)
+            let deadline = Date(timeIntervalSinceNow: 1.0)
+            while events.count < 3, Date() < deadline {
+                RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.005))
+            }
+            check(
+                delegate.testTerminatingBySignal && delegate.installedSignalSourceCount == 0
+                    && !remapperRunning && trackingMenu.cancelTrackingCount == 1
+                    && events == ["stopRemapper", "cancelMenu", "terminate"])
+        }
+    }
     print(
-        "Main host: instance lock, reusable CFRunLoopTimer, status diffing, menu, actions, reopen, permission focus, and termination passed"
+        "Main host: instance lock, reusable CFRunLoopTimer, status diffing, menu, actions, launch at login, reopen IPC, permission focus, signals, and termination passed"
     )
 }

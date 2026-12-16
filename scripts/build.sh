@@ -119,22 +119,81 @@ for architecture in "${architectures[@]}"; do
 done
 cp Info.plist "$app_bundle/Contents/Info.plist"
 plutil -lint "$app_bundle/Contents/Info.plist"
-codesign --force --sign "$nocaps_identity" --identifier app.nocaps.NoCaps "${nocaps_signing_options[@]}" "$app_bundle"
-codesign --verify --strict --all-architectures "$app_bundle"
-if [[ "$nocaps_identity" != "-" ]]; then
-    codesign --verify --strict --all-architectures \
-        -R="identifier \"app.nocaps.NoCaps\" and certificate leaf = H\"$nocaps_identity\"" "$app_bundle"
-fi
+verify_bundle() {
+    local bundle="$1"
+    local executable="$bundle/Contents/MacOS/NoCaps"
+    local architecture sign_info header_info otool_output lib
+    local -a linked_libs
+    codesign --verify --strict --all-architectures "$bundle"
+    if [[ "$nocaps_identity" != "-" ]]; then
+        codesign --verify --strict --all-architectures \
+            -R="identifier \"app.nocaps.NoCaps\" and certificate leaf = H\"$nocaps_identity\"" "$bundle"
+    fi
+    for architecture in "${architectures[@]}"; do
+        sign_info="$(codesign -dv --arch="$architecture" "$bundle" 2>&1)"
+        if ! printf '%s\n' "$sign_info" | grep -Fxq 'Identifier=app.nocaps.NoCaps'; then
+            printf 'Code signature for %s (%s) has unexpected identifier.\n%s\n' \
+                "$bundle" "$architecture" "$sign_info" >&2
+            exit 1
+        fi
+        if ! printf '%s\n' "$sign_info" | grep -Eq '^CodeDirectory .*flags=0x[0-9a-fA-F]+\(([^)]*,)?runtime(,[^)]*)?\)'; then
+            printf 'Code signature for %s (%s) is missing Hardened Runtime (runtime) flag.\n%s\n' \
+                "$bundle" "$architecture" "$sign_info" >&2
+            exit 1
+        fi
+        header_info="$(xcrun otool -hv -arch "$architecture" "$executable")"
+        if ! printf '%s\n' "$header_info" | grep -Eq '(^|[[:space:]])PIE([[:space:]]|$)'; then
+            printf 'Binary %s (%s) is missing PIE flag.\n%s\n' "$executable" "$architecture" "$header_info" >&2
+            exit 1
+        fi
+        otool_output="$(xcrun otool -L -arch "$architecture" "$executable")"
+        linked_libs=()
+        while IFS= read -r lib; do
+            if [[ -n "$lib" ]]; then
+                linked_libs+=("$lib")
+            fi
+        done <<< "$(printf '%s\n' "$otool_output" | tail -n +2 | sed -E 's/^[[:space:]]+//; s/ \(.*$//')"
+        if ((${#linked_libs[@]} == 0)); then
+            printf 'No linked libraries found for %s (%s).\n' "$executable" "$architecture" >&2
+            exit 1
+        fi
+        for lib in "${linked_libs[@]}"; do
+            case "$lib" in
+                /System/Library/Frameworks/AppKit.framework/Versions/C/AppKit | \
+                /System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices | \
+                /System/Library/Frameworks/Carbon.framework/Versions/A/Carbon | \
+                /System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation | \
+                /System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics | \
+                /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation | \
+                /System/Library/Frameworks/IOKit.framework/Versions/A/IOKit | \
+                /System/Library/Frameworks/ServiceManagement.framework/Versions/A/ServiceManagement | \
+                /usr/lib/libSystem.B.dylib | \
+                /usr/lib/libobjc.A.dylib | \
+                /usr/lib/swift/libswiftAppKit.dylib | \
+                /usr/lib/swift/libswiftCore.dylib | \
+                /usr/lib/swift/libswiftCoreFoundation.dylib | \
+                /usr/lib/swift/libswiftCoreGraphics.dylib | \
+                /usr/lib/swift/libswiftDarwin.dylib | \
+                /usr/lib/swift/libswiftDispatch.dylib | \
+                /usr/lib/swift/libswiftFoundation.dylib | \
+                /usr/lib/swift/libswiftIOKit.dylib | \
+                /usr/lib/swift/libswiftObjectiveC.dylib) ;;
+                *)
+                    printf 'Unexpected linked library in %s (%s): %s\n' "$executable" "$architecture" "$lib" >&2
+                    exit 1
+                    ;;
+            esac
+        done
+    done
+}
+
+codesign --force --options runtime --sign "$nocaps_identity" --identifier app.nocaps.NoCaps "${nocaps_signing_options[@]}" "$app_bundle"
+verify_bundle "$app_bundle"
 (cd "$staging_dir" && zip -ry -9 -X -q NoCaps.zip NoCaps.app)
 mv -f "$staging_dir/NoCaps.zip" build/NoCaps.zip
 mkdir -p "$staging_dir/verify-zip"
 ditto -x -k build/NoCaps.zip "$staging_dir/verify-zip"
-codesign --verify --strict --all-architectures "$staging_dir/verify-zip/NoCaps.app"
-if [[ "$nocaps_identity" != "-" ]]; then
-    codesign --verify --strict --all-architectures \
-        -R="identifier \"app.nocaps.NoCaps\" and certificate leaf = H\"$nocaps_identity\"" \
-        "$staging_dir/verify-zip/NoCaps.app"
-fi
+verify_bundle "$staging_dir/verify-zip/NoCaps.app"
 (cd build && shasum -a 256 NoCaps.zip > NoCaps.zip.sha256)
 rm -rf "${binaries[@]}" "$staging_dir/NoCaps.iconset" "$staging_dir/verify-zip"
 keep_staging=true

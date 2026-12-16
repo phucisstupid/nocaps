@@ -429,7 +429,7 @@ final class KeyboardMapping {
                 return (
                     id: keyboard.id,
                     read: { self.copyServiceProperty(service) },
-                    write: { try self.setMappings($0, for: service) }
+                    write: { try self.setMappings($0, for: service, retainRecoveryHint: false) }
                 )
             },
             journal: &journal)
@@ -475,7 +475,7 @@ final class KeyboardMapping {
                 restoreOne(
                     id: keyboard.id,
                     read: { self.copyServiceProperty(service) },
-                    write: { try self.setMappings($0, for: service) })
+                    write: { try self.setMappings($0, for: service, retainRecoveryHint: true) })
             }
         }
         if journalChanged {
@@ -644,15 +644,13 @@ final class KeyboardMapping {
         return result
     }
 
-    private func setMappings(_ mappings: [Entry], for service: ServiceClientRef) throws {
+    private func setMappings(_ mappings: [Entry], for service: ServiceClientRef, retainRecoveryHint: Bool) throws {
+        let suffix = retainRecoveryHint ? " NoCaps kept its recovery file; reopen it to restore the key." : ""
         guard setServiceProperty(mappings, for: service) else {
-            throw NoCapsError(
-                "macOS refused to update Caps Lock. NoCaps kept its recovery file; reopen it to restore the key.")
+            throw NoCapsError("macOS refused to update Caps Lock.\(suffix)")
         }
         guard try Self.decodeMappings(copyServiceProperty(service)) == mappings else {
-            throw NoCapsError(
-                "The Caps Lock mapping could not be verified. NoCaps kept its recovery file; reopen it to restore the key."
-            )
+            throw NoCapsError("The Caps Lock mapping could not be verified.\(suffix)")
         }
     }
 
