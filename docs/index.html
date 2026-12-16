@@ -45,6 +45,53 @@
   <meta name="twitter:image:alt" content="NoCaps Smoked Amber Liquid Glass keycap icon featuring amber Escape and luminous white Control glyphs">
 
   <link rel="stylesheet" href="./styles.css">
+  <noscript>
+    <style>
+      .os-tabs {
+        position: relative;
+      }
+
+      .os-noscript-nav {
+        display: flex;
+      }
+
+      .os-tablist {
+        position: absolute;
+        inset-block-start: 0;
+        inset-inline-start: 0;
+        inline-size: 1px;
+        block-size: 1px;
+        margin: 0;
+        padding: 0;
+        border: 0;
+        overflow: hidden;
+        clip-path: inset(50%);
+        visibility: hidden;
+        pointer-events: none;
+      }
+
+      .os-tab {
+        position: absolute;
+        inset: 0;
+      }
+
+      .os-panels {
+        display: flex;
+        flex-direction: column;
+        gap: 1.5rem;
+      }
+
+      .os-panels .os-panel[hidden] {
+        display: block;
+        content-visibility: visible;
+        pointer-events: auto;
+      }
+
+      .os-panel:target .os-panel-inner {
+        border-color: var(--accent);
+      }
+    </style>
+  </noscript>
   <script type="module" src="./app.js"></script>
 </head>
 <body id="top">
@@ -337,8 +384,9 @@
             </div>
             <h3>Tap for Escape</h3>
             <p>
-              Press and release Caps Lock before 180&nbsp;ms without hitting another key and NoCaps
-              emits <strong>Escape</strong> — right on the home row for Vim, terminals, and dialogs.
+              Press and release Caps Lock before 180&nbsp;ms without another key or mouse chord and
+              NoCaps emits <strong>Escape</strong> — right on the home row for Vim, terminals, and
+              dialogs.
             </p>
             <div class="timing-diagram" aria-hidden="true">
               <div class="timing-bar">
@@ -357,8 +405,8 @@
             <h3>Hold for Control</h3>
             <p>
               Keep Caps Lock held for 180&nbsp;ms or longer and it transitions cleanly into
-              <strong>Control</strong> until you release — including Control+Click, Drag, and
-              Scroll. Your physical Control keys keep working normally.
+              <strong>Control</strong> until you release — including standalone holds and
+              Control+Click, Drag, or Scroll. Your physical Control keys keep working normally.
             </p>
             <div class="timing-diagram" aria-hidden="true">
               <div class="timing-bar">
@@ -380,15 +428,16 @@
             </div>
             <h3>Instant chord promotion</h3>
             <p>
-              Press any other key while holding Caps Lock and NoCaps promotes to
-              <strong>Control</strong> immediately — no 180&nbsp;ms delay, even on sub-50&nbsp;ms chords.
+              Press another key or start a mouse chord (Control+Click, Drag, or Scroll) while
+              holding Caps Lock and NoCaps promotes to <strong>Control</strong> immediately on both
+              macOS and Windows — no 180&nbsp;ms wait, even on sub-50&nbsp;ms chords.
             </p>
             <div class="timing-diagram" aria-hidden="true">
               <div class="timing-bar">
                 <span class="timing-fill timing-fill-chord"></span>
                 <span class="timing-marker">180 ms</span>
               </div>
-              <span class="timing-caption">Key pressed at 45 ms → ⌃C immediately</span>
+              <span class="timing-caption">Key or click at 45 ms → ⌃ chord immediately</span>
             </div>
           </article>
         </div>
@@ -441,6 +490,11 @@
               <span class="os-tab-meta">10 &amp; 11 · x64</span>
             </button>
           </div>
+
+          <nav class="os-noscript-nav" aria-label="Jump to platform setup">
+            <a class="os-noscript-link" href="#panel-macos">macOS 13+</a>
+            <a class="os-noscript-link" href="#panel-windows">Windows 10 &amp; 11</a>
+          </nav>
 
           <div class="os-panels">
           <div

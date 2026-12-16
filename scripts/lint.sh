@@ -100,18 +100,38 @@ assert len(long_path) == 1 and (long_path[0].text or "").strip() == "true", (
 '
 
 if command -v ruby >/dev/null 2>&1; then
-    ruby -ryaml -e '
+    info_plist_version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Info.plist)"
+    INFO_PLIST_VERSION="$info_plist_version" ruby -ryaml -ropen3 -e '
+expected_version = ENV.fetch("INFO_PLIST_VERSION")
+abort("Invalid Info.plist CFBundleShortVersionString: #{expected_version.inspect}") unless expected_version.match?(/\A\d+\.\d+(?:\.\d+)?\z/)
 abort("No workflow YAML files found") if ARGV.empty?
 ARGV.each do |path|
   doc = YAML.safe_load(File.read(path))
   has_trigger = doc.is_a?(Hash) && (doc.key?("on") || doc.key?(true))
   abort("Invalid workflow YAML: #{path}") unless doc.is_a?(Hash) && has_trigger && doc.key?("permissions") && doc.key?("jobs")
   if path.end_with?("/release.yml") || path == "release.yml"
+    doc["jobs"].each do |job_name, job|
+      next unless job.is_a?(Hash) && job["steps"].is_a?(Array)
+      job["steps"].each do |step|
+        next unless step.is_a?(Hash) && step["run"].is_a?(String)
+        _, stderr, status = Open3.capture3("bash", "-n", stdin_data: step["run"])
+        abort("Invalid bash syntax in #{path} job #{job_name} step #{step["name"].inspect}:\n#{stderr}") unless status.success?
+      end
+    end
     run_script = doc.dig("jobs", "release", "steps")&.find { |s| s["name"] == "Publish release" }&.dig("run")
     abort("Missing Publish release step in #{path}") unless run_script.is_a?(String)
-    match = run_script.match(/cat > release-notes\.md <<\x27NOTES\x27\n(.*?)\nNOTES/m)
-    abort("Missing release-notes.md heredoc in #{path}") unless match
-    lines = match[1].lines.map(&:chomp)
+    version_matches = run_script.scan(/^\s*RELEASE_NOTES_VERSION="(\d+\.\d+(?:\.\d+)?)"\s*$/)
+    abort("Expected exactly one RELEASE_NOTES_VERSION=\"...\" declaration in #{path}") unless version_matches.length == 1
+    notes_version = version_matches[0][0]
+    unless notes_version == expected_version
+      abort("RELEASE_NOTES_VERSION=#{notes_version.inspect} in #{path} does not match Info.plist CFBundleShortVersionString=#{expected_version.inspect}; update release-notes.md.")
+    end
+    guard_idx = run_script.index(/if \[\[ "\$RELEASE_TAG" != "v\$RELEASE_NOTES_VERSION" \]\]; then/)
+    heredoc_match = run_script.match(/cat > release-notes\.md <<\x27NOTES\x27\n(.*?)\nNOTES/m)
+    abort("Missing RELEASE_TAG vs RELEASE_NOTES_VERSION guard in #{path}") unless guard_idx
+    abort("Missing release-notes.md heredoc in #{path}") unless heredoc_match
+    abort("RELEASE_NOTES_VERSION guard must precede release-notes.md heredoc in #{path}") unless guard_idx < heredoc_match.begin(0)
+    lines = heredoc_match[1].lines.map(&:chomp)
     abort("Release notes must be non-empty bullet items only in #{path}") if lines.empty? || lines.any? { |l| !l.start_with?("- ") }
   end
 end

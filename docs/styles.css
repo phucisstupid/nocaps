@@ -1772,6 +1772,82 @@ kbd {
   display: none;
 }
 
+.os-noscript-nav {
+  display: none;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+}
+
+.os-noscript-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: 2.5rem;
+  padding: 0.45rem 0.9rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.9rem;
+  font-weight: 600;
+  text-decoration: none;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.os-noscript-link:hover {
+  background: var(--surface-elevated);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* Progressive no-JS fallback: keep #install-macos/#install-windows anchors scrollable
+   while collapsing JS-only tab buttons and stacking both platform panels visibly. */
+@media (scripting: none) {
+  .os-tabs {
+    position: relative;
+  }
+
+  .os-noscript-nav {
+    display: flex;
+  }
+
+  .os-tablist {
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline-start: 0;
+    inline-size: 1px;
+    block-size: 1px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    visibility: hidden;
+    pointer-events: none;
+  }
+
+  .os-tab {
+    position: absolute;
+    inset: 0;
+  }
+
+  .os-panels {
+    display: flex;
+    flex-direction: column;
+    gap: 1.5rem;
+  }
+
+  .os-panels .os-panel[hidden] {
+    display: block;
+    content-visibility: visible;
+    pointer-events: auto;
+  }
+
+  .os-panel:target .os-panel-inner {
+    border-color: var(--accent);
+  }
+}
+
 /* Panel styling lives on the inner wrapper per Modern Web Guidance tabs guide */
 .os-panel-inner {
   padding: clamp(1.25rem, 3vw, 2rem);
@@ -2248,6 +2324,7 @@ kbd {
   .preset-btn,
   .sim-clear-btn,
   .os-tab,
+  .os-noscript-link,
   .footer-links a {
     min-block-size: 2.75rem;
   }
@@ -2296,6 +2373,10 @@ kbd {
 
   .os-tab[aria-selected="true"]::after {
     border-block-end-color: Highlight;
+  }
+
+  .os-panel:target .os-panel-inner {
+    border-color: Highlight;
   }
 
   .menubar-mark,

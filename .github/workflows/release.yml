@@ -174,6 +174,11 @@ jobs:
           if actual != expected:
               sys.exit(f"NoCaps.zip Info.plist version {actual!r} != {expected!r}")
           '
+          RELEASE_NOTES_VERSION="2.2"
+          if [[ "$RELEASE_TAG" != "v$RELEASE_NOTES_VERSION" ]]; then
+            printf 'Release notes version v%s does not match release tag %s.\n' "$RELEASE_NOTES_VERSION" "$RELEASE_TAG" >&2
+            exit 1
+          fi
           cat > release-notes.md <<'NOTES'
           - Adapt macOS keyboard permission checks and requests to macOS 27.3's System & App Protection Override model, including all-applications trust checks.
           - Detect per-app Choose Apps grants and live permission downgrades on macOS 27.3+ so NoCaps pauses safely instead of leaving Caps Lock mapped to F20.

@@ -394,8 +394,12 @@ class HTMLChecker(html.parser.HTMLParser):
         self.fragments = []
         self.aria_refs = []
         self.local_refs = []
+        self.in_head = False
         self.in_style = False
+        self.noscript_depth = 0
         self.styles = []
+        self.head_noscript_styles = []
+        self.noscript_nav_fragments = []
         self.svg_depth = 0
         self.current_svg = None
         self.inline_svgs = []
@@ -403,7 +407,11 @@ class HTMLChecker(html.parser.HTMLParser):
         self.attr_values = set()
 
     def handle_starttag(self, tag, attrs):
-        if tag == "style":
+        if tag == "head":
+            self.in_head = True
+        elif tag == "noscript":
+            self.noscript_depth += 1
+        elif tag == "style":
             self.in_style = True
         d = dict(attrs)
         for k, val in attrs:
@@ -438,6 +446,8 @@ class HTMLChecker(html.parser.HTMLParser):
                 val = d.get(attr) or ""
                 if val.startswith("#"):
                     self.fragments.append(val[1:])
+                    if "os-noscript-link" in (d.get("class") or "").split():
+                        self.noscript_nav_fragments.append(val[1:])
                 elif val.startswith("./"):
                     self.local_refs.append(val[2:].split("#", 1)[0].split("?", 1)[0])
         for attr in ("aria-controls", "aria-labelledby", "aria-describedby", "aria-owns", "aria-activedescendant"):
@@ -445,7 +455,11 @@ class HTMLChecker(html.parser.HTMLParser):
                 self.aria_refs.append((attr, ref))
 
     def handle_endtag(self, tag):
-        if tag == "style":
+        if tag == "head":
+            self.in_head = False
+        elif tag == "noscript" and self.noscript_depth > 0:
+            self.noscript_depth -= 1
+        elif tag == "style":
             self.in_style = False
         elif tag == "svg" and self.svg_depth > 0:
             self.svg_depth -= 1
@@ -456,6 +470,8 @@ class HTMLChecker(html.parser.HTMLParser):
     def handle_data(self, data):
         if self.in_style:
             self.styles.append(data)
+            if self.in_head and self.noscript_depth > 0:
+                self.head_noscript_styles.append(data)
             if self.svg_depth > 0 and self.current_svg is not None:
                 for ref in SVG_URL_RE.findall(data):
                     self.current_svg["refs"].append(ref)
@@ -494,6 +510,113 @@ def check_css_theme_selectors(label, css_text):
         else:
             buf.append(ch)
 
+def parse_css_blocks(css_text):
+    cleaned = re.sub(r"/\*.*?\*/", "", css_text, flags=re.DOTALL)
+    blocks = []
+    i = 0
+    n = len(cleaned)
+    prelude_start = 0
+    while i < n:
+        ch = cleaned[i]
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < n:
+                if cleaned[i] == "\\":
+                    i += 2
+                    continue
+                if cleaned[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == ";":
+            prelude_start = i + 1
+            i += 1
+            continue
+        if ch == "{":
+            prelude = cleaned[prelude_start:i].strip()
+            depth = 1
+            body_start = i + 1
+            i += 1
+            while i < n and depth > 0:
+                c = cleaned[i]
+                if c in ('"', "'"):
+                    quote = c
+                    i += 1
+                    while i < n:
+                        if cleaned[i] == "\\":
+                            i += 2
+                            continue
+                        if cleaned[i] == quote:
+                            i += 1
+                            break
+                        i += 1
+                    continue
+                if c == "{":
+                    depth += 1
+                elif c == "}":
+                    depth -= 1
+                i += 1
+            blocks.append((prelude, cleaned[body_start : i - 1]))
+            prelude_start = i
+            continue
+        i += 1
+    return blocks
+
+def parse_css_declarations(body):
+    decls = {}
+    for part in body.split(";"):
+        if ":" not in part:
+            continue
+        prop, val = part.split(":", 1)
+        prop = prop.strip().lower()
+        val = re.sub(r"\s*!important\s*$", "", val.strip(), flags=re.IGNORECASE).lower()
+        if prop:
+            decls[prop] = val
+    return decls
+
+def check_no_js_os_panel_fallback(label, css_text):
+    panel_hidden_decls = {}
+    panels_decls = {}
+    tablist_decls = {}
+    noscript_nav_decls = {}
+    for prelude, body in parse_css_blocks(css_text):
+        if not prelude or prelude.startswith("@"):
+            continue
+        decls = parse_css_declarations(body)
+        selectors = [s.strip() for s in prelude.split(",") if s.strip()]
+        for sel in selectors:
+            if sel == ".os-panel[hidden]" or sel.endswith(" .os-panel[hidden]") or sel.endswith(">.os-panel[hidden]"):
+                panel_hidden_decls.update(decls)
+            if sel == ".os-panels" or sel.endswith(" .os-panels") or sel.endswith(">.os-panels"):
+                panels_decls.update(decls)
+            if sel == ".os-tablist" or sel.endswith(" .os-tablist") or sel.endswith(">.os-tablist"):
+                tablist_decls.update(decls)
+            if sel == ".os-noscript-nav" or sel.endswith(" .os-noscript-nav") or sel.endswith(">.os-noscript-nav"):
+                noscript_nav_decls.update(decls)
+    assert panel_hidden_decls.get("display") == "block", (
+        f"{label}: .os-panel[hidden] must set display: block (got {panel_hidden_decls!r})"
+    )
+    assert panel_hidden_decls.get("content-visibility") == "visible", (
+        f"{label}: .os-panel[hidden] must set content-visibility: visible (got {panel_hidden_decls!r})"
+    )
+    assert panel_hidden_decls.get("pointer-events") == "auto", (
+        f"{label}: .os-panel[hidden] must set pointer-events: auto (got {panel_hidden_decls!r})"
+    )
+    assert panels_decls.get("display") in ("flex", "grid") and "gap" in panels_decls, (
+        f"{label}: .os-panels must stack platform panels with flex/grid gap (got {panels_decls!r})"
+    )
+    assert tablist_decls.get("display") != "none", (
+        f"{label}: .os-tablist must not use display: none (breaks #install-macos/#install-windows anchors)"
+    )
+    assert tablist_decls.get("visibility") == "hidden", (
+        f"{label}: .os-tablist must collapse JS-only tab buttons with visibility: hidden (got {tablist_decls!r})"
+    )
+    assert noscript_nav_decls.get("display") in ("flex", "grid", "block"), (
+        f"{label}: .os-noscript-nav must reveal jump links in no-JS mode (got {noscript_nav_decls!r})"
+    )
+
 for page, content in (("index.html", index_html), ("404.html", not_found_html)):
     checker = HTMLChecker()
     checker.feed(content)
@@ -501,6 +624,7 @@ for page, content in (("index.html", index_html), ("404.html", not_found_html)):
     assert not checker.dup_ids, f"docs/{page}: duplicate IDs {checker.dup_ids}"
     assert checker.svg_depth == 0, f"docs/{page}: unclosed <svg> tag"
     assert not checker.in_style, f"docs/{page}: unclosed <style> tag"
+    assert checker.noscript_depth == 0, f"docs/{page}: unclosed <noscript> tag"
     if page == "index.html":
         for required_id in ("install", "install-macos", "install-windows", "panel-macos", "panel-windows", "sim-instructions"):
             assert required_id in checker.ids, f"docs/index.html: missing expected id #{required_id}"
@@ -531,6 +655,16 @@ for page, content in (("index.html", index_html), ("404.html", not_found_html)):
             ("hidden", "until-found"),
         ):
             assert required_pair in checker.attr_values, f"docs/index.html: missing expected attribute {required_pair[0]}={required_pair[1]!r}"
+    if page == "index.html":
+        assert checker.head_noscript_styles, "docs/index.html: missing <noscript><style> fallback in <head>"
+        head_noscript_css = "\n".join(checker.head_noscript_styles)
+        check_css_braces("docs/index.html <noscript><style>", head_noscript_css)
+        check_css_theme_selectors("docs/index.html <noscript><style>", head_noscript_css)
+        check_no_js_os_panel_fallback("docs/index.html <noscript><style>", head_noscript_css)
+        for required_noscript_target in ("panel-macos", "panel-windows"):
+            assert required_noscript_target in checker.noscript_nav_fragments, (
+                f"docs/index.html: missing .os-noscript-link jump link to #{required_noscript_target}"
+            )
     if page == "404.html":
         assert checker.inline_svgs, "docs/404.html: expected inline <svg> block"
     for idx, svg in enumerate(checker.inline_svgs, 1):
@@ -552,6 +686,20 @@ for page, content in (("index.html", index_html), ("404.html", not_found_html)):
 styles_css = (docs / "styles.css").read_text(encoding="utf-8")
 check_css_braces("docs/styles.css", styles_css)
 check_css_theme_selectors("docs/styles.css", styles_css)
+top_level_css_blocks = parse_css_blocks(styles_css)
+base_noscript_nav_decls = {}
+for prelude, body in top_level_css_blocks:
+    if not prelude or prelude.startswith("@"):
+        continue
+    if any(s.strip() == ".os-noscript-nav" for s in prelude.split(",")):
+        base_noscript_nav_decls.update(parse_css_declarations(body))
+assert base_noscript_nav_decls.get("display") == "none", (
+    f"docs/styles.css: .os-noscript-nav must default to display: none when JS is enabled (got {base_noscript_nav_decls!r})"
+)
+scripting_none_re = re.compile(r"^@media\s*\(\s*scripting\s*:\s*none\s*\)$", re.IGNORECASE)
+scripting_none_blocks = [body for prelude, body in top_level_css_blocks if scripting_none_re.fullmatch(prelude)]
+assert scripting_none_blocks, "docs/styles.css: missing @media (scripting: none) fallback"
+check_no_js_os_panel_fallback("docs/styles.css @media (scripting: none)", "\n".join(scripting_none_blocks))
 for rel in CSS_URL_RE.findall(styles_css):
     assert (docs / rel).is_file(), f"docs/styles.css: missing local asset docs/{rel}"
 PY
