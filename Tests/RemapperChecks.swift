@@ -175,6 +175,11 @@ private func checkEventDispatch(in directory: URL) throws {
 private func checkIdleAndTapDisabled(in directory: URL) throws {
     var current: [KeyboardMapping.Entry] = []
     var reads = 0
+    var nowNs: UInt64 = 10_000_000_000
+    let owned: KeyboardMapping.Entry = [
+        KeyboardMapping.sourceKey: KeyboardMapping.capsUsage,
+        KeyboardMapping.destinationKey: KeyboardMapping.reservedUsage,
+    ]
     let kbd = KeyboardMapping.Keyboard(
         id: "idle",
         readProperty: {
@@ -189,52 +194,130 @@ private func checkIdleAndTapDisabled(in directory: URL) throws {
     var wakes = 0
     let remapper = KeyRemapper(
         mapping: mapping, eventCollector: { a, _ in actions.append(a) },
-        acceptingInput: true, secureInputEnabled: { false })
+        acceptingInput: true, secureInputEnabled: { false }, uptimeNanoseconds: { nowNs })
     try remapper.updateSession(isActive: true)
     remapper.onInputSuspended = { error in if error is NoCapsError { errors += 1 } }
     remapper.onWakeFromIdle = { wakes += 1 }
+    func dispatch(_ key: Int, _ type: CGEventType, autorepeat: Bool = false) -> Bool {
+        remapper.handle(proxy: nil, type: type, event: keyboardEvent(key, type: type, autorepeat: autorepeat)) == nil
+    }
 
+    // Active typing and rapid Caps taps within the 1 s cooldown trigger zero IOKit reads.
     reads = 0
-    for _ in 0..<10 { try remapper.verifyMapping() }
-    assert(reads == 1 && !remapper.isIdle && wakes == 0)
-    try remapper.verifyMapping()
-    assert(reads == 2 && remapper.isIdle && wakes == 0)
-    try remapper.verifyMapping(afterIdleInterval: true)
-    assert(reads == 3 && remapper.isIdle)
+    assert(!remapper.isIdle && !remapper.isKeyPressed && !remapper.consumeRecentInput())
+    assert(!dispatch(kVK_ANSI_A, .keyDown) && !dispatch(kVK_ANSI_A, .keyUp))
+    assert(
+        reads == 0 && !remapper.isIdle && wakes == 0 && remapper.consumeRecentInput() && !remapper.consumeRecentInput())
+    nowNs += 999_999_999
+    assert(dispatch(kVK_F20, .keyDown) && dispatch(kVK_F20, .keyUp))
+    assert(reads == 0 && actions == [.escape, .escape])
 
-    // Ordinary key wakes timer once; competing edit during idle is caught synchronously on Caps press.
+    // Once the 1 s cooldown elapses, initial F20 keyDown verifies synchronously; autorepeat does not.
+    actions.removeAll()
+    nowNs += 1
+    assert(dispatch(kVK_F20, .keyDown) && reads == 1 && remapper.isKeyPressed)
+    nowNs += 2_000_000_000
+    assert(dispatch(kVK_F20, .keyDown, autorepeat: true) && reads == 1)
+    assert(!remapper.enterIdle() && !remapper.isIdle)
+    assert(!dispatch(kVK_ANSI_A, .keyDown) && actions == [.controlDown])
+    assert(dispatch(kVK_F20, .keyUp) && actions == [.controlDown, .controlUp] && !remapper.isKeyPressed)
+
+    // Entering Deep Idle performs zero reads and arms needsMappingVerify; ordinary key wakes with zero reads.
+    assert(remapper.enterIdle() && remapper.isIdle && !remapper.enterIdle() && reads == 1 && wakes == 0)
+    nowNs += 100_000_000
+    assert(!dispatch(kVK_ANSI_A, .keyDown) && reads == 1 && !remapper.isIdle && wakes == 1)
+    assert(remapper.consumeRecentInput())
+    // First F20 keyDown after Deep Idle verifies synchronously even within the 1 s cooldown.
+    actions.removeAll()
+    assert(dispatch(kVK_F20, .keyDown) && reads == 2)
+    assert(dispatch(kVK_F20, .keyUp) && actions == [.escape, .escape])
+
+    // Hold after Deep Idle recreates the hold timer and promotes cleanly.
+    assert(remapper.enterIdle() && remapper.isIdle)
+    actions.removeAll()
+    nowNs += 100_000_000
+    assert(dispatch(kVK_F20, .keyDown) && reads == 3 && !remapper.isIdle && wakes == 2)
+    waitOnMainRunLoop { actions == [.controlDown] }
+    assert(actions == [.controlDown])
+    assert(dispatch(kVK_F20, .keyUp) && actions == [.controlDown, .controlUp])
+
+    // On-demand verifyMapping() checks immediately without waking Deep Idle and refreshes cooldown.
+    assert(remapper.enterIdle() && remapper.isIdle)
+    nowNs += 100_000_000
+    try remapper.verifyMapping()
+    assert(reads == 4 && remapper.isIdle && wakes == 2)
+    actions.removeAll()
+    nowNs += 100_000_000
+    assert(dispatch(kVK_F20, .keyDown) && reads == 4 && !remapper.isIdle && wakes == 3)
+    assert(dispatch(kVK_F20, .keyUp) && actions == [.escape, .escape])
+
+    // Competing edits during Deep Idle are caught by verifyMapping() and synchronously on F20 keyDown.
+    assert(remapper.enterIdle() && remapper.isIdle)
     current = []
-    assert(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_ANSI_A, type: .keyDown)) != nil)
-    assert(!remapper.isIdle && wakes == 1 && reads == 3)
-    assert(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown)) != nil)
-    assert(reads == 4)
+    expectMappingError { try remapper.verifyMapping() }
+    assert(reads == 5 && remapper.isIdle)
+    current = [owned]
+    try remapper.verifyMapping()
+    assert(reads == 6 && remapper.isIdle)
+    assert(!dispatch(kVK_ANSI_A, .keyDown) && !remapper.isIdle && wakes == 4)
+    assert(remapper.enterIdle() && remapper.isIdle)
+    current = []
+    nowNs += 100_000_000
+    assert(!dispatch(kVK_ANSI_A, .keyDown) && !remapper.isIdle && wakes == 5 && reads == 6)
+    assert(!dispatch(kVK_F20, .keyDown) && reads == 7)
+    waitOnMainRunLoop { errors == 1 }
+    assert(errors == 1 && !remapper.enterIdle())
+    try remapper.stop()
+
+    // Competing edits during active typing are caught once the 1 s cooldown elapses.
+    current = []
+    _ = try mapping.apply()
+    reads = 0
+    errors = 0
+    actions.removeAll()
+    let activeRemapper = KeyRemapper(
+        mapping: mapping, eventCollector: { a, _ in actions.append(a) },
+        acceptingInput: true, secureInputEnabled: { false }, uptimeNanoseconds: { nowNs })
+    try activeRemapper.updateSession(isActive: true)
+    activeRemapper.onInputSuspended = { error in if error is NoCapsError { errors += 1 } }
+    let activeA = keyboardEvent(kVK_ANSI_A, type: .keyDown)
+    assert(activeRemapper.handle(proxy: nil, type: .keyDown, event: activeA)?.takeUnretainedValue() === activeA)
+    current = []
+    nowNs += 1_000_000_000
+    let conflictDown = keyboardEvent(kVK_F20, type: .keyDown)
+    assert(
+        activeRemapper.handle(proxy: nil, type: .keyDown, event: conflictDown)?.takeUnretainedValue() === conflictDown)
+    assert(reads == 1 && actions.isEmpty)
     waitOnMainRunLoop { errors == 1 }
     assert(errors == 1)
+    try activeRemapper.stop()
 
-    // Tap-disabled releases held Control and notifies once.
-    var held = KeyBehavior()
-    held.press(at: 0)
-    _ = held.promote()
-    var tapRefreshes = 0
-    var tapDelivered: [CGEvent] = []
-    actions.removeAll()
-    let tapRemapper = KeyRemapper(
-        mapping: mapping, behavior: held,
-        eventCollector: {
-            actions.append($0)
-            tapDelivered.append($1)
-        })
-    try tapRemapper.updateSession(isActive: true)
-    tapRemapper.onInputSuspended = { error in
-        assert(error == nil)
-        tapRefreshes += 1
+    // Both tap-disabled paths release held Control and notify once.
+    for tapDisabled in [CGEventType.tapDisabledByTimeout, .tapDisabledByUserInput] {
+        var held = KeyBehavior()
+        held.press(at: 0)
+        _ = held.promote()
+        var tapRefreshes = 0
+        var tapDelivered: [CGEvent] = []
+        actions.removeAll()
+        let tapRemapper = KeyRemapper(
+            mapping: mapping, behavior: held,
+            eventCollector: {
+                actions.append($0)
+                tapDelivered.append($1)
+            })
+        try tapRemapper.updateSession(isActive: true)
+        tapRemapper.onInputSuspended = { error in
+            assert(error == nil)
+            tapRefreshes += 1
+        }
+        let ev = keyboardEvent(kVK_F20, type: .keyDown)
+        assert(tapRemapper.handle(proxy: nil, type: tapDisabled, event: ev)?.takeUnretainedValue() === ev)
+        assert(actions == [.controlUp] && tapDelivered.count == 1)
+        assertControlEvents(tapDelivered)
+        waitOnMainRunLoop { tapRefreshes == 1 }
+        assert(tapRefreshes == 1)
     }
-    let ev = keyboardEvent(kVK_F20, type: .keyDown)
-    assert(tapRemapper.handle(proxy: nil, type: .tapDisabledByTimeout, event: ev)?.takeUnretainedValue() === ev)
-    assert(actions == [.controlUp] && tapDelivered.count == 1)
-    assertControlEvents(tapDelivered)
-    waitOnMainRunLoop { tapRefreshes == 1 }
-    assert(tapRefreshes == 1)
 }
 
 private func assertControlEvents(_ events: [CGEvent]) {

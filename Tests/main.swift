@@ -125,6 +125,27 @@ private func checkKeyboardMapping(in directory: URL) throws {
     assert(current == ["first": [unrelated, caps], "second": [unrelated]])
     assert(!FileManager.default.fileExists(atPath: journalURL.path))
 
+    // Stale boot-session journals are ignored and removed on restore.
+    let staleFields: [String: Any] = [
+        "bootSession": "00000000-0000-0000-0000-000000000000", "originalCaps": ["first": [caps]],
+    ]
+    let staleData = try PropertyListSerialization.data(fromPropertyList: staleFields, format: .xml, options: 0)
+    try staleData.write(to: journalURL)
+    let staleRecovery = KeyboardMapping(journalPath: journalURL.path, keyboards: { keyboards })
+    try staleRecovery.restore()
+    assert(!FileManager.default.fileExists(atPath: journalURL.path))
+
+    // Empty and corrupt non-plist journals fail apply() and restore() without modifying or deleting the file.
+    for corrupt in [Data(), Data("not a plist".utf8)] {
+        try corrupt.write(to: journalURL)
+        let corruptMapping = KeyboardMapping(journalPath: journalURL.path, keyboards: { keyboards })
+        expectMappingError { _ = try corruptMapping.apply() }
+        expectMappingError { try corruptMapping.restore() }
+        let retained = try Data(contentsOf: journalURL)
+        assert(retained == corrupt)
+    }
+    try FileManager.default.removeItem(at: journalURL)
+
     // Blocked journal write must abort before touching the keyboard.
     let blockedDir = directory.appendingPathComponent("blocked")
     try Data("x".utf8).write(to: blockedDir)

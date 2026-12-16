@@ -50,7 +50,7 @@ for architecture in "${architectures[@]}"; do
     binaries+=("$binary")
     "${compiler[@]}" -module-cache-path ".build/ModuleCache/$architecture" \
         -target "${architecture}-apple-macosx13.0" \
-        -O -whole-module-optimization \
+        -Osize -whole-module-optimization \
         -Xfrontend -disable-force-load-symbols \
         -Xfrontend -disable-reflection-metadata \
         -Xlinker -dead_strip \
