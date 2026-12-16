@@ -50,7 +50,7 @@ bool escapeReleasePending = false;
 bool safetyTimerRunning = false;
 UINT safetyTimerInterval = 0;
 bool enabled = true;
-bool sessionActive = true;
+bool sessionActive = false;
 bool sleeping = false;
 bool endingSession = false;
 bool modalUiOpen = false;
@@ -118,6 +118,7 @@ decltype(&RegisterDeviceNotificationW) registerDeviceNotification = RegisterDevi
 decltype(&UnregisterDeviceNotification) unregisterDeviceNotification = UnregisterDeviceNotification;
 decltype(&WTSQuerySessionInformationW) wtsQuerySessionInformation = WTSQuerySessionInformationW;
 decltype(&WTSFreeMemory) wtsFreeMemory = WTSFreeMemory;
+decltype(&WTSRegisterSessionNotification) wtsRegisterSessionNotification = WTSRegisterSessionNotification;
 decltype(&WTSUnRegisterSessionNotification) wtsUnRegisterSessionNotification = WTSUnRegisterSessionNotification;
 decltype(&PostQuitMessage) postQuitMessage = PostQuitMessage;
 #else
@@ -160,6 +161,7 @@ decltype(&PostQuitMessage) postQuitMessage = PostQuitMessage;
 #define unregisterDeviceNotification UnregisterDeviceNotification
 #define wtsQuerySessionInformation WTSQuerySessionInformationW
 #define wtsFreeMemory WTSFreeMemory
+#define wtsRegisterSessionNotification WTSRegisterSessionNotification
 #define wtsUnRegisterSessionNotification WTSUnRegisterSessionNotification
 #define postQuitMessage PostQuitMessage
 #endif
@@ -338,7 +340,7 @@ void trimWorkingSet() {
 }
 
 void CALLBACK desktopSwitched(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
-    if ((!enabled || !sessionActive || sleeping || endingSession)
+    if ((!enabled || !sessionNotificationRegistered || !sessionActive || sleeping || endingSession)
         && !hook && !behavior.isPressed() && !control.syntheticLeftDown && !escapeReleasePending) {
         return;
     }
@@ -349,9 +351,13 @@ UINT safetyTimerIntervalNeeded() noexcept {
     // Pending presses are bounded by holdTimer (180 ms), which checks the input desktop first.
     // Never depend on a desktop notification for held Control, failed release, or input recovery.
     if (behavior.isHoldingControl() || control.syntheticLeftDown || escapeReleasePending) return fastSafetyInterval;
-    if (enabled && sessionActive && !sleeping && !endingSession && !acceptingInput) return fastSafetyInterval;
-    // Poll less frequently when only retrying tray registration or when SetWinEventHook failed.
-    if (!endingSession && (!trayRegistered || (enabled && sessionActive && !sleeping && !desktopHook))) {
+    if (enabled && sessionNotificationRegistered && sessionActive && !sleeping && !endingSession && !acceptingInput) {
+        return fastSafetyInterval;
+    }
+    // Poll less frequently when retrying tray/session registration or when SetWinEventHook failed.
+    if (!endingSession
+        && (!trayRegistered
+            || (enabled && !sleeping && (!sessionNotificationRegistered || (sessionActive && !desktopHook))))) {
         return slowSafetyInterval;
     }
     return 0;
@@ -704,11 +710,12 @@ bool toggleLogin() {
 const wchar_t* trayStatusText() noexcept {
     if (lastError) return L"Needs attention";
     if (!enabled) return L"Paused";
+    if (!sessionNotificationRegistered) return L"Waiting for your session";
     return acceptingInput ? L"Active" : L"Waiting for your desktop";
 }
 
 bool trayShowsActiveIcon() noexcept {
-    return enabled && acceptingInput && !lastError;
+    return enabled && sessionNotificationRegistered && acceptingInput && !lastError;
 }
 
 HICON currentTrayIcon() noexcept {
@@ -826,8 +833,35 @@ void stopHook() {
     hook = nullptr;
 }
 
+bool querySessionIsActive() noexcept {
+    LPWSTR sessionData = nullptr;
+    DWORD sessionBytes = 0;
+    const bool active = wtsQuerySessionInformation(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
+                                                   WTSConnectState, &sessionData, &sessionBytes) != FALSE
+        && sessionData != nullptr
+        && sessionBytes >= sizeof(WTS_CONNECTSTATE_CLASS)
+        && *reinterpret_cast<const WTS_CONNECTSTATE_CLASS*>(sessionData) == WTSActive;
+    if (sessionData) wtsFreeMemory(sessionData);
+    return active;
+}
+
+bool ensureSessionMonitoring(HWND handle) noexcept {
+    if (sessionNotificationRegistered) return true;
+    if (!handle || wtsRegisterSessionNotification(handle, NOTIFY_FOR_THIS_SESSION) == FALSE) {
+        sessionActive = false;
+        return false;
+    }
+    sessionNotificationRegistered = true;
+    sessionActive = querySessionIsActive();
+    return true;
+}
+
 void refresh(bool allowTrim) {
-    bool canRemap = enabled && sessionActive && !sleeping && !endingSession && inputDesktopIsActive();
+    if (enabled && !sleeping && !endingSession && !sessionNotificationRegistered && window) {
+        ensureSessionMonitoring(window);
+    }
+    bool canRemap = enabled && sessionNotificationRegistered && sessionActive && !sleeping && !endingSession
+        && inputDesktopIsActive();
     if (canRemap && (getKeyState(VK_CAPITAL) & 1)) {
         setFailure(capsLockOnError);
         canRemap = false;
@@ -901,18 +935,6 @@ bool handlePowerBroadcast(WPARAM event) {
     return true;
 }
 
-bool querySessionIsActive() noexcept {
-    LPWSTR sessionData = nullptr;
-    DWORD sessionBytes = 0;
-    const bool active = wtsQuerySessionInformation(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
-                                                   WTSConnectState, &sessionData, &sessionBytes) != FALSE
-        && sessionData != nullptr
-        && sessionBytes >= sizeof(WTS_CONNECTSTATE_CLASS)
-        && *reinterpret_cast<const WTS_CONNECTSTATE_CLASS*>(sessionData) == WTSActive;
-    if (sessionData) wtsFreeMemory(sessionData);
-    return active;
-}
-
 bool registerPowerNotifications(HWND handle) noexcept {
     if (!handle || powerNotify) return powerNotify != nullptr;
     powerNotify = registerSuspendResumeNotification(handle, DEVICE_NOTIFY_WINDOW_HANDLE);
@@ -967,7 +989,7 @@ void showMenu(WPARAM anchor) {
     if (!menu) return;
     // Recover from a missed resume or session-activate broadcast when the user opens the tray menu.
     if (sleeping) sleeping = false;
-    if (!sessionActive && querySessionIsActive()) sessionActive = true;
+    if (sessionNotificationRegistered && !sessionActive && querySessionIsActive()) sessionActive = true;
     if (!behavior.isPressed() && !capsDown
         && (enabled || hook || control.syntheticLeftDown || escapeReleasePending || !trayRegistered)) {
         refresh(false);
@@ -1138,7 +1160,6 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
 }
 
 int run(HINSTANCE instance) {
-    sessionActive = querySessionIsActive();
     WNDCLASSW type{};
     type.lpfnWndProc = windowProcedure;
     type.hInstance = instance;
@@ -1154,14 +1175,8 @@ int run(HINSTANCE instance) {
         if (window) destroyWindow(window);
         return 1;
     }
-    if (!WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION)) {
-        enabled = false;
-        messageBox(window, L"Windows could not monitor session changes safely.", L"NoCaps", MB_OK | MB_ICONERROR);
-        destroyWindow(window);
-        return 1;
-    }
-    sessionNotificationRegistered = true;
     taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    ensureSessionMonitoring(window);
     desktopHook = SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, nullptr,
                                   desktopSwitched, 0, 0, WINEVENT_OUTOFCONTEXT);
     registerPowerNotifications(window);

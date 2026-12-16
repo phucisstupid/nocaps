@@ -87,6 +87,11 @@ WTS_CONNECTSTATE_CLASS fakeSessionState = WTSActive;
 DWORD fakeSessionBytesOverride = sizeof(WTS_CONNECTSTATE_CLASS);
 bool wtsQueryReturnsNullBuffer = false;
 int wtsQueryCalls = 0, wtsFreeCalls = 0;
+bool wtsRegisterSucceeds = true;
+int wtsRegisterCalls = 0;
+HWND lastWtsRegisterWindow = nullptr;
+DWORD lastWtsRegisterFlags = 0;
+HWND lastWtsUnregisterWindow = nullptr;
 
 HDESK fakeInputDesk() { return reinterpret_cast<HDESK>(&fakeInputDesktop); }
 HDESK fakeThreadDesk() { return reinterpret_cast<HDESK>(&fakeThreadDesktop); }
@@ -337,8 +342,15 @@ void WINAPI mockWtsFreeMemory(PVOID memory) {
     assert(memory == &fakeSessionState);
     ++wtsFreeCalls;
 }
-BOOL WINAPI mockWtsUnRegisterSessionNotification(HWND) {
+BOOL WINAPI mockWtsRegisterSessionNotification(HWND handle, DWORD flags) {
+    ++wtsRegisterCalls;
+    lastWtsRegisterWindow = handle;
+    lastWtsRegisterFlags = flags;
+    return wtsRegisterSucceeds ? TRUE : FALSE;
+}
+BOOL WINAPI mockWtsUnRegisterSessionNotification(HWND handle) {
     ++wtsUnregisterCalls;
+    lastWtsUnregisterWindow = handle;
     return TRUE;
 }
 void WINAPI mockPostQuitMessage(int exitCode) {
@@ -349,8 +361,8 @@ void WINAPI mockPostQuitMessage(int exitCode) {
 void resetCheck() {
     behavior = KeyBehavior{};
     control = ControlState{};
-    acceptingInput = enabled = sessionActive = true;
-    sleeping = endingSession = modalUiOpen = sessionNotificationRegistered = capsDown = escapeReleasePending = safetyTimerRunning = false;
+    acceptingInput = enabled = sessionActive = sessionNotificationRegistered = true;
+    sleeping = endingSession = modalUiOpen = capsDown = escapeReleasePending = safetyTimerRunning = false;
     safetyTimerInterval = 0;
     lastError = nullptr;
     trayRegistered = true;
@@ -434,6 +446,11 @@ void resetCheck() {
     fakeSessionBytesOverride = sizeof(WTS_CONNECTSTATE_CLASS);
     wtsQueryReturnsNullBuffer = false;
     wtsQueryCalls = wtsFreeCalls = 0;
+    wtsRegisterSucceeds = true;
+    wtsRegisterCalls = 0;
+    lastWtsRegisterWindow = nullptr;
+    lastWtsRegisterFlags = 0;
+    lastWtsUnregisterWindow = nullptr;
 }
 
 void setAsyncKeyDown(DWORD vk, bool down) {
@@ -508,6 +525,7 @@ int main() {
     unregisterDeviceNotification = mockUnregisterDeviceNotification;
     wtsQuerySessionInformation = mockWtsQuerySessionInformation;
     wtsFreeMemory = mockWtsFreeMemory;
+    wtsRegisterSessionNotification = mockWtsRegisterSessionNotification;
     wtsUnRegisterSessionNotification = mockWtsUnRegisterSessionNotification;
     postQuitMessage = mockPostQuitMessage;
 
@@ -2377,13 +2395,13 @@ int main() {
     sessionNotificationRegistered = true;
     assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
     assert(control.syntheticLeftDown && safetyTimerRunning);
-    assert(windowProcedure(nullptr, WM_DESTROY, 0, 0) == 0);
+    assert(windowProcedure(fakeWindow(), WM_DESTROY, 0, 0) == 0);
     assert(hook == nullptr && hookUninstalls == 1 && !control.syntheticLeftDown);
     assert(desktopHook == nullptr && unhookWinEventCalls == 1);
     assert(powerNotify == nullptr && unregisterPowerCalls == 1);
     assert(deviceNotify == nullptr && unregisterDeviceCalls == 1);
     assert(!safetyTimerRunning && safetyTimerKills == 1);
-    assert(!sessionNotificationRegistered && wtsUnregisterCalls == 1);
+    assert(!sessionNotificationRegistered && wtsUnregisterCalls == 1 && lastWtsUnregisterWindow == fakeWindow());
     assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_DELETE);
     assert(!trayRegistered && lastTrayTip[0] == L'\0' && lastTrayIcon == nullptr);
     assert(activeIcon == nullptr && pausedIcon == nullptr && iconDpi == 0);
@@ -2391,19 +2409,246 @@ int main() {
            && destroyedIcons[0] == initialActive && destroyedIcons[1] == initialPaused);
     assert(postQuitMessageCalls == 1 && lastQuitCode == 0);
 
-    // WM_DESTROY with pausedIcon fallback (nullptr) and unregistered power/device notifications skips those cleanups cleanly.
+    // WM_DESTROY with pausedIcon fallback (nullptr) and unregistered power/device/session notifications skips those cleanups cleanly.
     resetCheck();
     powerNotify = nullptr;
     deviceNotify = nullptr;
+    sessionNotificationRegistered = false;
     activeIcon = initialActive;
     pausedIcon = nullptr;
     iconDpi = 96;
-    assert(windowProcedure(nullptr, WM_DESTROY, 0, 0) == 0);
+    assert(windowProcedure(fakeWindow(), WM_DESTROY, 0, 0) == 0);
     assert(powerNotify == nullptr && unregisterPowerCalls == 0);
     assert(deviceNotify == nullptr && unregisterDeviceCalls == 0);
+    assert(!sessionNotificationRegistered && wtsUnregisterCalls == 0 && lastWtsUnregisterWindow == nullptr);
     assert(activeIcon == nullptr && pausedIcon == nullptr && iconDpi == 0);
     assert(destroyIconCalls == 1 && destroyedIcons.size() == 1 && destroyedIcons[0] == initialActive);
     assert(postQuitMessageCalls == 1 && lastQuitCode == 0);
+
+    // 10. Graceful WTS session-monitoring registration retry (early Launch at Login before TermSrv binds).
+    // Direct ensureSessionMonitoring: null handle, failure, success (active & disconnected), and idempotency.
+    resetCheck();
+    sessionNotificationRegistered = false;
+    sessionActive = true;
+    assert(!ensureSessionMonitoring(nullptr));
+    assert(!sessionNotificationRegistered && !sessionActive && wtsRegisterCalls == 0 && wtsQueryCalls == 0);
+    wtsRegisterSucceeds = false;
+    sessionActive = true;
+    assert(!ensureSessionMonitoring(fakeWindow()));
+    assert(!sessionNotificationRegistered && !sessionActive);
+    assert(wtsRegisterCalls == 1 && lastWtsRegisterWindow == fakeWindow()
+           && lastWtsRegisterFlags == static_cast<DWORD>(NOTIFY_FOR_THIS_SESSION));
+    assert(wtsQueryCalls == 0 && wtsFreeCalls == 0);
+    wtsRegisterSucceeds = true;
+    fakeSessionState = WTSActive;
+    assert(ensureSessionMonitoring(fakeWindow()));
+    assert(sessionNotificationRegistered && sessionActive && wtsRegisterCalls == 2 && wtsQueryCalls == 1 && wtsFreeCalls == 1);
+    // Already registered -> idempotent no-op without re-registering or re-querying WTS.
+    assert(ensureSessionMonitoring(fakeWindow()) && ensureSessionMonitoring(nullptr));
+    assert(wtsRegisterCalls == 2 && wtsQueryCalls == 1 && wtsFreeCalls == 1);
+    sessionNotificationRegistered = false;
+    sessionActive = true;
+    fakeSessionState = WTSDisconnected;
+    assert(ensureSessionMonitoring(fakeWindow()));
+    assert(sessionNotificationRegistered && !sessionActive && wtsRegisterCalls == 3 && wtsQueryCalls == 2 && wtsFreeCalls == 2);
+
+    // Startup WTS registration failure stays safely paused without modal or hook, arms slowSafetyInterval,
+    // shows paused tray icon + "Waiting for your session", and recovers automatically on WM_TIMER(safetyTimer).
+    resetCheck();
+    window = fakeWindow();
+    sessionNotificationRegistered = false;
+    sessionActive = false;
+    acceptingInput = false;
+    hook = nullptr;
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    resetTrayState();
+    wtsRegisterSucceeds = false;
+    assert(!ensureSessionMonitoring(window));
+    refresh();
+    assert(enabled && !sessionNotificationRegistered && !sessionActive && !acceptingInput);
+    assert(hook == nullptr && hookInstalls == 0 && messageBoxCalls == 0 && lastError == nullptr);
+    assert(wtsRegisterCalls == 2 && wtsQueryCalls == 0);
+    assert(safetyTimerRunning && safetyTimerInterval == slowSafetyInterval
+           && lastSafetyInterval == slowSafetyInterval && lastSafetyTolerance == slowSafetyTolerance);
+    assert(trayRegistered && !trayShowsActiveIcon() && wideStringsEqual(trayStatusText(), L"Waiting for your session"));
+    assert(trayCalls.size() == 2 && trayCalls[0].message == NIM_ADD && trayCalls[0].icon == initialPaused
+           && trayCalls[0].tip == std::wstring(appTitle) + L" - Waiting for your session"
+           && trayCalls[1].message == NIM_SETVERSION);
+    // desktopSwitched stays quiet while waiting for TermSrv.
+    postedMessages.clear();
+    desktopSwitched(nullptr, EVENT_SYSTEM_DESKTOPSWITCH, nullptr, 0, 0, 0, 0);
+    assert(postedMessages.empty());
+    // Subsequent WM_TIMER retry succeeds -> queries WTSActive, installs hook, stops safety timer, switches to active icon.
+    wtsRegisterSucceeds = true;
+    fakeSessionState = WTSActive;
+    assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+    assert(sessionNotificationRegistered && sessionActive && acceptingInput && hook == fakeKeyHook() && hookInstalls == 1);
+    assert(wtsRegisterCalls == 3 && lastWtsRegisterWindow == fakeWindow()
+           && lastWtsRegisterFlags == static_cast<DWORD>(NOTIFY_FOR_THIS_SESSION));
+    assert(wtsQueryCalls == 1 && wtsFreeCalls == 1 && messageBoxCalls == 0 && workingSetTrims == 0);
+    assert(!safetyTimerRunning && safetyTimerKills == 1);
+    assert(trayShowsActiveIcon() && wideStringsEqual(trayStatusText(), L"Active"));
+    assert(trayCalls.size() == 3 && trayCalls[2].message == NIM_MODIFY
+           && trayCalls[2].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[2].icon == initialActive && trayCalls[2].tip == std::wstring(appTitle) + L" - Active");
+
+    // WTS retry succeeding while session is disconnected/locked (WTSDisconnected) stays safely paused without hook,
+    // stops polling until WM_WTSSESSION_CHANGE unlock arrives, and activates cleanly upon unlock.
+    resetCheck();
+    window = fakeWindow();
+    sessionNotificationRegistered = false;
+    sessionActive = false;
+    acceptingInput = false;
+    hook = nullptr;
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    resetTrayState();
+    wtsRegisterSucceeds = false;
+    refresh();
+    assert(!sessionNotificationRegistered && !sessionActive && !acceptingInput && hook == nullptr);
+    assert(safetyTimerRunning && safetyTimerInterval == slowSafetyInterval && trayCalls.size() == 2);
+    wtsRegisterSucceeds = true;
+    fakeSessionState = WTSDisconnected;
+    assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+    assert(sessionNotificationRegistered && !sessionActive && enabled && !acceptingInput);
+    assert(hook == nullptr && hookInstalls == 0 && wtsQueryCalls == 1 && wtsFreeCalls == 1);
+    assert(!safetyTimerRunning && safetyTimerKills == 1 && workingSetTrims == 1 && messageBoxCalls == 0);
+    assert(!trayShowsActiveIcon() && wideStringsEqual(trayStatusText(), L"Waiting for your desktop"));
+    assert(trayCalls.size() == 3 && trayCalls[2].message == NIM_MODIFY
+           && trayCalls[2].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[2].tip == std::wstring(appTitle) + L" - Waiting for your desktop");
+    assert(windowProcedure(fakeWindow(), WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, 0) == 0);
+    assert(sessionActive && acceptingInput && hook == fakeKeyHook() && hookInstalls == 1 && !safetyTimerRunning);
+    assert(trayShowsActiveIcon() && trayCalls.size() == 4 && trayCalls[3].icon == initialActive
+           && trayCalls[3].tip == std::wstring(appTitle) + L" - Active");
+
+    // WTS retry succeeding on Winlogon/UAC desktop transitions slowSafetyInterval -> fastSafetyInterval without hooking.
+    resetCheck();
+    window = fakeWindow();
+    sessionNotificationRegistered = false;
+    sessionActive = false;
+    acceptingInput = false;
+    hook = nullptr;
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    resetTrayState();
+    wtsRegisterSucceeds = false;
+    fakeInputDesktop = L"Winlogon";
+    refresh();
+    assert(!sessionNotificationRegistered && safetyTimerRunning && safetyTimerInterval == slowSafetyInterval);
+    wtsRegisterSucceeds = true;
+    fakeSessionState = WTSActive;
+    assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+    assert(sessionNotificationRegistered && sessionActive && !acceptingInput && hook == nullptr);
+    assert(safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
+    assert(wideStringsEqual(trayStatusText(), L"Waiting for your desktop"));
+    fakeInputDesktop = L"Default";
+    assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+    assert(acceptingInput && hook == fakeKeyHook() && !safetyTimerRunning);
+
+    // showMenu() while !sessionNotificationRegistered must NOT force sessionActive = true without session notifications,
+    // and instead delegates registration retry to refresh(false) -> ensureSessionMonitoring(window).
+    resetCheck();
+    window = fakeWindow();
+    sessionNotificationRegistered = false;
+    sessionActive = false;
+    acceptingInput = false;
+    hook = nullptr;
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialPaused;
+    formatTrayTip(lastTrayTip, L"Waiting for your session");
+    wtsRegisterSucceeds = false;
+    fakeSessionState = WTSActive;
+    fakeTrackCommand = 0;
+    assert(windowProcedure(fakeWindow(), trayMessage, packAnchor(120, 220), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(!sessionNotificationRegistered && !sessionActive && !acceptingInput && hook == nullptr && hookInstalls == 0);
+    assert(wtsRegisterCalls == 1 && wtsQueryCalls == 0 && safetyTimerRunning && safetyTimerInterval == slowSafetyInterval);
+    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Waiting for your session");
+    // Now TermSrv is ready and sleeping was stale: opening the menu heals sleeping, registers WTS, and activates immediately.
+    wtsRegisterSucceeds = true;
+    sleeping = true;
+    assert(windowProcedure(fakeWindow(), trayMessage, packAnchor(125, 225), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(!sleeping && sessionNotificationRegistered && sessionActive && acceptingInput && hook == fakeKeyHook() && hookInstalls == 1);
+    assert(wtsRegisterCalls == 2 && wtsQueryCalls == 1 && wtsFreeCalls == 1 && !safetyTimerRunning);
+    assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_MODIFY
+           && trayCalls[0].icon == initialActive && trayCalls[0].tip == std::wstring(appTitle) + L" - Active");
+    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Active");
+
+    // showMenu() while !sessionNotificationRegistered when WTS registers but session is disconnected stays safely paused.
+    resetCheck();
+    window = fakeWindow();
+    sessionNotificationRegistered = false;
+    sessionActive = false;
+    acceptingInput = false;
+    hook = nullptr;
+    wtsRegisterSucceeds = true;
+    fakeSessionState = WTSDisconnected;
+    fakeTrackCommand = 0;
+    assert(windowProcedure(fakeWindow(), trayMessage, packAnchor(126, 226), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(sessionNotificationRegistered && !sessionActive && !acceptingInput && hook == nullptr && hookInstalls == 0);
+    assert(wtsRegisterCalls == 1 && wtsQueryCalls == 1 && wtsFreeCalls == 1 && !safetyTimerRunning);
+    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Waiting for your desktop");
+
+    // Intentionally paused (!enabled) while !sessionNotificationRegistered skips WTS calls and polling until re-enabled.
+    resetCheck();
+    window = fakeWindow();
+    enabled = false;
+    sessionNotificationRegistered = false;
+    sessionActive = false;
+    acceptingInput = false;
+    hook = nullptr;
+    wtsRegisterSucceeds = false;
+    assert(safetyTimerIntervalNeeded() == 0);
+    assert(windowProcedure(fakeWindow(), trayMessage, packAnchor(127, 227), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(!enabled && !sessionNotificationRegistered && !sessionActive && wtsRegisterCalls == 0 && wtsQueryCalls == 0);
+    assert(!safetyTimerRunning && menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Paused");
+    // Re-enabling while TermSrv is still unavailable enters Waiting for your session quietly without an error modal.
+    assert(windowProcedure(fakeWindow(), WM_COMMAND, MAKEWPARAM(toggleCommand, 0), 0) == 0);
+    assert(enabled && !sessionNotificationRegistered && !sessionActive && !acceptingInput && hook == nullptr);
+    assert(wtsRegisterCalls == 1 && messageBoxCalls == 0 && lastError == nullptr);
+    assert(safetyTimerRunning && safetyTimerInterval == slowSafetyInterval);
+
+    // Sleep, shutdown, TaskbarCreated, and defense-in-depth invariants while !sessionNotificationRegistered.
+    resetCheck();
+    window = fakeWindow();
+    sessionNotificationRegistered = false;
+    sessionActive = false;
+    acceptingInput = false;
+    hook = nullptr;
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    wtsRegisterSucceeds = false;
+    refresh();
+    assert(safetyTimerRunning && safetyTimerInterval == slowSafetyInterval && wtsRegisterCalls == 1);
+    assert(handlePowerBroadcast(PBT_APMSUSPEND));
+    assert(sleeping && !safetyTimerRunning && wtsRegisterCalls == 1 && workingSetTrims == 1);
+    assert(handlePowerBroadcast(PBT_APMRESUMEAUTOMATIC));
+    assert(!sleeping && safetyTimerRunning && safetyTimerInterval == slowSafetyInterval && wtsRegisterCalls == 2);
+    assert(windowProcedure(fakeWindow(), WM_QUERYENDSESSION, 0, 0) == TRUE);
+    assert(endingSession && !safetyTimerRunning && safetyTimerIntervalNeeded() == 0);
+    assert(windowProcedure(fakeWindow(), WM_ENDSESSION, FALSE, 0) == 0);
+    assert(!endingSession && safetyTimerRunning && safetyTimerInterval == slowSafetyInterval && wtsRegisterCalls == 3);
+    // Explorer restart (TaskbarCreated) while waiting for TermSrv re-adds paused tray icon and retries WTS.
+    taskbarCreated = WM_APP + 100;
+    trayCalls.clear();
+    assert(windowProcedure(fakeWindow(), taskbarCreated, 0, 0) == 0);
+    assert(!sessionNotificationRegistered && wtsRegisterCalls == 4 && trayRegistered);
+    assert(trayCalls.size() == 2 && trayCalls[0].message == NIM_ADD && trayCalls[0].icon == pausedIcon
+           && trayCalls[0].tip == std::wstring(appTitle) + L" - Waiting for your session");
+    // Defense-in-depth: even if sessionActive were true and window == nullptr while !sessionNotificationRegistered,
+    // never install a keyboard hook and keep slowSafetyInterval (not fastSafetyInterval).
+    window = nullptr;
+    sessionActive = true;
+    acceptingInput = false;
+    assert(safetyTimerIntervalNeeded() == slowSafetyInterval);
+    assert(!trayShowsActiveIcon() && wideStringsEqual(trayStatusText(), L"Waiting for your session"));
+    refresh();
+    assert(!acceptingInput && hook == nullptr && hookInstalls == 0);
+    // Quitting while still waiting for TermSrv destroys cleanly without calling WTSUnRegisterSessionNotification.
+    assert(windowProcedure(fakeWindow(), WM_DESTROY, 0, 0) == 0);
+    assert(!sessionNotificationRegistered && wtsUnregisterCalls == 0 && postQuitMessageCalls == 1 && lastQuitCode == 0);
 
     std::puts("Windows remapper checks passed");
 }
