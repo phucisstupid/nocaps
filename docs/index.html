@@ -621,12 +621,14 @@
                   <div class="callout callout-info">
                     <p>
                       <strong>Signing notice:</strong> Windows builds are
-                      <strong>unsigned</strong> executables. SHA-256 checksums for
-                      <code>NoCaps.exe</code> and <code>NoCaps-Windows-x64.zip</code> are attached
-                      to every
-                      <a href="https://github.com/phucisstupid/nocaps/releases/latest" rel="noopener">
-                        GitHub Release
-                      </a>.
+                      <strong>unsigned</strong> executables, so Microsoft Defender SmartScreen may
+                      ask for approval on first launch (<strong>More info → Run anyway</strong>).
+                      SHA-256 checksums for <code>NoCaps.exe</code> and
+                      <code>NoCaps-Windows-x64.zip</code> are attached to every
+                      <a
+                        href="https://github.com/phucisstupid/nocaps/releases/latest"
+                        rel="noopener"
+                      >GitHub Release</a>.
                     </p>
                   </div>
                 </div>
@@ -636,7 +638,9 @@
                   <ul class="bullet-list">
                     <li>
                       Uses a user-mode Windows keyboard hook without modifying system scancode
-                      mappings. Registry writes are limited to NoCaps’s Launch at Login entry.
+                      mappings, plus a short-lived mouse hook while Caps Lock is pending to support
+                      sub-180&nbsp;ms Control+Click, Drag, and Scroll chords. Registry writes are
+                      limited to NoCaps’s Launch at Login entry.
                     </li>
                     <li>
                       Automatically pauses and releases synthetic Control when your session locks,
