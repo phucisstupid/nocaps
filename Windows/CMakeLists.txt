@@ -16,12 +16,15 @@ if(MSVC)
     set(assertions_on /UNDEBUG)
     string(REGEX REPLACE "(^| )[/-]GR($| )" " " CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
     string(REGEX REPLACE "(^| )[/-]EH[a-z-]+($| )" " " CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+    string(REGEX REPLACE "(^| )[/-]O[12x]($| )" " " CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
+    string(REGEX REPLACE "(^| )[/-]Ob[012]($| )" " " CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
     add_compile_options(
         $<$<COMPILE_LANGUAGE:CXX>:/W4>
         $<$<COMPILE_LANGUAGE:CXX>:/WX>
         $<$<COMPILE_LANGUAGE:CXX>:/permissive->
         $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
-        $<$<COMPILE_LANGUAGE:CXX>:/GR->)
+        $<$<COMPILE_LANGUAGE:CXX>:/GR->
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/O1>)
 else()
     set(assertions_on -UNDEBUG)
     add_compile_options(
@@ -79,8 +82,7 @@ if(WIN32)
             $<$<CONFIG:Release,MinSizeRel>:/OPT:ICF>)
     elseif(MINGW)
         target_compile_options(NoCaps PRIVATE
-            $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:-O2>
-            $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:MinSizeRel>>:-Os>
+            $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release,MinSizeRel>>:-Os>
             $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release,MinSizeRel>>:-ffunction-sections>
             $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release,MinSizeRel>>:-fdata-sections>
             $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>

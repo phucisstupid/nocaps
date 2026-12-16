@@ -1,6 +1,6 @@
 import Carbon
 import CoreGraphics
-import Foundation
+import Darwin
 
 final class KeyRemapper {
     private enum InputState: UInt8 {
@@ -10,44 +10,69 @@ final class KeyRemapper {
     }
 
     private var inputState: InputState
-    private var sawInput = true
+    private var sawInput = false
+    private var needsMappingVerify = false
     private var behavior: KeyBehavior
     private let mapping: KeyboardMapping
     private var eventTap: CFMachPort?
+    private var idleMouseTap: CFMachPort?
     private var holdTimer: CFRunLoopTimer?
     private let eventCollector: ((KeyAction, CGEvent) -> Void)?
     private let secureInputEnabled: () -> Bool
+    private let uptimeClock: (() -> UInt64)?
+    private let idleMouseTapEnableOverride: ((Bool) -> Void)?
     private var eventSource: CGEventSource?
     private static let inactiveDeadline: CFAbsoluteTime = 63_113_904_000.0
     private static let marker: Int64 = 0x4E6F_4361_7073
     private static let controlFlags: CGEventFlags = [.maskControl, CGEventFlags(rawValue: 1)]
     private static let onConsoleKey: CFString = kCGSessionOnConsoleKey as CFString
-    private static let idleMappingInterval = 10
+    private static let verifyCooldownNanoseconds: UInt64 = 1_000_000_000
+    static let activeVerifyIntervalNanoseconds: UInt64 = 10_000_000_000
     private(set) var sessionIsActive = false
     private var accessRefreshPending = false
-    private var skippedMappingChecks = 0
+    private var idleMouseTapAttempted = false
+    private var idleMouseTapArmed = false
+    private var idleMouseWakePending = false
+    private var idleMouseDisablePending = false
+    private var idleMouseRearmPending = false
+    private var idleMouseGeneration: UInt64 = 0
+    private var lastVerifyNs: UInt64 = 0
     var onInputSuspended: ((Error?) -> Void)?
     var onWakeFromIdle: (() -> Void)?
+    var onIdleMouseWake: (() -> Void)?
 
     init(
         mapping: KeyboardMapping = KeyboardMapping(), behavior: KeyBehavior = KeyBehavior(),
         eventCollector: ((KeyAction, CGEvent) -> Void)? = nil, acceptingInput: Bool = false,
-        secureInputEnabled: @escaping () -> Bool = { IsSecureEventInputEnabled() }
+        secureInputEnabled: @escaping () -> Bool = { IsSecureEventInputEnabled() },
+        uptimeNanoseconds: (() -> UInt64)? = nil,
+        idleMouseTapEnable: ((Bool) -> Void)? = nil
     ) {
         self.inputState = acceptingInput ? .active : .stopped
         self.behavior = behavior
         self.mapping = mapping
         self.eventCollector = eventCollector
         self.secureInputEnabled = secureInputEnabled
+        self.uptimeClock = uptimeNanoseconds
+        self.idleMouseTapEnableOverride = idleMouseTapEnable
+        self.lastVerifyNs = uptimeNanoseconds?() ?? clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
     }
 
     deinit {
         if let holdTimer { CFRunLoopTimerInvalidate(holdTimer) }
         if let eventTap { CFMachPortInvalidate(eventTap) }
+        if let idleMouseTap { CFMachPortInvalidate(idleMouseTap) }
     }
 
     var isRunning: Bool { eventTap != nil }
     var isIdle: Bool { inputState == .idle }
+    var isKeyPressed: Bool { behavior.isPressed }
+
+    func consumeRecentInput() -> Bool {
+        let recent = sawInput
+        sawInput = false
+        return recent
+    }
 
     static func isConsoleSession(_ session: CFDictionary? = CGSessionCopyCurrentDictionary()) -> Bool {
         guard let session,
@@ -71,25 +96,61 @@ final class KeyRemapper {
         mapping.startMonitoring()
     }
 
-    func verifyMapping(afterIdleInterval: Bool = false) throws {
+    @discardableResult
+    func checkEventTapEnabled() -> Bool {
         if inputState != .stopped, let eventTap, !CGEvent.tapIsEnabled(tap: eventTap) {
             suspendInput()
-            return
+            return false
         }
-        if !sawInput && !behavior.isPressed {
-            if !afterIdleInterval {
-                skippedMappingChecks += 1
-                guard skippedMappingChecks >= Self.idleMappingInterval else { return }
-            }
-            if let holdTimer { CFRunLoopTimerInvalidate(holdTimer) }
-            holdTimer = nil
-            if inputState == .active { inputState = .idle }
-        } else if inputState == .idle {
-            inputState = .active
+        return true
+    }
+
+    @discardableResult
+    func verifyMapping() throws -> Bool {
+        guard checkEventTapEnabled() else { return false }
+        try mapping.verify()
+        lastVerifyNs = currentUptimeNs()
+        needsMappingVerify = false
+        return true
+    }
+
+    @discardableResult
+    func verifyMappingIfNeeded(minIntervalNanoseconds: UInt64 = activeVerifyIntervalNanoseconds) throws -> Bool {
+        guard checkEventTapEnabled() else { return false }
+        let now = currentUptimeNs()
+        guard needsMappingVerify || now < lastVerifyNs || now - lastVerifyNs >= minIntervalNanoseconds else {
+            return true
         }
         try mapping.verify()
-        skippedMappingChecks = 0
+        lastVerifyNs = now
+        needsMappingVerify = false
+        return true
+    }
+
+    @discardableResult
+    func enterIdle() -> Bool {
+        guard inputState == .active, !behavior.isPressed else { return false }
+        if let holdTimer { CFRunLoopTimerInvalidate(holdTimer) }
+        holdTimer = nil
+        needsMappingVerify = true
         sawInput = false
+        inputState = .idle
+        enableIdleMouseTap()
+        return true
+    }
+
+    func rearmIdleMouseTap() {
+        guard inputState == .idle, eventTap != nil || idleMouseTapEnableOverride != nil else { return }
+        enableIdleMouseTap()
+    }
+
+    func disableIdleMouseTap() {
+        idleMouseTapArmed = false
+        idleMouseGeneration &+= 1
+        idleMouseWakePending = false
+        idleMouseDisablePending = false
+        idleMouseRearmPending = false
+        setIdleMouseTap(enabled: false)
     }
 
     func start() throws -> Int {
@@ -125,15 +186,18 @@ final class KeyRemapper {
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         }
         let count = try mapping.apply()
-        sawInput = true
-        skippedMappingChecks = 0
+        lastVerifyNs = currentUptimeNs()
+        needsMappingVerify = false
+        sawInput = false
         guard count > 0 else {
             inputState = .stopped
+            disableIdleMouseTap()
             cancelPress()
             removeEventTap()
             return 0
         }
         inputState = .active
+        disableIdleMouseTap()
         if let eventTap { CGEvent.tapEnable(tap: eventTap, enable: true) }
         return count
     }
@@ -141,6 +205,7 @@ final class KeyRemapper {
     @discardableResult
     func stop() throws -> Bool {
         inputState = .stopped
+        disableIdleMouseTap()
         cancelPress()
         guard sessionIsActive else { return false }
         try mapping.restore()
@@ -151,18 +216,136 @@ final class KeyRemapper {
     private func removeEventTap() {
         if let eventTap { CFMachPortInvalidate(eventTap) }
         eventTap = nil
+        removeIdleMouseTap()
+    }
+
+    private func removeIdleMouseTap() {
+        idleMouseGeneration &+= 1
+        if let idleMouseTap { CFMachPortInvalidate(idleMouseTap) }
+        idleMouseTap = nil
+        idleMouseTapAttempted = false
+        idleMouseTapArmed = false
+        idleMouseWakePending = false
+        idleMouseDisablePending = false
+        idleMouseRearmPending = false
+    }
+
+    private var hasIdleMouseTap: Bool {
+        idleMouseTap != nil || idleMouseTapEnableOverride != nil
+    }
+
+    private func setIdleMouseTap(enabled: Bool) {
+        if let idleMouseTapEnableOverride {
+            idleMouseTapEnableOverride(enabled)
+        } else if let idleMouseTap {
+            CGEvent.tapEnable(tap: idleMouseTap, enable: enabled)
+        }
+    }
+
+    @inline(never)
+    private func enableIdleMouseTap() {
+        if let idleMouseTapEnableOverride {
+            idleMouseTapArmed = true
+            idleMouseTapEnableOverride(true)
+            return
+        }
+        guard eventTap != nil else { return }
+        if let idleMouseTap {
+            idleMouseTapArmed = true
+            CGEvent.tapEnable(tap: idleMouseTap, enable: true)
+            return
+        }
+        guard !idleMouseTapAttempted else { return }
+        idleMouseTapAttempted = true
+        // Use .defaultTap (same Accessibility permission as eventTap), never .listenOnly.
+        let mask: CGEventMask = CGEventMask(1) << CGEventType.leftMouseDown.rawValue
+        guard
+            let newTap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .defaultTap,
+                eventsOfInterest: mask,
+                callback: { _, type, event, pointer in
+                    guard let pointer else { return Unmanaged.passUnretained(event) }
+                    return Unmanaged<KeyRemapper>.fromOpaque(pointer).takeUnretainedValue()
+                        .handleIdleMouse(type: type, event: event)
+                }, userInfo: Unmanaged.passUnretained(self).toOpaque()
+            )
+        else { return }
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, newTap, 0) else {
+            CFMachPortInvalidate(newTap)
+            return
+        }
+        idleMouseTap = newTap
+        idleMouseTapArmed = true
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+    }
+
+    private func disableIdleMouseTapAsync() {
+        guard hasIdleMouseTap, !idleMouseDisablePending else { return }
+        idleMouseDisablePending = true
+        let generation = idleMouseGeneration
+        let mainRunLoop = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
+            guard let self, idleMouseGeneration == generation else { return }
+            idleMouseDisablePending = false
+            if !idleMouseTapArmed {
+                setIdleMouseTap(enabled: false)
+            }
+        }
+        CFRunLoopWakeUp(mainRunLoop)
+    }
+
+    @inline(never)
+    func handleIdleMouse(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        let forwarded = Unmanaged.passUnretained(event)
+        if type == .tapDisabledByTimeout {
+            // Rearm off-callback only while still idle and armed; never suspend keyboard remapping.
+            guard inputState == .idle, idleMouseTapArmed, !idleMouseRearmPending else { return forwarded }
+            idleMouseRearmPending = true
+            let generation = idleMouseGeneration
+            let mainRunLoop = CFRunLoopGetMain()
+            CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
+                guard let self, idleMouseGeneration == generation else { return }
+                idleMouseRearmPending = false
+                guard inputState == .idle, idleMouseTapArmed else { return }
+                setIdleMouseTap(enabled: true)
+            }
+            CFRunLoopWakeUp(mainRunLoop)
+            return forwarded
+        }
+        // Ignore .tapDisabledByUserInput and other types; never suspend keyboard remapping for idleMouseTap.
+        guard type == .leftMouseDown, inputState == .idle, idleMouseTapArmed, !idleMouseWakePending else {
+            return forwarded
+        }
+        idleMouseTapArmed = false
+        idleMouseWakePending = true
+        let generation = idleMouseGeneration
+        let mainRunLoop = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
+            guard let self, idleMouseGeneration == generation else { return }
+            idleMouseWakePending = false
+            setIdleMouseTap(enabled: false)
+            guard inputState == .idle else { return }
+            onIdleMouseWake?()
+        }
+        CFRunLoopWakeUp(mainRunLoop)
+        return forwarded
+    }
+
+    @inline(__always)
+    private func currentUptimeNs() -> UInt64 {
+        uptimeClock?() ?? clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
     }
 
     func handle(proxy: CGEventTapProxy?, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         let forwarded = Unmanaged.passUnretained(event)
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+        if type.rawValue >= CGEventType.tapDisabledByTimeout.rawValue {
             suspendInput()
             return forwarded
         }
         if inputState != .active {
             return handleNonActive(proxy: proxy, type: type, event: event)
         }
-        sawInput = true
+        if !sawInput { sawInput = true }
         // F20 is reserved for the Caps Lock mapping while enabled.
         if type == .keyDown || type == .keyUp {
             let keycode = event.getIntegerValueField(.keyboardEventKeycode)
@@ -180,7 +363,8 @@ final class KeyRemapper {
     private func handleNonActive(proxy: CGEventTapProxy?, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         guard inputState == .idle else { return Unmanaged.passUnretained(event) }
         inputState = .active
-        if skippedMappingChecks == 0 { skippedMappingChecks = 1 }
+        idleMouseTapArmed = false
+        disableIdleMouseTapAsync()
         onWakeFromIdle?()
         return handle(proxy: proxy, type: type, event: event)
     }
@@ -189,24 +373,26 @@ final class KeyRemapper {
     private func handleCaps(proxy: CGEventTapProxy?, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         let forwarded = Unmanaged.passUnretained(event)
         guard allowsInput() else { return forwarded }
-        if type == .keyDown, skippedMappingChecks > 0 {
-            do {
-                try mapping.verify()
-                skippedMappingChecks = 0
-            } catch {
-                suspendInput(error)
-                return forwarded
-            }
-        }
         if type == .keyUp {
             let wasPending = behavior.isPending
             let actions = behavior.release(atNanoseconds: wasPending ? event.timestamp : 0)
             if wasPending && !behavior.isPressed { disarmHold() }
             send(actions, flags: event.flags, location: event.location, proxy: proxy)
-        } else if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
-            behavior.press(atNanoseconds: behavior.isPressed ? 0 : event.timestamp)
-        {
-            scheduleHold()
+        } else if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+            let now = currentUptimeNs()
+            if needsMappingVerify || now < lastVerifyNs || now - lastVerifyNs >= Self.verifyCooldownNanoseconds {
+                do {
+                    try mapping.verify()
+                    lastVerifyNs = now
+                    needsMappingVerify = false
+                } catch {
+                    suspendInput(error)
+                    return forwarded
+                }
+            }
+            if behavior.press(atNanoseconds: behavior.isPressed ? 0 : event.timestamp) {
+                scheduleHold()
+            }
         }
         return nil
     }
@@ -286,6 +472,8 @@ final class KeyRemapper {
     @inline(never)
     private func suspendInput(_ error: Error? = nil) {
         inputState = .stopped
+        idleMouseTapArmed = false
+        disableIdleMouseTapAsync()
         cancelPress()
         guard !accessRefreshPending else { return }
         accessRefreshPending = true
@@ -299,8 +487,11 @@ final class KeyRemapper {
     }
 
     private func cancelPress() {
-        if inputState == .idle { inputState = .active }
-        skippedMappingChecks = 0
+        if inputState == .idle {
+            inputState = .active
+            idleMouseTapArmed = false
+            disableIdleMouseTapAsync()
+        }
         if behavior.reset() == .one(.controlUp) {
             emit(.controlUp, flags: physicalFlags(), location: nil, proxy: nil)
         }
@@ -384,7 +575,7 @@ final class KeyRemapper {
     }
 }
 
-struct NoCapsError: LocalizedError {
+struct NoCapsError: Error {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
 }
