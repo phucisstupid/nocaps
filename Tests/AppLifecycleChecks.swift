@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import ServiceManagement
 
 private struct LifecycleFailure: Error {}
 
@@ -821,8 +822,9 @@ private func checkApplicationActivatedAndPausedGuards() {
             && untrustedLifecycle.safetyMode == .off && !untrustedLifecycle.safetyTimerArmed
             && untrustedLifecycle.statusSnapshot.statusText == "keyboard access required")
 
-    // Unchanged .denied queries checkAccessStatus() once without redundant startRemapper() or status churn.
+    // Unchanged .denied queries checkAccessStatus() once without redundant startRemapper(), isScreenLocked(), or status churn.
     let deniedChecksBefore = untrustedHost.checkAccessCount
+    let deniedLockChecksBefore = untrustedHost.screenLockedCheckCount
     let deniedStartsBefore = untrustedHost.startCount
     let deniedStopsBefore = untrustedHost.stopCount
     let deniedSecureBefore = untrustedHost.secureInputCheckCount
@@ -830,6 +832,7 @@ private func checkApplicationActivatedAndPausedGuards() {
     untrustedLifecycle.handleApplicationActivated()
     check(
         untrustedHost.checkAccessCount == deniedChecksBefore + 1
+            && untrustedHost.screenLockedCheckCount == deniedLockChecksBefore
             && untrustedHost.startCount == deniedStartsBefore
             && untrustedHost.stopCount == deniedStopsBefore
             && untrustedHost.secureInputCheckCount == deniedSecureBefore
@@ -877,29 +880,137 @@ private func checkApplicationActivatedAndPausedGuards() {
             && untrustedLifecycle.statusSnapshot.permissionsTitle == "Allow Keyboard Access…"
             && untrustedLifecycle.safetyMode == .off && !untrustedLifecycle.safetyTimerArmed)
 
-    // Guarded untrusted states (screenLocked, screenAsleep, inactive session, cleanupPending, paused) perform ZERO checks.
+    // While genuinely locked and untrusted, handleApplicationActivated() polls isScreenLocked(), stays locked,
+    // and performs ZERO checkAccessStatus() / isSecureInputEnabled() calls.
     untrustedHost.screenLocked = true
     untrustedLifecycle.handleScreenLockChanged(locked: true)
     untrustedHost.accessStatus = .granted
     untrustedHost.allAppsTrust = true
     let lockedUntrustedChecks = untrustedHost.checkAccessCount
     let lockedUntrustedLockChecks = untrustedHost.screenLockedCheckCount
+    let lockedUntrustedSecureChecks = untrustedHost.secureInputCheckCount
+    let lockedUntrustedSnaps = untrustedHost.snapshots.count
     untrustedLifecycle.handleApplicationActivated()
     check(
-        untrustedHost.checkAccessCount == lockedUntrustedChecks
-            && untrustedHost.screenLockedCheckCount == lockedUntrustedLockChecks
-            && !untrustedLifecycle.trusted && !untrustedHost.isRemapperRunning)
-    untrustedHost.accessStatus = .denied
+        untrustedHost.screenLockedCheckCount == lockedUntrustedLockChecks + 1
+            && untrustedHost.checkAccessCount == lockedUntrustedChecks
+            && untrustedHost.secureInputCheckCount == lockedUntrustedSecureChecks
+            && untrustedHost.snapshots.count == lockedUntrustedSnaps
+            && untrustedLifecycle.screenLocked
+            && !untrustedLifecycle.trusted && !untrustedHost.isRemapperRunning
+            && untrustedLifecycle.safetyMode == .off && !untrustedLifecycle.safetyTimerArmed)
+
+    // Dropped com.apple.screenIsUnlocked while untrusted with a .denied -> .limitedToSelectedApps change
+    // self-heals screenLocked and updates UI immediately on app switch without arming timers.
+    untrustedHost.accessStatus = .limitedToSelectedApps
     untrustedHost.allAppsTrust = false
     untrustedHost.screenLocked = false
-    untrustedLifecycle.handleScreenLockChanged(locked: false)
+    let healedLimitedChecks = untrustedHost.checkAccessCount
+    let healedLimitedLockChecks = untrustedHost.screenLockedCheckCount
+    let healedLimitedStarts = untrustedHost.startCount
+    untrustedLifecycle.handleApplicationActivated()
+    check(
+        untrustedHost.screenLockedCheckCount == healedLimitedLockChecks + 1
+            && untrustedHost.checkAccessCount == healedLimitedChecks + 1
+            && untrustedHost.startCount == healedLimitedStarts
+            && !untrustedLifecycle.screenLocked
+            && !untrustedLifecycle.trusted
+            && untrustedLifecycle.accessStatus == .limitedToSelectedApps
+            && !untrustedHost.isRemapperRunning
+            && untrustedLifecycle.safetyMode == .off && !untrustedLifecycle.safetyTimerArmed
+            && untrustedLifecycle.statusSnapshot.statusText == "full keyboard access required"
+            && untrustedLifecycle.statusSnapshot.menuTitle == "NoCaps 2.2 — Full keyboard access required"
+            && untrustedLifecycle.statusSnapshot.permissionsTitle == "Allow Full Keyboard Access…"
+            && untrustedHost.snapshots.last?.statusText == "full keyboard access required")
+    // Subsequent unlocked untrusted activation performs ZERO isScreenLocked() calls.
+    let unlockedLimitedLockChecks = untrustedHost.screenLockedCheckCount
+    untrustedHost.accessStatus = .denied
+    untrustedLifecycle.handleApplicationActivated()
+    check(
+        untrustedHost.screenLockedCheckCount == unlockedLimitedLockChecks
+            && untrustedLifecycle.accessStatus == .denied
+            && !untrustedLifecycle.screenLocked && !untrustedHost.isRemapperRunning)
 
+    // Dropped com.apple.screenIsUnlocked while launched locked + untrusted (.denied or .limitedToSelectedApps):
+    // genuinely locked makes zero TCC checks, asleep skips both lock and TCC checks, and unlocking with grant
+    // immediately clears screenLocked, detects permission, and activates cleanly.
+    for initialStatus in [KeyboardAccess.AccessStatus.denied, .limitedToSelectedApps] {
+        let lockedHealHost = MockLifecycleHost()
+        lockedHealHost.screenLocked = true
+        lockedHealHost.accessStatus = initialStatus
+        lockedHealHost.allAppsTrust = false
+        let lockedHealLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: lockedHealHost)
+        check(!lockedHealLifecycle.launch(preflightedStatus: { initialStatus }))
+        check(
+            lockedHealLifecycle.screenLocked && !lockedHealLifecycle.trusted
+                && !lockedHealHost.isRemapperRunning && lockedHealLifecycle.safetyMode == .off)
+
+        lockedHealHost.accessStatus = .granted
+        lockedHealHost.allAppsTrust = true
+        let stillLockedAccess = lockedHealHost.checkAccessCount
+        let stillLockedPolls = lockedHealHost.screenLockedCheckCount
+        lockedHealLifecycle.handleApplicationActivated()
+        check(
+            lockedHealHost.screenLockedCheckCount == stillLockedPolls + 1
+                && lockedHealHost.checkAccessCount == stillLockedAccess
+                && lockedHealLifecycle.screenLocked && !lockedHealLifecycle.trusted
+                && !lockedHealHost.isRemapperRunning)
+
+        // Screen asleep while locked and untrusted skips both isScreenLocked() and checkAccessStatus().
+        lockedHealLifecycle.handleScreenSleepChanged(sleeping: true)
+        let asleepLockedPolls = lockedHealHost.screenLockedCheckCount
+        let asleepLockedAccess = lockedHealHost.checkAccessCount
+        lockedHealLifecycle.handleApplicationActivated()
+        check(
+            lockedHealHost.screenLockedCheckCount == asleepLockedPolls
+                && lockedHealHost.checkAccessCount == asleepLockedAccess
+                && lockedHealLifecycle.screenLocked && !lockedHealHost.isRemapperRunning)
+        lockedHealHost.accessStatus = initialStatus
+        lockedHealHost.allAppsTrust = false
+        lockedHealLifecycle.handleScreenSleepChanged(sleeping: false)
+        check(lockedHealLifecycle.screenLocked && !lockedHealLifecycle.screenAsleep && !lockedHealLifecycle.trusted)
+
+        // Unlock happens without com.apple.screenIsUnlocked and permission is now granted: app switch heals and activates.
+        lockedHealHost.screenLocked = false
+        lockedHealHost.accessStatus = .granted
+        lockedHealHost.allAppsTrust = true
+        let healPollsBefore = lockedHealHost.screenLockedCheckCount
+        let healAccessBefore = lockedHealHost.checkAccessCount
+        let healStartsBefore = lockedHealHost.startCount
+        lockedHealLifecycle.handleApplicationActivated()
+        check(
+            lockedHealHost.screenLockedCheckCount == healPollsBefore + 1
+                && lockedHealHost.checkAccessCount == healAccessBefore + 1
+                && lockedHealHost.startCount == healStartsBefore + 1
+                && !lockedHealLifecycle.screenLocked
+                && lockedHealLifecycle.trusted && lockedHealLifecycle.accessStatus == .granted
+                && lockedHealHost.isRemapperRunning
+                && lockedHealLifecycle.statusSnapshot.statusText == "active"
+                && lockedHealLifecycle.statusSnapshot.menuTitle == "NoCaps 2.2 — Active"
+                && lockedHealLifecycle.safetyMode == .activeTrailing(step: 0)
+                && lockedHealLifecycle.safetyTimerArmed)
+
+        // Once healed and trusted, subsequent app activation performs ZERO isScreenLocked() and checkAccessStatus() calls.
+        let postHealPolls = lockedHealHost.screenLockedCheckCount
+        let postHealAccess = lockedHealHost.checkAccessCount
+        lockedHealLifecycle.handleApplicationActivated()
+        check(
+            lockedHealHost.screenLockedCheckCount == postHealPolls
+                && lockedHealHost.checkAccessCount == postHealAccess
+                && lockedHealHost.isRemapperRunning)
+    }
+
+    // Guarded untrusted states (screenAsleep, inactive session, cleanupPending, paused) perform ZERO checks.
     untrustedLifecycle.handleScreenSleepChanged(sleeping: true)
     untrustedHost.accessStatus = .granted
     untrustedHost.allAppsTrust = true
     let asleepUntrustedChecks = untrustedHost.checkAccessCount
+    let asleepUntrustedLockChecks = untrustedHost.screenLockedCheckCount
     untrustedLifecycle.handleApplicationActivated()
-    check(untrustedHost.checkAccessCount == asleepUntrustedChecks && !untrustedLifecycle.trusted)
+    check(
+        untrustedHost.checkAccessCount == asleepUntrustedChecks
+            && untrustedHost.screenLockedCheckCount == asleepUntrustedLockChecks
+            && !untrustedLifecycle.trusted)
     untrustedHost.accessStatus = .denied
     untrustedHost.allAppsTrust = false
     untrustedLifecycle.handleScreenSleepChanged(sleeping: false)
@@ -1314,26 +1425,27 @@ private func checkScreenSleepSessionAndMenu() {
             && lifecycle.statusSnapshot.statusText == "active")
 }
 
-private func checkQuitReasonDetection() {
-    func makeQuitEvent(
-        attribute: NSAppleEventDescriptor? = nil,
-        param: NSAppleEventDescriptor? = nil
-    ) -> NSAppleEventDescriptor {
-        let event = NSAppleEventDescriptor.appleEvent(
-            withEventClass: AEEventClass(kCoreEventClass),
-            eventID: AEEventID(kAEQuitApplication),
-            targetDescriptor: nil,
-            returnID: AEReturnID(kAutoGenerateReturnID),
-            transactionID: AETransactionID(kAnyTransactionID)
-        )
-        if let attribute {
-            event.setAttribute(attribute, forKeyword: AEKeyword(kAEQuitReason))
-        }
-        if let param {
-            event.setParam(param, forKeyword: AEKeyword(kAEQuitReason))
-        }
-        return event
+private func makeQuitEvent(
+    attribute: NSAppleEventDescriptor? = nil,
+    param: NSAppleEventDescriptor? = nil
+) -> NSAppleEventDescriptor {
+    let event = NSAppleEventDescriptor.appleEvent(
+        withEventClass: AEEventClass(kCoreEventClass),
+        eventID: AEEventID(kAEQuitApplication),
+        targetDescriptor: nil,
+        returnID: AEReturnID(kAutoGenerateReturnID),
+        transactionID: AETransactionID(kAnyTransactionID)
+    )
+    if let attribute {
+        event.setAttribute(attribute, forKeyword: AEKeyword(kAEQuitReason))
     }
+    if let param {
+        event.setParam(param, forKeyword: AEKeyword(kAEQuitReason))
+    }
+    return event
+}
+
+private func checkQuitReasonDetection() {
 
     let systemShutdownReasons: [UInt32] = [kAELogOut, kAEReallyLogOut, kAERestart, kAEShutDown]
     for reason in systemShutdownReasons {
@@ -2515,5 +2627,495 @@ func checkMainHost(in directory: URL) throws {
         }
         check(events == ["focusModal"])
     }
-    print("Main host: instance lock, reusable CFRunLoopTimer, status diffing, reopen, and permission focus passed")
+
+    let app = NSApplication.shared
+
+    // 6. AppDelegate.menuNeedsUpdate(_:): builds real NSMenu in order, wires targets/actions/Cmd+Q, and syncs idempotently.
+    do {
+        var sessionActive = true
+        var remapperRunning = false
+        var accessStatus: KeyboardAccess.AccessStatus = .granted
+        var loginStatus: SMAppService.Status = .notRegistered
+        let button = TrackingStatusButton()
+        button.image = NSImage(size: NSSize(width: 18, height: 18))
+
+        let delegate = AppDelegate()
+        check(delegate.responds(to: #selector(NSMenuDelegate.menuNeedsUpdate(_:))))
+        delegate.testStatusButton = button
+        delegate.testHooks = AppDelegate.TestHooks(
+            sessionIsActive: { sessionActive },
+            isRemapperRunning: { remapperRunning },
+            hasRemapperEventTap: { remapperRunning },
+            isRemapperIdle: { false },
+            isRemapperKeyPressed: { false },
+            hasModalWindow: { false },
+            isConsoleSession: { true },
+            isScreenLocked: { false },
+            isSecureInputEnabled: { false },
+            checkAccessStatus: { accessStatus },
+            hasAllApplicationsTrust: { accessStatus == .granted },
+            startRemapper: {
+                remapperRunning = true
+                return 1
+            },
+            stopRemapper: {
+                remapperRunning = false
+                return sessionActive
+            },
+            updateSession: { sessionActive = $0 },
+            loginItemStatus: { loginStatus }
+        )
+
+        // Start in a locked/asleep state so first menuNeedsUpdate(_:) proves live handleMenuWillOpen() reconciliation.
+        delegate.appLifecycle.handleScreenSleepChanged(sleeping: true)
+        delegate.appLifecycle.handleScreenLockChanged(locked: true)
+        check(delegate.appLifecycle.screenAsleep && delegate.appLifecycle.screenLocked && !remapperRunning)
+
+        let titlePrefix = delegate.appLifecycle.appTitle
+        let menu = NSMenu()
+        delegate.menuNeedsUpdate(menu)
+        check(menu.items.count == 8)
+
+        let header = menu.items[0]
+        let topSep = menu.items[1]
+        let toggleItem = menu.items[2]
+        let loginItem = menu.items[3]
+        let permissionsItem = menu.items[4]
+        let detailsItem = menu.items[5]
+        let bottomSep = menu.items[6]
+        let quitItem = menu.items[7]
+
+        check(
+            !header.isSeparatorItem && !header.isEnabled && header.action == nil && header.keyEquivalent == ""
+                && header.title == "\(titlePrefix) — Active"
+                && topSep.isSeparatorItem
+                && toggleItem.title == "Enable NoCaps" && toggleItem.target === delegate
+                && toggleItem.action == AppDelegate.toggleEnabledSelector && toggleItem.keyEquivalent == ""
+                && toggleItem.state == .on
+                && loginItem.title == "Launch at Login" && loginItem.target === delegate
+                && loginItem.action == AppDelegate.toggleLaunchAtLoginSelector && loginItem.keyEquivalent == ""
+                && loginItem.state == .off
+                && permissionsItem.title == "Allow Keyboard Access…" && permissionsItem.target === delegate
+                && permissionsItem.action == AppDelegate.openPermissionsSelector && permissionsItem.keyEquivalent == ""
+                && permissionsItem.isHidden
+                && detailsItem.title == "Show Error…" && detailsItem.target === delegate
+                && detailsItem.action == AppDelegate.showLastErrorSelector && detailsItem.keyEquivalent == ""
+                && detailsItem.isHidden
+                && bottomSep.isSeparatorItem
+                && quitItem.title == "Quit NoCaps" && quitItem.target === app
+                && quitItem.action == #selector(NSApplication.terminate(_:))
+                && quitItem.keyEquivalent == "q" && quitItem.keyEquivalentModifierMask == .command
+                && !delegate.appLifecycle.screenAsleep && !delegate.appLifecycle.screenLocked
+                && remapperRunning && !button.appearsDisabled)
+
+        // Second menuNeedsUpdate(_:) syncs state in place without duplicating items.
+        let initialItems = menu.items
+        accessStatus = .limitedToSelectedApps
+        loginStatus = .requiresApproval
+        delegate.appLifecycle.handleInputSuspended(error: NoCapsError("Caps Lock conflict"))
+        delegate.menuNeedsUpdate(menu)
+        check(menu.items.count == 8)
+        for index in 0..<8 {
+            check(menu.items[index] === initialItems[index])
+        }
+        check(
+            header.title == "\(titlePrefix) — Paused (needs attention)"
+                && toggleItem.state == .off
+                && loginItem.title == "Launch at Login — Allow in Settings…" && loginItem.state == .off
+                && permissionsItem.title == "Allow Full Keyboard Access…" && !permissionsItem.isHidden
+                && !detailsItem.isHidden
+                && button.appearsDisabled)
+
+        // Third menuNeedsUpdate(_:) updates Launch at Login enabled state and denied permission title without duplication.
+        accessStatus = .denied
+        loginStatus = .enabled
+        delegate.menuNeedsUpdate(menu)
+        check(menu.items.count == 8)
+        for index in 0..<8 {
+            check(menu.items[index] === initialItems[index])
+        }
+        check(
+            loginItem.title == "Launch at Login" && loginItem.state == .on
+                && permissionsItem.title == "Allow Keyboard Access…" && !permissionsItem.isHidden)
+        delegate.cancelSafetyTimer()
+    }
+
+    // 7. AppDelegate toggleEnabled(), openPermissions(), and showLastError() action routing through wired menu items.
+    do {
+        var sessionActive = true
+        var remapperRunning = false
+        var accessStatus: KeyboardAccess.AccessStatus = .granted
+        var checkAccessCount = 0
+        var startError: Error?
+        var model: KeyboardAccess.PermissionModel = .accessibility
+        var guidanceConfirmed = true
+        var requestResult: KeyboardAccess.AccessStatus = .denied
+        var events: [String] = []
+        var openedURLs: [String] = []
+
+        let delegate = AppDelegate()
+        delegate.testHooks = AppDelegate.TestHooks(
+            sessionIsActive: { sessionActive },
+            isRemapperRunning: { remapperRunning },
+            hasRemapperEventTap: { remapperRunning },
+            isRemapperIdle: { false },
+            isRemapperKeyPressed: { false },
+            hasModalWindow: { false },
+            isConsoleSession: { true },
+            isScreenLocked: { false },
+            isSecureInputEnabled: { false },
+            checkAccessStatus: {
+                checkAccessCount += 1
+                return accessStatus
+            },
+            hasAllApplicationsTrust: { accessStatus == .granted },
+            startRemapper: {
+                if let startError { throw startError }
+                remapperRunning = true
+                return 1
+            },
+            stopRemapper: {
+                remapperRunning = false
+                return sessionActive
+            },
+            updateSession: { sessionActive = $0 },
+            permissionModel: model,
+            requestAccess: {
+                events.append("requestAccess")
+                accessStatus = requestResult
+                return requestResult
+            },
+            activateApp: { events.append("activate") },
+            focusModalWindow: { events.append("focusModal") },
+            openSettingsURL: {
+                events.append("openSettings")
+                openedURLs.append($0.absoluteString)
+            },
+            presentGuidanceModal: { guidance in
+                events.append("guidance:\(guidance.title)")
+                return guidanceConfirmed
+            },
+            presentErrorModal: { message in
+                events.append("error:\(message)")
+            },
+            loginItemStatus: { .notRegistered }
+        )
+
+        let menu = NSMenu()
+        delegate.menuNeedsUpdate(menu)
+        let header = menu.items[0]
+        let toggleItem = menu.items[2]
+        let permissionsItem = menu.items[4]
+        let detailsItem = menu.items[5]
+        let titlePrefix = delegate.appLifecycle.appTitle
+        check(delegate.appLifecycle.enabled && remapperRunning && toggleItem.state == .on)
+
+        func trigger(_ item: NSMenuItem) {
+            guard let action = item.action else { failCheck("Expected non-nil action on \(item.title)") }
+            check(app.sendAction(action, to: item.target, from: item))
+        }
+
+        // (a) toggleEnabled() pauses cleanly with zero focus steal or modal alerts.
+        events.removeAll()
+        trigger(toggleItem)
+        check(
+            !delegate.appLifecycle.enabled && !remapperRunning && toggleItem.state == .off
+                && detailsItem.isHidden && header.title == "\(titlePrefix) — Paused"
+                && events.isEmpty)
+
+        // (b) toggleEnabled() when trusted with startRemapper() failure routes into showLastError().
+        startError = NoCapsError("Turn Caps Lock off before enabling NoCaps.")
+        events.removeAll()
+        trigger(toggleItem)
+        check(
+            !delegate.appLifecycle.enabled && !remapperRunning && toggleItem.state == .off
+                && !detailsItem.isHidden && header.title == "\(titlePrefix) — Paused (needs attention)"
+                && events == ["activate", "error:Turn Caps Lock off before enabling NoCaps."])
+
+        // (c) Show Error… re-presents the stored error; re-enabling cleanly clears it and hides Show Error….
+        events.removeAll()
+        trigger(detailsItem)
+        check(events == ["activate", "error:Turn Caps Lock off before enabling NoCaps."])
+
+        startError = nil
+        events.removeAll()
+        trigger(toggleItem)
+        check(
+            delegate.appLifecycle.enabled && remapperRunning && toggleItem.state == .on
+                && detailsItem.isHidden && header.title == "\(titlePrefix) — Active"
+                && events.isEmpty)
+        trigger(detailsItem)
+        check(events.isEmpty)
+
+        // (d) toggleEnabled() when untrusted (.accessibility) checks access once (checkPermission: false) and opens Settings.
+        trigger(toggleItem)
+        check(!delegate.appLifecycle.enabled)
+        accessStatus = .denied
+        requestResult = .denied
+        model = .accessibility
+        delegate.testHooks?.permissionModel = model
+        events.removeAll()
+        openedURLs.removeAll()
+        let checksBeforeUntrustedToggle = checkAccessCount
+        trigger(toggleItem)
+        check(
+            checkAccessCount == checksBeforeUntrustedToggle + 1
+                && delegate.appLifecycle.enabled && !delegate.appLifecycle.trusted
+                && !permissionsItem.isHidden
+                && events == ["activate", "requestAccess", "openSettings"]
+                && openedURLs == [KeyboardAccess.settingsURLString(for: .accessibility)])
+
+        // (e) toggleEnabled() when untrusted on 27.3+ (.limitedToSelectedApps) shows guidance and surfaces activation errors.
+        trigger(toggleItem)
+        check(!delegate.appLifecycle.enabled)
+        accessStatus = .limitedToSelectedApps
+        requestResult = .granted
+        model = .systemProtectionOverride
+        delegate.testHooks?.permissionModel = model
+        guidanceConfirmed = true
+        startError = NoCapsError("Turn Caps Lock off before enabling NoCaps.")
+        events.removeAll()
+        openedURLs.removeAll()
+        let checksBefore273Toggle = checkAccessCount
+        trigger(toggleItem)
+        check(
+            checkAccessCount == checksBefore273Toggle + 1
+                && delegate.appLifecycle.trusted && !delegate.appLifecycle.enabled
+                && permissionsItem.isHidden && !detailsItem.isHidden
+                && events == [
+                    "activate", "guidance:Full Keyboard Access Required",
+                    "activate", "requestAccess",
+                    "activate", "error:Turn Caps Lock off before enabling NoCaps.",
+                ]
+                && openedURLs.isEmpty)
+        startError = nil
+        trigger(toggleItem)
+        check(delegate.appLifecycle.enabled && remapperRunning)
+
+        // (f) openPermissions() re-checks permission (checkPermission: true): untrusted prompts + opens Settings;
+        // pre-granted activates silently (or shows activation error without opening Settings).
+        accessStatus = .denied
+        requestResult = .denied
+        delegate.appLifecycle.refresh(checkPermission: true)
+        check(!delegate.appLifecycle.trusted && !permissionsItem.isHidden)
+        events.removeAll()
+        openedURLs.removeAll()
+        let checksBeforeOpenDenied = checkAccessCount
+        trigger(permissionsItem)
+        check(
+            checkAccessCount == checksBeforeOpenDenied + 1
+                && !delegate.appLifecycle.trusted
+                && events == [
+                    "activate", "guidance:Allow Keyboard Access in System Settings",
+                    "activate", "requestAccess", "openSettings",
+                ]
+                && openedURLs == [KeyboardAccess.settingsURLString(for: .systemProtectionOverride)])
+
+        accessStatus = .granted
+        events.removeAll()
+        openedURLs.removeAll()
+        let checksBeforeOpenGranted = checkAccessCount
+        trigger(permissionsItem)
+        check(
+            checkAccessCount == checksBeforeOpenGranted + 1
+                && delegate.appLifecycle.trusted && remapperRunning && permissionsItem.isHidden
+                && events.isEmpty && openedURLs.isEmpty)
+
+        // Pre-granted with activation failure surfaces error via showActivationError: true.
+        accessStatus = .denied
+        delegate.appLifecycle.refresh(checkPermission: true)
+        accessStatus = .granted
+        startError = NoCapsError("Caps Lock ON")
+        events.removeAll()
+        openedURLs.removeAll()
+        trigger(permissionsItem)
+        check(
+            delegate.appLifecycle.trusted && !delegate.appLifecycle.enabled
+                && events == ["activate", "error:Caps Lock ON"]
+                && openedURLs.isEmpty)
+        startError = nil
+
+        // (g) Modal re-entrancy guards on toggleEnabled(), openPermissions(), and showLastError() focus without mutating state.
+        let enabledSnapshot = delegate.appLifecycle.enabled
+        let checksBeforeModal = checkAccessCount
+        events.removeAll()
+        openedURLs.removeAll()
+        delegate.appLifecycle.performModalAlert(fallback: ()) {
+            trigger(toggleItem)
+            trigger(permissionsItem)
+            trigger(detailsItem)
+        }
+        check(
+            delegate.appLifecycle.enabled == enabledSnapshot
+                && checkAccessCount == checksBeforeModal
+                && events == ["focusModal", "focusModal", "focusModal"]
+                && openedURLs.isEmpty)
+        delegate.cancelSafetyTimer()
+    }
+
+    // 8. AppDelegate.applicationShouldTerminate(_:): terminatingBySignal short-circuit and Apple Event quit-reason bridging.
+    do {
+        var sessionActive = true
+        var remapperRunning = false
+        var stopError: Error?
+        var stopCalls = 0
+        var appleEventCalls = 0
+        var currentEvent: NSAppleEventDescriptor?
+        var quitModalReturns = false
+        var quitMessages: [String] = []
+        var events: [String] = []
+
+        let delegate = AppDelegate()
+        check(delegate.responds(to: #selector(NSApplicationDelegate.applicationShouldTerminate(_:))))
+        delegate.testHooks = AppDelegate.TestHooks(
+            sessionIsActive: { sessionActive },
+            isRemapperRunning: { remapperRunning },
+            hasRemapperEventTap: { remapperRunning },
+            isRemapperIdle: { false },
+            isRemapperKeyPressed: { false },
+            hasModalWindow: { false },
+            isConsoleSession: { true },
+            isScreenLocked: { false },
+            isSecureInputEnabled: { false },
+            checkAccessStatus: { .granted },
+            hasAllApplicationsTrust: { true },
+            startRemapper: {
+                remapperRunning = true
+                return 1
+            },
+            stopRemapper: {
+                stopCalls += 1
+                remapperRunning = false
+                if let stopError { throw stopError }
+                return sessionActive
+            },
+            updateSession: { sessionActive = $0 },
+            activateApp: { events.append("activate") },
+            focusModalWindow: { events.append("focusModal") },
+            presentQuitRestoreFailureModal: { message in
+                events.append("quitModal")
+                quitMessages.append(message)
+                return quitModalReturns
+            },
+            currentAppleEvent: {
+                appleEventCalls += 1
+                return currentEvent
+            }
+        )
+
+        check(!delegate.appLifecycle.launch(preflightedStatus: { .granted }))
+        check(remapperRunning && delegate.currentSafetyTimer != nil)
+
+        // (a) terminatingBySignal == true immediately returns .terminateNow without calling stopRemapper, AppleEventManager, or modals.
+        stopError = NoCapsError("Must not be invoked during signal exit")
+        stopCalls = 0
+        appleEventCalls = 0
+        currentEvent = nil
+        quitModalReturns = false
+        events.removeAll()
+        delegate.testTerminatingBySignal = true
+        check(delegate.applicationShouldTerminate(app) == .terminateNow)
+        check(stopCalls == 0 && appleEventCalls == 0 && events.isEmpty && remapperRunning)
+        delegate.testTerminatingBySignal = false
+
+        // (b) Clean manual quit (nil Apple Event) stops remapper, cancels safety timer, skips modal, returns .terminateNow.
+        stopError = nil
+        stopCalls = 0
+        appleEventCalls = 0
+        events.removeAll()
+        check(delegate.applicationShouldTerminate(app) == .terminateNow)
+        check(
+            stopCalls == 1 && appleEventCalls == 1 && !remapperRunning
+                && !delegate.appLifecycle.cleanupPending && delegate.currentSafetyTimer == nil
+                && events.isEmpty)
+
+        // (c) Manual quit (nil and non-shutdown Apple Event) with restore failure + "Keep Running" returns .terminateCancel and arms cleanupRetry.
+        check(!delegate.appLifecycle.launch(preflightedStatus: { .granted }))
+        stopError = NoCapsError("HID restore blocked")
+        quitModalReturns = false
+        for nonShutdownEvent in [
+            nil,
+            makeQuitEvent(),
+            makeQuitEvent(attribute: NSAppleEventDescriptor(typeCode: kAEQuitApplication)),
+        ] {
+            currentEvent = nonShutdownEvent
+            events.removeAll()
+            quitMessages.removeAll()
+            let reply = delegate.applicationShouldTerminate(app)
+            check(
+                reply == .terminateCancel
+                    && events == ["activate", "quitModal"]
+                    && quitMessages.count == 1
+                    && quitMessages[0].contains("Caps Lock could not be restored.")
+                    && quitMessages[0].contains("HID restore blocked")
+                    && delegate.appLifecycle.cleanupPending
+                    && delegate.appLifecycle.safetyMode == .cleanupRetry(step: 0)
+                    && delegate.currentSafetyTimer != nil)
+        }
+
+        // (d) Manual quit with restore failure + "Quit Anyway" cancels safety timer and returns .terminateNow.
+        currentEvent = nil
+        quitModalReturns = true
+        events.removeAll()
+        check(delegate.applicationShouldTerminate(app) == .terminateNow)
+        check(
+            events == ["activate", "quitModal"]
+                && delegate.appLifecycle.cleanupPending
+                && delegate.appLifecycle.safetyMode == .off
+                && delegate.currentSafetyTimer == nil)
+
+        // (e) Manual quit with restore failure while a modal alert is already open focuses existing modal and returns .terminateCancel.
+        stopError = nil
+        check(!delegate.appLifecycle.toggleEnabled())
+        check(remapperRunning && delegate.currentSafetyTimer != nil)
+        stopError = NoCapsError("HID restore blocked")
+        currentEvent = nil
+        quitModalReturns = true
+        events.removeAll()
+        delegate.appLifecycle.performModalAlert(fallback: ()) {
+            check(delegate.applicationShouldTerminate(app) == .terminateCancel)
+        }
+        check(events == ["focusModal"] && delegate.appLifecycle.cleanupPending)
+
+        // (f) System session-end Apple Events (logout/restart/shutdown, attribute & param) NEVER show modals or block on restore failure.
+        let shutdownEvents: [NSAppleEventDescriptor] = [
+            makeQuitEvent(attribute: NSAppleEventDescriptor(typeCode: kAELogOut)),
+            makeQuitEvent(attribute: NSAppleEventDescriptor(enumCode: kAEReallyLogOut)),
+            makeQuitEvent(param: NSAppleEventDescriptor(typeCode: kAERestart)),
+            makeQuitEvent(param: NSAppleEventDescriptor(enumCode: kAEShutDown)),
+        ]
+        quitModalReturns = false
+        for (index, shutdownEvent) in shutdownEvents.enumerated() {
+            stopError = nil
+            check(!delegate.appLifecycle.toggleEnabled())
+            check(remapperRunning && delegate.currentSafetyTimer != nil)
+            stopError = NoCapsError("System shutdown restore failure")
+            currentEvent = shutdownEvent
+            events.removeAll()
+            if index == 0 {
+                delegate.appLifecycle.performModalAlert(fallback: ()) {
+                    check(delegate.applicationShouldTerminate(app) == .terminateNow)
+                }
+            } else {
+                check(delegate.applicationShouldTerminate(app) == .terminateNow)
+            }
+            check(
+                events.isEmpty && !remapperRunning && delegate.appLifecycle.cleanupPending
+                    && delegate.appLifecycle.safetyMode == .off && delegate.currentSafetyTimer == nil)
+        }
+
+        // (g) System session-end Apple Event with clean restore stops remapper and returns .terminateNow cleanly.
+        stopError = nil
+        check(!delegate.appLifecycle.toggleEnabled())
+        check(remapperRunning && delegate.currentSafetyTimer != nil)
+        currentEvent = makeQuitEvent(attribute: NSAppleEventDescriptor(typeCode: kAEShutDown))
+        events.removeAll()
+        check(delegate.applicationShouldTerminate(app) == .terminateNow)
+        check(
+            events.isEmpty && !remapperRunning && !delegate.appLifecycle.cleanupPending
+                && delegate.appLifecycle.safetyMode == .off && delegate.currentSafetyTimer == nil)
+    }
+    print(
+        "Main host: instance lock, reusable CFRunLoopTimer, status diffing, menu, actions, reopen, permission focus, and termination passed"
+    )
 }

@@ -376,19 +376,18 @@ final class AppLifecycle {
         guard host.sessionIsActive, !cleanupPending, enabled, !screenAsleep else {
             return
         }
-        if !trusted {
-            guard !screenLocked else { return }
-            let nextStatus = host.checkAccessStatus()
-            if nextStatus != accessStatus {
-                accessStatus = nextStatus
-                refresh()
-            }
-            return
-        }
         if screenLocked {
             screenLocked = host.isScreenLocked()
             if !screenLocked {
                 refresh(checkPermission: true)
+            }
+            return
+        }
+        if !trusted {
+            let nextStatus = host.checkAccessStatus()
+            if nextStatus != accessStatus {
+                accessStatus = nextStatus
+                refresh()
             }
             return
         }

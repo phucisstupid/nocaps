@@ -49,13 +49,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
             var openSettingsURL: ((URL) -> Void)?
             var presentGuidanceModal: ((KeyboardAccess.PermissionGuidance) -> Bool)?
             var presentErrorModal: ((String) -> Void)?
+            var presentQuitRestoreFailureModal: ((String) -> Bool)?
+            var loginItemStatus: (() -> SMAppService.Status)?
+            var currentAppleEvent: (() -> NSAppleEventDescriptor?)?
             var onSafetyTimerFired: (() -> Void)?
         }
+
+        static let toggleEnabledSelector = #selector(toggleEnabled)
+        static let toggleLaunchAtLoginSelector = #selector(toggleLaunchAtLogin)
+        static let openPermissionsSelector = #selector(openPermissions)
+        static let showLastErrorSelector = #selector(showLastError)
 
         var testHooks: TestHooks?
         var testStatusButton: NSStatusBarButton?
         var currentSafetyTimer: CFRunLoopTimer? { timer }
         var appLifecycle: AppLifecycle { lifecycle }
+        var testTerminatingBySignal: Bool {
+            get { terminatingBySignal }
+            set { terminatingBySignal = newValue }
+        }
 
         func configureTestUI(
             header: NSMenuItem, toggle: NSMenuItem, permissions: NSMenuItem, details: NSMenuItem,
@@ -449,7 +461,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
 
     private func updateLoginItem() {
         guard let launchAtLogin else { return }
-        let status = SMAppService.mainApp.status
+        let status: SMAppService.Status
+        #if NOCAPS_CHECKS
+            status = testHooks?.loginItemStatus?() ?? SMAppService.mainApp.status
+        #else
+            status = SMAppService.mainApp.status
+        #endif
         launchAtLogin.state = status == .enabled ? .on : .off
         launchAtLogin.title = status == .requiresApproval ? "Launch at Login — Allow in Settings…" : "Launch at Login"
     }
@@ -595,8 +612,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
         if terminatingBySignal {
             return .terminateNow
         }
-        let isSystemShutdown = AppLifecycle.isSystemSessionEndQuitEvent(
-            NSAppleEventManager.shared().currentAppleEvent)
+        let currentEvent: NSAppleEventDescriptor?
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.currentAppleEvent {
+                currentEvent = override()
+            } else {
+                currentEvent = NSAppleEventManager.shared().currentAppleEvent
+            }
+        #else
+            currentEvent = NSAppleEventManager.shared().currentAppleEvent
+        #endif
+        let isSystemShutdown = AppLifecycle.isSystemSessionEndQuitEvent(currentEvent)
         let decision = lifecycle.handleShouldTerminate(isSystemShutdown: isSystemShutdown) { message in
             presentQuitRestoreFailureAlert(message)
         }
@@ -605,6 +631,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
 
     private func presentQuitRestoreFailureAlert(_ message: String) -> Bool {
         activateApp()
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.presentQuitRestoreFailureModal {
+                return override(message)
+            }
+        #endif
         let shouldQuitAnyway = autoreleasepool {
             let alert = NSAlert()
             alert.messageText = "NoCaps needs attention"
