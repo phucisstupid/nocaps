@@ -625,7 +625,13 @@ bool releaseKey(WORD key) {
 }
 
 bool releaseKeys() {
-    if (!control.needsRelease() || releaseKey(VK_LCONTROL)) control.released();
+    if (!control.needsRelease()) control.released();
+    // UIPI silently drops SendInput to an elevated foreground window while still returning count,
+    // so refuse to emit key-ups until focus leaves the elevated window.
+    if ((control.needsRelease() || escapeReleasePending) && foregroundWindowIsElevated()) {
+        return false;
+    }
+    if (control.needsRelease() && releaseKey(VK_LCONTROL)) control.released();
     if (escapeReleasePending && releaseKey(VK_ESCAPE)) escapeReleasePending = false;
     return !control.syntheticLeftDown && !escapeReleasePending;
 }
@@ -1027,12 +1033,13 @@ void updateTray() {
     }
 }
 
-void stopHook() {
+bool stopHook() {
     acceptingInput = false;
     capsDown = false;
     cancelPress();
     if (hook) unhookWindowsHookEx(hook);
     hook = nullptr;
+    return !control.syntheticLeftDown && !escapeReleasePending;
 }
 
 bool querySessionIsActive() noexcept {
@@ -1068,22 +1075,13 @@ void refresh(bool allowTrim) {
         setFailure(capsLockOnError);
         canRemap = false;
     }
-    const bool elevatedForeground =
-        (behavior.isPressed() || control.syntheticLeftDown || escapeReleasePending)
-        && foregroundWindowIsElevated();
-    if (!canRemap || !acceptingInput || (elevatedForeground && behavior.isPressed())) {
-        if (elevatedForeground && !behavior.isPressed()) {
-            acceptingInput = false;
-            capsDown = false;
-            stopMouseHook();
-            if (hook) unhookWindowsHookEx(hook);
-            hook = nullptr;
-        } else {
-            stopHook();
-        }
+    const bool elevatedWhilePressed = canRemap && behavior.isPressed() && foregroundWindowIsElevated();
+    bool keysReleased = true;
+    if (!canRemap || !acceptingInput || elevatedWhilePressed) {
+        keysReleased = stopHook();
     }
     // Finish pending releases and wait for Caps to come up before installing the hook.
-    if (canRemap && !hook && !elevatedForeground && releaseKeys()) {
+    if (canRemap && !hook && !elevatedWhilePressed && keysReleased && releaseKeys()) {
         if (!(getAsyncKeyState(VK_CAPITAL) & 0x8000)) {
             capsDown = false;
             control.physicalLeftDown = (getAsyncKeyState(VK_LCONTROL) & 0x8000) != 0;
