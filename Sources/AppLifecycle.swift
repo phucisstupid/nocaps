@@ -51,6 +51,11 @@ final class AppLifecycle {
         case didBecomeActive
     }
 
+    struct PermissionPromptResult: Equatable {
+        let shouldOpenSettings: Bool
+        let errorToShow: String?
+    }
+
     struct StatusSnapshot: Equatable {
         let enabled: Bool
         let trusted: Bool
@@ -229,6 +234,31 @@ final class AppLifecycle {
     func applyAccessStatus(_ status: KeyboardAccess.AccessStatus) {
         accessStatus = status
         refresh()
+    }
+
+    func runPermissionPrompt(
+        checkPermission: Bool,
+        showActivationError: Bool,
+        confirmGuidance: (KeyboardAccess.AccessStatus) -> Bool,
+        requestAccess: () -> KeyboardAccess.AccessStatus
+    ) -> PermissionPromptResult {
+        let wasEnabled = enabled
+        refresh(checkPermission: checkPermission)
+        if trusted {
+            let errorToShow =
+                showActivationError && host.sessionIsActive && !screenInactive && wasEnabled ? lastError : nil
+            return PermissionPromptResult(shouldOpenSettings: false, errorToShow: errorToShow)
+        }
+        guard confirmGuidance(accessStatus) else {
+            return PermissionPromptResult(shouldOpenSettings: false, errorToShow: nil)
+        }
+        applyAccessStatus(requestAccess())
+        if trusted {
+            let errorToShow =
+                showActivationError && host.sessionIsActive && !screenInactive && wasEnabled ? lastError : nil
+            return PermissionPromptResult(shouldOpenSettings: false, errorToShow: errorToShow)
+        }
+        return PermissionPromptResult(shouldOpenSettings: true, errorToShow: nil)
     }
 
     func handleMenuWillOpen() {

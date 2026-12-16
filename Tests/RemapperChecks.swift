@@ -69,6 +69,7 @@ func runKeyRemapperChecks() throws {
     try withTestDirectory("idle", checkIdleAndTapDisabled)
     try withTestDirectory("idle-mouse", checkIdleMouseTapAndThrottledVerify)
     try withTestDirectory("disconnect-verify", checkDisconnectedKeyboardVerify)
+    try withTestDirectory("tap-recovery", checkEventTapValidationAndRecovery)
 }
 
 private func checkInactiveSessionCleanup(in directory: URL) throws {
@@ -1001,6 +1002,324 @@ private func checkDisconnectedKeyboardVerify(in directory: URL) throws {
     waitOnMainRunLoop { topologyChanges == [true] }
     check(errors.isEmpty && topologyChanges == [true])
     try singleRemapper.stop()
+}
+
+private final class FakeTapController {
+    var createdByKind: [KeyRemapper.TapKind: [CFMachPort]] = [:]
+    var enabledPorts: Set<ObjectIdentifier> = []
+    var refuseEnablePorts: Set<ObjectIdentifier> = []
+    var refuseEnableNewKinds: Set<KeyRemapper.TapKind> = []
+    var failCreateKinds: Set<KeyRemapper.TapKind> = []
+    var invalidatedCount = 0
+
+    func makeDriver() -> KeyRemapper.TapDriver {
+        KeyRemapper.TapDriver(
+            create: { [self] kind in
+                if failCreateKinds.contains(kind) { return nil }
+                let port = CFMachPortCreate(kCFAllocatorDefault, { _, _, _, _ in }, nil, nil)!
+                let id = ObjectIdentifier(port)
+                createdByKind[kind, default: []].append(port)
+                if !refuseEnableNewKinds.contains(kind) {
+                    enabledPorts.insert(id)
+                } else {
+                    refuseEnablePorts.insert(id)
+                }
+                return port
+            },
+            isValid: { CFMachPortIsValid($0) },
+            setEnabled: { [self] port, enabled in
+                let id = ObjectIdentifier(port)
+                guard CFMachPortIsValid(port) else {
+                    enabledPorts.remove(id)
+                    return
+                }
+                if enabled {
+                    if !refuseEnablePorts.contains(id) {
+                        enabledPorts.insert(id)
+                    }
+                } else {
+                    enabledPorts.remove(id)
+                }
+            },
+            isEnabled: { [self] port in
+                CFMachPortIsValid(port) && enabledPorts.contains(ObjectIdentifier(port))
+            },
+            invalidate: { [self] port in
+                invalidatedCount += 1
+                enabledPorts.remove(ObjectIdentifier(port))
+                CFMachPortInvalidate(port)
+            }
+        )
+    }
+
+    func ports(for kind: KeyRemapper.TapKind) -> [CFMachPort] {
+        createdByKind[kind, default: []]
+    }
+
+    func isEnabled(_ port: CFMachPort) -> Bool {
+        CFMachPortIsValid(port) && enabledPorts.contains(ObjectIdentifier(port))
+    }
+
+    func disable(_ port: CFMachPort) {
+        enabledPorts.remove(ObjectIdentifier(port))
+    }
+
+    func refuseEnable(_ port: CFMachPort) {
+        let id = ObjectIdentifier(port)
+        enabledPorts.remove(id)
+        refuseEnablePorts.insert(id)
+    }
+}
+
+private func checkEventTapValidationAndRecovery(in directory: URL) throws {
+    let src = KeyboardMapping.sourceKey
+    let dst = KeyboardMapping.destinationKey
+    let caps: KeyboardMapping.Entry = [src: KeyboardMapping.capsUsage, dst: 0x7_0000_0004]
+    let owned: KeyboardMapping.Entry = [src: KeyboardMapping.capsUsage, dst: KeyboardMapping.reservedUsage]
+    let journalURL = directory.appendingPathComponent("tap.plist")
+    var current = [caps]
+    let kbd = KeyboardMapping.Keyboard(
+        id: "tap-kbd",
+        readProperty: { current as CFArray },
+        writeMappings: { current = $0 })
+    let mapping = KeyboardMapping(journalURL: journalURL, keyboards: { [kbd] })
+
+    // (a) Healthy start, normal reuse, and invalidated reused eventTap recreation.
+    let controller = FakeTapController()
+    var suspends = 0
+    let remapper = KeyRemapper(
+        mapping: mapping,
+        secureInputEnabled: { false },
+        physicalFlags: { [] },
+        tapDriver: controller.makeDriver())
+    remapper.onInputSuspended = { error in
+        check(error == nil)
+        suspends += 1
+    }
+    try remapper.updateSession(isActive: true)
+
+    let startedCount = try remapper.start()
+    check(startedCount == 1 && remapper.isRunning && remapper.hasEventTap && current == [owned])
+    check(controller.ports(for: .keyboard).count == 1)
+    let firstTap = controller.ports(for: .keyboard)[0]
+    check(CFMachPortIsValid(firstTap) && controller.isEnabled(firstTap) && remapper.checkEventTapEnabled())
+
+    // Normal timeout suspension keeps and reuses a valid tap that re-enables cleanly.
+    controller.disable(firstTap)
+    check(!remapper.checkEventTapEnabled())
+    waitOnMainRunLoop { suspends == 1 }
+    check(suspends == 1 && !remapper.isRunning && remapper.hasEventTap)
+    let reusedCount = try remapper.start()
+    check(reusedCount == 1 && remapper.isRunning && controller.ports(for: .keyboard).count == 1)
+    check(CFMachPortIsValid(firstTap) && controller.isEnabled(firstTap))
+
+    // Invalidating the reused eventTap triggers suspension and clean recreation on start().
+    CFMachPortInvalidate(firstTap)
+    check(!remapper.checkEventTapEnabled())
+    waitOnMainRunLoop { suspends == 2 }
+    check(suspends == 2 && !remapper.isRunning && remapper.hasEventTap)
+    let recreatedCount = try remapper.start()
+    check(recreatedCount == 1 && remapper.isRunning && remapper.hasEventTap && current == [owned])
+    check(controller.ports(for: .keyboard).count == 2)
+    let secondTap = controller.ports(for: .keyboard)[1]
+    check(!CFMachPortIsValid(firstTap) && CFMachPortIsValid(secondTap) && controller.isEnabled(secondTap))
+
+    // (b) Reused eventTap that stays disabled after tapEnable recreates once and recovers.
+    controller.refuseEnable(secondTap)
+    check(!remapper.checkEventTapEnabled())
+    waitOnMainRunLoop { suspends == 3 }
+    let recoveredCount = try remapper.start()
+    check(recoveredCount == 1 && remapper.isRunning && remapper.hasEventTap && current == [owned])
+    check(controller.ports(for: .keyboard).count == 3)
+    let thirdTap = controller.ports(for: .keyboard)[2]
+    check(!CFMachPortIsValid(secondTap) && CFMachPortIsValid(thirdTap) && controller.isEnabled(thirdTap))
+
+    // (c1) Reused eventTap refuses enable AND recreated tap also refuses enable: tears down cleanly,
+    // restores Caps Lock, removes journal, and throws NoCapsError without leaving hasEventTap == true.
+    controller.refuseEnable(thirdTap)
+    controller.refuseEnableNewKinds.insert(.keyboard)
+    check(!remapper.checkEventTapEnabled())
+    waitOnMainRunLoop { suspends == 4 }
+    do {
+        _ = try remapper.start()
+        failCheck("Expected NoCapsError when reused and recreated event taps stay disabled")
+    } catch let error as NoCapsError {
+        check(error.errorDescription == KeyboardAccess.tapDeniedErrorMessage())
+    }
+    check(controller.ports(for: .keyboard).count == 4)
+    let deadRecreatedTap = controller.ports(for: .keyboard)[3]
+    check(
+        !remapper.isRunning && !remapper.hasEventTap && !CFMachPortIsValid(thirdTap)
+            && !CFMachPortIsValid(deadRecreatedTap) && current == [caps]
+            && !FileManager.default.fileExists(atPath: journalURL.path))
+
+    // (c2) Fresh start whose new eventTap stays disabled aborts without redundant recreation and restores Caps Lock.
+    do {
+        _ = try remapper.start()
+        failCheck("Expected NoCapsError when fresh event tap stays disabled")
+    } catch let error as NoCapsError {
+        check(error.errorDescription == KeyboardAccess.tapDeniedErrorMessage())
+    }
+    check(controller.ports(for: .keyboard).count == 5)
+    let deadFreshTap = controller.ports(for: .keyboard)[4]
+    check(
+        !remapper.isRunning && !remapper.hasEventTap && !CFMachPortIsValid(deadFreshTap)
+            && current == [caps] && !FileManager.default.fileExists(atPath: journalURL.path))
+
+    // (c3) Reused eventTap refuses enable and recreation tapCreate returns nil: tears down and restores Caps Lock.
+    controller.refuseEnableNewKinds.remove(.keyboard)
+    let sixthStartCount = try remapper.start()
+    check(sixthStartCount == 1 && current == [owned])
+    let sixthTap = controller.ports(for: .keyboard)[5]
+    controller.refuseEnable(sixthTap)
+    controller.failCreateKinds.insert(.keyboard)
+    check(!remapper.checkEventTapEnabled())
+    waitOnMainRunLoop { suspends == 5 }
+    do {
+        _ = try remapper.start()
+        failCheck("Expected NoCapsError when recreation tapCreate returns nil")
+    } catch let error as NoCapsError {
+        check(error.errorDescription == KeyboardAccess.tapDeniedErrorMessage())
+    }
+    check(
+        !remapper.isRunning && !remapper.hasEventTap && !CFMachPortIsValid(sixthTap)
+            && current == [caps] && !FileManager.default.fileExists(atPath: journalURL.path))
+
+    // (c4) Invalidated reused eventTap when tapCreate returns nil also tears down and restores Caps Lock.
+    controller.failCreateKinds.remove(.keyboard)
+    let seventhStartCount = try remapper.start()
+    check(seventhStartCount == 1 && current == [owned])
+    let seventhTap = controller.ports(for: .keyboard)[6]
+    CFMachPortInvalidate(seventhTap)
+    controller.failCreateKinds.insert(.keyboard)
+    check(!remapper.checkEventTapEnabled())
+    waitOnMainRunLoop { suspends == 6 }
+    do {
+        _ = try remapper.start()
+        failCheck("Expected NoCapsError when invalidated tap cannot be recreated")
+    } catch let error as NoCapsError {
+        check(error.errorDescription == KeyboardAccess.tapDeniedErrorMessage())
+    }
+    check(
+        !remapper.isRunning && !remapper.hasEventTap && !CFMachPortIsValid(seventhTap)
+            && current == [caps] && !FileManager.default.fileExists(atPath: journalURL.path))
+
+    // (d) Invalidated and un-reenableable heldMouseTap & idleMouseTap recreation.
+    controller.failCreateKinds.remove(.keyboard)
+    let mouseController = FakeTapController()
+    let mouseRemapper = KeyRemapper(
+        mapping: mapping,
+        eventCollector: { _, _ in },
+        secureInputEnabled: { false },
+        physicalFlags: { [] },
+        tapDriver: mouseController.makeDriver())
+    try mouseRemapper.updateSession(isActive: true)
+    let mouseStartCount = try mouseRemapper.start()
+    check(mouseStartCount == 1 && mouseRemapper.isRunning)
+
+    // heldMouseTap: first Caps press creates it; release disables it.
+    check(
+        mouseRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 1)) == nil)
+    check(mouseController.ports(for: .heldMouse).count == 1)
+    let heldTap1 = mouseController.ports(for: .heldMouse)[0]
+    check(CFMachPortIsValid(heldTap1) && mouseController.isEnabled(heldTap1))
+    check(
+        mouseRemapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 1.02)) == nil)
+    check(!mouseController.isEnabled(heldTap1))
+
+    // Invalidated heldMouseTap is torn down and recreated on next Caps press.
+    CFMachPortInvalidate(heldTap1)
+    check(
+        mouseRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 2)) == nil)
+    check(mouseController.ports(for: .heldMouse).count == 2)
+    let heldTap2 = mouseController.ports(for: .heldMouse)[1]
+    check(!CFMachPortIsValid(heldTap1) && CFMachPortIsValid(heldTap2) && mouseController.isEnabled(heldTap2))
+    check(
+        mouseRemapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 2.02)) == nil)
+    check(!mouseController.isEnabled(heldTap2))
+
+    // Reused heldMouseTap that stays disabled after tapEnable is torn down and recreated cleanly.
+    mouseController.refuseEnable(heldTap2)
+    check(
+        mouseRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 3)) == nil)
+    check(mouseController.ports(for: .heldMouse).count == 3)
+    let heldTap3 = mouseController.ports(for: .heldMouse)[2]
+    check(!CFMachPortIsValid(heldTap2) && CFMachPortIsValid(heldTap3) && mouseController.isEnabled(heldTap3))
+
+    // Timeout rearm of an invalidated heldMouseTap while held recreates cleanly off-callback.
+    CFMachPortInvalidate(heldTap3)
+    let heldTimeout = mouseEvent(.leftMouseDown)
+    check(
+        mouseRemapper.handleHeldMouse(proxy: nil, type: .tapDisabledByTimeout, event: heldTimeout)?
+            .takeUnretainedValue() === heldTimeout)
+    waitOnMainRunLoop { mouseController.ports(for: .heldMouse).count == 4 }
+    let heldTap4 = mouseController.ports(for: .heldMouse)[3]
+    check(CFMachPortIsValid(heldTap4) && mouseController.isEnabled(heldTap4))
+    check(
+        mouseRemapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 3.05)) == nil)
+    check(!mouseController.isEnabled(heldTap4))
+
+    // Un-reenableable fresh heldMouseTap tears down and remembers attempted so keypresses do not spin tapCreate.
+    CFMachPortInvalidate(heldTap4)
+    mouseController.refuseEnableNewKinds.insert(.heldMouse)
+    check(
+        mouseRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 4)) == nil)
+    check(mouseController.ports(for: .heldMouse).count == 5)
+    check(!CFMachPortIsValid(mouseController.ports(for: .heldMouse)[4]))
+    check(
+        mouseRemapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 4.02)) == nil)
+    check(
+        mouseRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 5)) == nil)
+    check(mouseController.ports(for: .heldMouse).count == 5)
+    check(
+        mouseRemapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 5.02)) == nil)
+    mouseController.refuseEnableNewKinds.remove(.heldMouse)
+
+    // idleMouseTap: entering Deep Idle creates it; waking disables it; invalidation recreates it on next idle.
+    check(mouseRemapper.enterIdle() && mouseRemapper.isIdle)
+    check(mouseController.ports(for: .idleMouse).count == 1)
+    let idleTap1 = mouseController.ports(for: .idleMouse)[0]
+    check(CFMachPortIsValid(idleTap1) && mouseController.isEnabled(idleTap1))
+    let wakeEvent = keyboardEvent(kVK_ANSI_A, type: .keyDown)
+    check(mouseRemapper.handle(proxy: nil, type: .keyDown, event: wakeEvent)?.takeUnretainedValue() === wakeEvent)
+    waitOnMainRunLoop { !mouseController.isEnabled(idleTap1) }
+    check(!mouseRemapper.isIdle && !mouseController.isEnabled(idleTap1))
+
+    CFMachPortInvalidate(idleTap1)
+    check(mouseRemapper.enterIdle() && mouseRemapper.isIdle)
+    check(mouseController.ports(for: .idleMouse).count == 2)
+    let idleTap2 = mouseController.ports(for: .idleMouse)[1]
+    check(!CFMachPortIsValid(idleTap1) && CFMachPortIsValid(idleTap2) && mouseController.isEnabled(idleTap2))
+
+    // Reused idleMouseTap that stays disabled after tapEnable is recreated on rearmIdleMouseTap().
+    mouseRemapper.disableIdleMouseTap()
+    check(!mouseController.isEnabled(idleTap2))
+    mouseController.refuseEnable(idleTap2)
+    mouseRemapper.rearmIdleMouseTap()
+    check(mouseController.ports(for: .idleMouse).count == 3)
+    let idleTap3 = mouseController.ports(for: .idleMouse)[2]
+    check(!CFMachPortIsValid(idleTap2) && CFMachPortIsValid(idleTap3) && mouseController.isEnabled(idleTap3))
+
+    // Timeout rearm of an invalidated idleMouseTap while idle recreates cleanly off-callback.
+    CFMachPortInvalidate(idleTap3)
+    let idleTimeout = mouseEvent(.leftMouseDown)
+    check(
+        mouseRemapper.handleIdleMouse(type: .tapDisabledByTimeout, event: idleTimeout)?.takeUnretainedValue()
+            === idleTimeout)
+    waitOnMainRunLoop { mouseController.ports(for: .idleMouse).count == 4 }
+    let idleTap4 = mouseController.ports(for: .idleMouse)[3]
+    check(CFMachPortIsValid(idleTap4) && mouseController.isEnabled(idleTap4))
+
+    // stop() cleans up all taps and restores Caps Lock cleanly.
+    let mouseStopped = try mouseRemapper.stop()
+    check(mouseStopped)
+    let kbdTap = mouseController.ports(for: .keyboard)[0]
+    check(
+        !mouseRemapper.isRunning && !mouseRemapper.hasEventTap
+            && !CFMachPortIsValid(kbdTap) && !CFMachPortIsValid(idleTap4)
+            && current == [caps] && !FileManager.default.fileExists(atPath: journalURL.path))
+    check(controller.createdByKind.values.flatMap { $0 }.allSatisfy { !CFMachPortIsValid($0) })
+    check(mouseController.createdByKind.values.flatMap { $0 }.allSatisfy { !CFMachPortIsValid($0) })
 }
 
 private func checkControlEvents(_ events: [CGEvent]) {

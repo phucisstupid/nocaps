@@ -166,8 +166,9 @@ func checkAppLifecycle() {
     checkApplicationActivatedAndPausedGuards()
     checkScreenSleepSessionAndMenu()
     checkToggleSuspendedTapAndTerminate()
+    checkPermissionPromptFlows()
     print(
-        "App lifecycle: launch, status derivation, 6-mode SafetyMode transitions, backoff, probes, sleep/session, and termination passed"
+        "App lifecycle: launch, status derivation, 6-mode SafetyMode transitions, backoff, probes, sleep/session, permissions, and termination passed"
     )
 }
 
@@ -911,4 +912,190 @@ private func checkToggleSuspendedTapAndTerminate() {
     check(!sigBgLifecycle.launch(preflightedStatus: { .granted }))
     check(sigBgLifecycle.handleSignalTerminate())
     check(sigBgLifecycle.cleanupPending && sigBgLifecycle.safetyMode == .off && !sigBgLifecycle.safetyTimerArmed)
+
+    // Dead/un-reenableable tap throwing NoCapsError on input-suspended refresh pauses safely (no 1 s spin loop).
+    let deadTapHost = MockLifecycleHost()
+    let deadTapLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: deadTapHost)
+    check(!deadTapLifecycle.launch(preflightedStatus: { .granted }))
+    deadTapHost.isRemapperRunning = false
+    deadTapHost.hasRemapperEventTap = true
+    deadTapHost.startError = NoCapsError(KeyboardAccess.tapDeniedErrorMessage())
+    deadTapLifecycle.handleInputSuspended(error: nil)
+    check(
+        !deadTapLifecycle.enabled && deadTapLifecycle.lastError == KeyboardAccess.tapDeniedErrorMessage()
+            && !deadTapHost.isRemapperRunning && !deadTapHost.hasRemapperEventTap
+            && deadTapLifecycle.safetyMode == .off && !deadTapLifecycle.safetyTimerArmed)
+}
+
+private func checkPermissionPromptFlows() {
+    let capsOnError = "Turn Caps Lock off before enabling NoCaps."
+
+    // 1. openPermissions(): permission granted while guidance was open -> immediate activation failure surfaces error.
+    let grantHost = MockLifecycleHost()
+    grantHost.accessStatus = .denied
+    let grantLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: grantHost)
+    check(grantLifecycle.launch(preflightedStatus: { .denied }))
+    grantHost.startError = NoCapsError(capsOnError)
+    var guidanceStatuses: [KeyboardAccess.AccessStatus] = []
+    let grantResult = grantLifecycle.runPermissionPrompt(
+        checkPermission: true,
+        showActivationError: true,
+        confirmGuidance: { status in
+            guidanceStatuses.append(status)
+            return true
+        },
+        requestAccess: {
+            grantHost.accessStatus = .granted
+            return .granted
+        })
+    check(
+        guidanceStatuses == [.denied]
+            && grantResult == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: capsOnError)
+            && grantLifecycle.trusted && !grantLifecycle.enabled && grantLifecycle.lastError == capsOnError
+            && !grantHost.isRemapperRunning)
+
+    // 2. openPermissions(): permission already granted before click -> refresh activation failure surfaces error.
+    let preGrantedHost = MockLifecycleHost()
+    preGrantedHost.accessStatus = .denied
+    let preGrantedLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: preGrantedHost)
+    check(preGrantedLifecycle.launch(preflightedStatus: { .denied }))
+    preGrantedHost.accessStatus = .granted
+    preGrantedHost.startError = NoCapsError(capsOnError)
+    var preGrantedGuidanceCalls = 0
+    var preGrantedRequestCalls = 0
+    let preGrantedResult = preGrantedLifecycle.runPermissionPrompt(
+        checkPermission: true,
+        showActivationError: true,
+        confirmGuidance: { _ in
+            preGrantedGuidanceCalls += 1
+            return true
+        },
+        requestAccess: {
+            preGrantedRequestCalls += 1
+            return .granted
+        })
+    check(
+        preGrantedGuidanceCalls == 0 && preGrantedRequestCalls == 0
+            && preGrantedResult
+                == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: capsOnError)
+            && preGrantedLifecycle.trusted && !preGrantedLifecycle.enabled
+            && preGrantedLifecycle.lastError == capsOnError)
+
+    // 3. openPermissions(): clicking "Later" on guidance never opens Settings or pops an error (even with prior error).
+    let laterHost = MockLifecycleHost()
+    laterHost.accessStatus = .granted
+    let laterLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: laterHost)
+    check(!laterLifecycle.launch(preflightedStatus: { .granted }))
+    laterLifecycle.handleInputSuspended(error: NoCapsError("Previous error"))
+    check(!laterLifecycle.enabled && laterLifecycle.lastError == "Previous error")
+    laterHost.accessStatus = .limitedToSelectedApps
+    var laterRequestCalls = 0
+    let laterResult = laterLifecycle.runPermissionPrompt(
+        checkPermission: true,
+        showActivationError: true,
+        confirmGuidance: { status in
+            check(status == .limitedToSelectedApps)
+            return false
+        },
+        requestAccess: {
+            laterRequestCalls += 1
+            return .granted
+        })
+    check(
+        laterRequestCalls == 0
+            && laterResult == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: nil)
+            && laterLifecycle.lastError == "Previous error")
+
+    // 4. openPermissions(): when already paused with a prior error and permission becomes granted, do not pop stale error.
+    let staleErrResult = laterLifecycle.runPermissionPrompt(
+        checkPermission: true,
+        showActivationError: true,
+        confirmGuidance: { _ in true },
+        requestAccess: {
+            laterHost.accessStatus = .granted
+            return .granted
+        })
+    check(
+        staleErrResult == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: nil)
+            && laterLifecycle.trusted && !laterLifecycle.enabled && laterLifecycle.lastError == "Previous error")
+
+    // 5. openPermissions(): still untrusted after request opens System Settings without popping an error alert.
+    let deniedHost = MockLifecycleHost()
+    deniedHost.accessStatus = .denied
+    let deniedLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: deniedHost)
+    check(deniedLifecycle.launch(preflightedStatus: { .denied }))
+    let deniedResult = deniedLifecycle.runPermissionPrompt(
+        checkPermission: true,
+        showActivationError: true,
+        confirmGuidance: { _ in true },
+        requestAccess: { .denied })
+    check(
+        deniedResult == AppLifecycle.PermissionPromptResult(shouldOpenSettings: true, errorToShow: nil)
+            && !deniedLifecycle.trusted && deniedLifecycle.lastError == nil)
+
+    // 6. Launch flow (showActivationError: false) never pops an error dialog even if immediate activation fails.
+    let launchHost = MockLifecycleHost()
+    launchHost.accessStatus = .denied
+    let launchLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: launchHost)
+    check(launchLifecycle.launch(preflightedStatus: { .denied }))
+    launchHost.startError = NoCapsError(capsOnError)
+    let launchResult = launchLifecycle.runPermissionPrompt(
+        checkPermission: false,
+        showActivationError: false,
+        confirmGuidance: { _ in true },
+        requestAccess: {
+            launchHost.accessStatus = .granted
+            return .granted
+        })
+    check(
+        launchResult == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: nil)
+            && launchLifecycle.trusted && !launchLifecycle.enabled && launchLifecycle.lastError == capsOnError)
+
+    // 7. Off-console and screen-locked sessions never pop an error dialog during permission prompts.
+    let bgHost = MockLifecycleHost()
+    bgHost.consoleSession = false
+    bgHost.accessStatus = .denied
+    let bgLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: bgHost)
+    check(!bgLifecycle.launch(preflightedStatus: { .denied }))
+    bgHost.accessStatus = .granted
+    let bgResult = bgLifecycle.runPermissionPrompt(
+        checkPermission: true,
+        showActivationError: true,
+        confirmGuidance: { _ in true },
+        requestAccess: { .granted })
+    check(bgResult == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: nil))
+
+    let lockedHost = MockLifecycleHost()
+    lockedHost.screenLocked = true
+    lockedHost.accessStatus = .denied
+    let lockedLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: lockedHost)
+    check(!lockedLifecycle.launch(preflightedStatus: { .denied }))
+    lockedHost.accessStatus = .granted
+    let lockedResult = lockedLifecycle.runPermissionPrompt(
+        checkPermission: true,
+        showActivationError: true,
+        confirmGuidance: { _ in true },
+        requestAccess: { .granted })
+    check(lockedResult == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: nil))
+
+    // 8. toggleEnabled() while untrusted -> granting access with immediate activation failure surfaces error.
+    let toggleHost = MockLifecycleHost()
+    toggleHost.accessStatus = .granted
+    let toggleLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: toggleHost)
+    check(!toggleLifecycle.launch(preflightedStatus: { .granted }))
+    check(!toggleLifecycle.toggleEnabled())
+    toggleHost.accessStatus = .denied
+    check(toggleLifecycle.toggleEnabled())
+    toggleHost.startError = NoCapsError(capsOnError)
+    let toggleResult = toggleLifecycle.runPermissionPrompt(
+        checkPermission: false,
+        showActivationError: true,
+        confirmGuidance: { _ in true },
+        requestAccess: {
+            toggleHost.accessStatus = .granted
+            return .granted
+        })
+    check(
+        toggleResult == AppLifecycle.PermissionPromptResult(shouldOpenSettings: false, errorToShow: capsOnError)
+            && toggleLifecycle.trusted && !toggleLifecycle.enabled && toggleLifecycle.lastError == capsOnError)
 }

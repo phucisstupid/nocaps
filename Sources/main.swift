@@ -155,7 +155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
         }
 
         if lifecycle.launch(preflightedStatus: { self.joinAccessPreflight() }) {
-            promptForPermissions(checkPermission: false)
+            promptForPermissions(checkPermission: false, showActivationError: false)
         }
     }
 
@@ -298,25 +298,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
 
     @objc private func toggleEnabled() {
         if lifecycle.toggleEnabled() {
-            promptForPermissions(checkPermission: false)
+            promptForPermissions(checkPermission: false, showActivationError: true)
+            return
         }
         showLastError()
     }
 
     @objc private func openPermissions() {
-        promptForPermissions(checkPermission: true)
+        promptForPermissions(checkPermission: true, showActivationError: true)
     }
 
-    private func promptForPermissions(checkPermission: Bool) {
+    private func promptForPermissions(checkPermission: Bool, showActivationError: Bool) {
         NSApp.activate(ignoringOtherApps: true)
-        lifecycle.refresh(checkPermission: checkPermission)
-        guard !lifecycle.trusted else { return }
-        if let guidance = KeyboardAccess.guidance(for: lifecycle.accessStatus) {
-            guard showPermissionGuidance(guidance) else { return }
-        }
-        lifecycle.applyAccessStatus(KeyboardAccess.requestAccess())
-        if !lifecycle.trusted, let url = URL(string: KeyboardAccess.settingsURLString()) {
+        let result = lifecycle.runPermissionPrompt(
+            checkPermission: checkPermission,
+            showActivationError: showActivationError,
+            confirmGuidance: { status in
+                guard let guidance = KeyboardAccess.guidance(for: status) else { return true }
+                return showPermissionGuidance(guidance)
+            },
+            requestAccess: { KeyboardAccess.requestAccess() }
+        )
+        if result.shouldOpenSettings, let url = URL(string: KeyboardAccess.settingsURLString()) {
             NSWorkspace.shared.open(url)
+        }
+        if let error = result.errorToShow {
+            showError(error)
         }
     }
 
