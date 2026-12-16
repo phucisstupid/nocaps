@@ -729,8 +729,16 @@ final class KeyRemapper {
         guard inputState == .active, behavior.isPressed else { return forwarded }
         let isPromotionTrigger: Bool
         switch type {
-        case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             isPromotionTrigger = true
+        case .scrollWheel:
+            let momentumPhase = event.getIntegerValueField(.scrollWheelEventMomentumPhase)
+            let scrollPhase = event.getIntegerValueField(.scrollWheelEventScrollPhase)
+            isPromotionTrigger =
+                momentumPhase == Int64(CGMomentumScrollPhase.none.rawValue)
+                && scrollPhase != Int64(CGScrollPhase.ended.rawValue)
+                && scrollPhase != Int64(CGScrollPhase.cancelled.rawValue)
+                && scrollPhase != Int64(CGScrollPhase.mayBegin.rawValue)
         case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
             .leftMouseUp, .rightMouseUp, .otherMouseUp:
             isPromotionTrigger = false
@@ -933,7 +941,14 @@ final class KeyRemapper {
 
     @inline(never)
     private func handleNonActive(proxy: CGEventTapProxy?, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        guard inputState == .idle else { return Unmanaged.passUnretained(event) }
+        guard inputState == .idle else {
+            if (type == .keyDown || type == .keyUp)
+                && event.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_F20)
+            {
+                return nil
+            }
+            return Unmanaged.passUnretained(event)
+        }
         inputState = .active
         idleMouseTapArmed = false
         disableIdleMouseTapAsync()

@@ -471,7 +471,8 @@ private func checkEventDispatch(in directory: URL) throws {
     waitOnMainRunLoop { secureF20PendingRefreshes == 1 }
     check(secureF20PendingRefreshes == 1)
 
-    // 3. Idle -> Secure Input -> F20 keyDown suspends and swallows raw F20.
+    // 3. Idle -> Secure Input -> F20 keyDown suspends and swallows raw F20; follow-up F20 keyUp and autorepeat keyDown
+    // arriving during the async inputState == .stopped teardown window are also swallowed while unrelated keys pass through.
     actions.removeAll()
     var secureF20DownRefreshes = 0
     let secureF20Down = KeyRemapper(
@@ -481,6 +482,19 @@ private func checkEventDispatch(in directory: URL) throws {
     try secureF20Down.updateSession(isActive: true)
     check(
         secureF20Down.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 5.6)) == nil)
+    check(
+        secureF20Down.handle(
+            proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 5.61, autorepeat: true))
+            == nil)
+    check(
+        secureF20Down.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 5.62)) == nil)
+    let stoppedPassA = keyboardEvent(kVK_ANSI_A, type: .keyDown, at: 5.63)
+    check(
+        secureF20Down.handle(proxy: nil, type: .keyDown, event: stoppedPassA)?.takeUnretainedValue() === stoppedPassA)
+    let stoppedPassShift = keyboardEvent(kVK_Shift, type: .flagsChanged, flags: .maskShift, at: 5.64)
+    check(
+        secureF20Down.handle(proxy: nil, type: .flagsChanged, event: stoppedPassShift)?.takeUnretainedValue()
+            === stoppedPassShift)
     check(actions.isEmpty && !secureF20Down.isKeyPressed)
     waitOnMainRunLoop { secureF20DownRefreshes == 1 }
     check(secureF20DownRefreshes == 1)
@@ -510,10 +524,15 @@ private func mouseEvent(
     return event
 }
 
-private func scrollEvent(flags: CGEventFlags = [], at location: CGPoint = CGPoint(x: 55, y: 75)) -> CGEvent {
+private func scrollEvent(
+    flags: CGEventFlags = [], at location: CGPoint = CGPoint(x: 55, y: 75),
+    scrollPhase: Int64 = 0, momentumPhase: Int64 = 0
+) -> CGEvent {
     let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 12, wheel2: 0, wheel3: 0)!
     event.location = location
     event.flags = flags
+    event.setIntegerValueField(.scrollWheelEventScrollPhase, value: scrollPhase)
+    event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentumPhase)
     return event
 }
 
@@ -650,28 +669,72 @@ private func checkHeldMouseTap(in directory: URL) throws {
         check(heldTapStates == [true, false])
     }
 
-    // ScrollWheel while pending promotes immediately and ORs Control onto scroll events.
+    // Trackpad momentum scroll (momentumPhase != 0) and ended/cancelled/mayBegin scroll phases while pending
+    // must NOT promote Caps Lock to Control or inject Control flags; releasing Caps Lock still emits Escape.
     actions.removeAll()
     delivered.removeAll()
     heldTapStates.removeAll()
-    check(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 8.0)) == nil)
+    check(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 7.5)) == nil)
     waitOnMainRunLoop { heldTapStates == [true] }
     check(heldTapStates == [true])
-    let scroll1 = scrollEvent(flags: .maskAlternate, at: CGPoint(x: 90, y: 110))
-    check(remapper.handleHeldMouse(proxy: nil, type: .scrollWheel, event: scroll1)?.takeUnretainedValue() === scroll1)
-    check(
-        actions == [.controlDown] && delivered.count == 1
-            && delivered[0].flags == expectedControlFlags.union(.maskAlternate)
-            && delivered[0].location == CGPoint(x: 90, y: 110)
-            && scroll1.flags == expectedControlFlags.union(.maskAlternate))
-    checkControlEvents(delivered)
-    let scroll2 = scrollEvent()
-    check(remapper.handleHeldMouse(proxy: nil, type: .scrollWheel, event: scroll2)?.takeUnretainedValue() === scroll2)
-    check(scroll2.flags == expectedControlFlags && actions == [.controlDown])
-    check(remapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 8.05)) == nil)
-    check(actions == [.controlDown, .controlUp] && heldTapStates == [true])
+    let nonPromotingScrolls: [(Int64, Int64)] = [
+        (0, Int64(CGMomentumScrollPhase.begin.rawValue)),
+        (0, Int64(CGMomentumScrollPhase.continuous.rawValue)),
+        (0, Int64(CGMomentumScrollPhase.end.rawValue)),
+        (Int64(CGScrollPhase.ended.rawValue), 0),
+        (Int64(CGScrollPhase.cancelled.rawValue), 0),
+        (Int64(CGScrollPhase.mayBegin.rawValue), 0),
+    ]
+    for (scrollPhase, momentumPhase) in nonPromotingScrolls {
+        let ev = scrollEvent(scrollPhase: scrollPhase, momentumPhase: momentumPhase)
+        check(remapper.handleHeldMouse(proxy: nil, type: .scrollWheel, event: ev)?.takeUnretainedValue() === ev)
+        check(actions.isEmpty && ev.flags == [])
+    }
+    check(remapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 7.55)) == nil)
+    check(actions == [.escape, .escape] && heldTapStates == [true])
     waitOnMainRunLoop { heldTapStates == [true, false] }
     check(heldTapStates == [true, false])
+
+    // Discrete scroll wheel (phase 0/0) and active trackpad scroll (began/changed, momentum 0) promote immediately,
+    // and once Control is held, subsequent momentum/ended/cancelled/mayBegin scroll events still receive Control.
+    let promotingScrolls: [(Int64, Int64)] = [
+        (0, 0),
+        (Int64(CGScrollPhase.began.rawValue), 0),
+        (Int64(CGScrollPhase.changed.rawValue), 0),
+    ]
+    for (index, phases) in promotingScrolls.enumerated() {
+        actions.removeAll()
+        delivered.removeAll()
+        heldTapStates.removeAll()
+        let t = 8.0 + Double(index) * 0.2
+        check(remapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: t)) == nil)
+        waitOnMainRunLoop { heldTapStates == [true] }
+        check(heldTapStates == [true])
+        let scroll1 = scrollEvent(
+            flags: .maskAlternate, at: CGPoint(x: 90, y: 110), scrollPhase: phases.0, momentumPhase: phases.1)
+        check(
+            remapper.handleHeldMouse(proxy: nil, type: .scrollWheel, event: scroll1)?.takeUnretainedValue() === scroll1)
+        check(
+            actions == [.controlDown] && delivered.count == 1
+                && delivered[0].flags == expectedControlFlags.union(.maskAlternate)
+                && delivered[0].location == CGPoint(x: 90, y: 110)
+                && scroll1.flags == expectedControlFlags.union(.maskAlternate))
+        checkControlEvents(delivered)
+        let scroll2 = scrollEvent(scrollPhase: 0, momentumPhase: Int64(CGMomentumScrollPhase.continuous.rawValue))
+        check(
+            remapper.handleHeldMouse(proxy: nil, type: .scrollWheel, event: scroll2)?.takeUnretainedValue() === scroll2)
+        check(scroll2.flags == expectedControlFlags && actions == [.controlDown])
+        let scrollEnded = scrollEvent(scrollPhase: Int64(CGScrollPhase.ended.rawValue), momentumPhase: 0)
+        check(
+            remapper.handleHeldMouse(proxy: nil, type: .scrollWheel, event: scrollEnded)?.takeUnretainedValue()
+                === scrollEnded)
+        check(scrollEnded.flags == expectedControlFlags && actions == [.controlDown])
+        check(
+            remapper.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: t + 0.05)) == nil)
+        check(actions == [.controlDown, .controlUp] && heldTapStates == [true])
+        waitOnMainRunLoop { heldTapStates == [true, false] }
+        check(heldTapStates == [true, false])
+    }
 
     // heldMouseTap timeout rearms off-callback while held without suspending keyboard remapping; userInput ignored.
     actions.removeAll()
@@ -2012,7 +2075,8 @@ private func checkActiveSessionCapsLockToggle(in directory: URL) throws {
     waitOnMainRunLoop { heldTapStates == [true, false] }
     check(heldTapStates == [true, false])
 
-    // Initial F20 keyDown with .maskAlphaShift suspends cleanly, swallows the raw F20 keyDown, and avoids physicalFlags()/verify reads.
+    // Initial F20 keyDown with .maskAlphaShift suspends cleanly, swallows raw F20 keyDown/autorepeat/keyUp during
+    // the async .stopped teardown window while passing unrelated keys through, and avoids physicalFlags()/verify reads.
     actions.removeAll()
     delivered.removeAll()
     heldTapStates.removeAll()
@@ -2022,14 +2086,19 @@ private func checkActiveSessionCapsLockToggle(in directory: URL) throws {
     check(
         !remapper.isKeyPressed && actions.isEmpty && heldTapStates.isEmpty && physicalFlagsCalls == 0
             && !remapper.enterIdle())
+    let capsOnRepeat = keyboardEvent(kVK_F20, type: .keyDown, flags: .maskAlphaShift, at: 2.01, autorepeat: true)
+    check(remapper.handle(proxy: nil, type: .keyDown, event: capsOnRepeat) == nil)
+    let capsOnUp = keyboardEvent(kVK_F20, type: .keyUp, flags: .maskAlphaShift, at: 2.02)
+    check(remapper.handle(proxy: nil, type: .keyUp, event: capsOnUp) == nil)
+    let capsOnOtherA = keyboardEvent(kVK_ANSI_A, type: .keyDown, flags: .maskAlphaShift, at: 2.03)
+    check(remapper.handle(proxy: nil, type: .keyDown, event: capsOnOtherA)?.takeUnretainedValue() === capsOnOtherA)
     waitOnMainRunLoop { suspendedErrors.count == 1 }
     check(suspendedErrors.count == 1 && reads == 0)
     guard let reported = suspendedErrors[0] as? NoCapsError else {
         failCheck("Expected NoCapsError when .maskAlphaShift is set on F20 keyDown")
     }
     check(reported.errorDescription == expectedError)
-    let capsOnUp = keyboardEvent(kVK_F20, type: .keyUp, flags: .maskAlphaShift, at: 2.02)
-    check(remapper.handle(proxy: nil, type: .keyUp, event: capsOnUp)?.takeUnretainedValue() === capsOnUp)
+    check(remapper.handle(proxy: nil, type: .keyUp, event: capsOnUp) == nil)
     try remapper.stop()
 
     // (b) Initial F20 keyDown with .maskAlphaShift while Control is already held releases Control, disables heldMouseTap, and suspends.

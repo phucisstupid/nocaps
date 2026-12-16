@@ -52,8 +52,9 @@ foreach ($script in $psScripts) {
     }
 }
 '
+        pwsh -NoLogo -NoProfile -NonInteractive -File scripts/verify-windows.ps1 -SelfTest
     else
-        echo "Note: pwsh not found; skipping PowerShell AST syntax checks (enforced in .github/workflows/windows.yml)." >&2
+        echo "Note: pwsh not found; skipping PowerShell AST syntax checks and verify-windows.ps1 -SelfTest (enforced in .github/workflows/windows.yml)." >&2
     fi
 fi
 

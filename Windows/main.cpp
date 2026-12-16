@@ -804,8 +804,8 @@ bool interceptTrackedKey(const KBDLLHOOKSTRUCT& key, bool down) {
             disarmMouseHookAsync();
         } else {
             if (getKeyState(VK_CAPITAL) & 1) {
+                capsDown = false;
                 cancelPress(false);
-                fail(capsLockOnError);
                 disarmMouseHookAsync();
                 return false;
             }
@@ -942,6 +942,10 @@ bool toggleLogin() {
 const wchar_t* trayStatusText() noexcept {
     if (lastError) return L"Needs attention";
     if (!enabled) return L"Paused";
+    if (!acceptingInput) {
+        if (control.syntheticLeftDown) return L"Waiting to release Control";
+        if (escapeReleasePending) return L"Waiting to release Escape";
+    }
     if (!sessionNotificationRegistered) return L"Waiting for your session";
     return acceptingInput ? L"Active" : L"Waiting for your desktop";
 }

@@ -1587,18 +1587,46 @@ int main() {
     assert(trayCalls.size() == 11 && trayCalls[10].message == NIM_MODIFY
            && trayCalls[10].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
            && trayCalls[10].tip == std::wstring(appTitle) + L" - Waiting for your desktop");
-    acceptingInput = true;
+    control.syntheticLeftDown = true;
+    escapeReleasePending = true;
+    assert(wideStringsEqual(trayStatusText(), L"Waiting to release Control"));
     updateTray();
     assert(trayCalls.size() == 12 && trayCalls[11].message == NIM_MODIFY
-           && trayCalls[11].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
-           && trayCalls[11].icon == initialActive
-           && trayCalls[11].tip == std::wstring(appTitle) + L" - Active");
-    lastError = capsLockOnError;
+           && trayCalls[11].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[11].tip == std::wstring(appTitle) + L" - Waiting to release Control");
+    control.syntheticLeftDown = false;
+    assert(wideStringsEqual(trayStatusText(), L"Waiting to release Escape"));
     updateTray();
     assert(trayCalls.size() == 13 && trayCalls[12].message == NIM_MODIFY
-           && trayCalls[12].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
-           && trayCalls[12].icon == initialPaused
-           && trayCalls[12].tip == capsLockOnError);
+           && trayCalls[12].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[12].tip == std::wstring(appTitle) + L" - Waiting to release Escape");
+    // Pending release status still takes precedence over Waiting for your session when !acceptingInput,
+    // while lastError ("Needs attention") and !enabled ("Paused") still take precedence over pending release.
+    sessionNotificationRegistered = false;
+    assert(wideStringsEqual(trayStatusText(), L"Waiting to release Escape"));
+    control.syntheticLeftDown = true;
+    assert(wideStringsEqual(trayStatusText(), L"Waiting to release Control"));
+    enabled = false;
+    assert(wideStringsEqual(trayStatusText(), L"Paused"));
+    enabled = true;
+    lastError = capsLockOnError;
+    assert(wideStringsEqual(trayStatusText(), L"Needs attention"));
+    lastError = nullptr;
+    control.syntheticLeftDown = false;
+    escapeReleasePending = false;
+    sessionNotificationRegistered = true;
+    acceptingInput = true;
+    updateTray();
+    assert(trayCalls.size() == 14 && trayCalls[13].message == NIM_MODIFY
+           && trayCalls[13].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[13].icon == initialActive
+           && trayCalls[13].tip == std::wstring(appTitle) + L" - Active");
+    lastError = capsLockOnError;
+    updateTray();
+    assert(trayCalls.size() == 15 && trayCalls[14].message == NIM_MODIFY
+           && trayCalls[14].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[14].icon == initialPaused
+           && trayCalls[14].tip == capsLockOnError);
 
     // Icon-only updateTray() (iconChanged && !tipChanged) preserves NIF_SHOWTIP without resending NIF_TIP.
     resetCheck();
@@ -1859,15 +1887,22 @@ int main() {
     assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_MODIFY
            && trayCalls[0].icon == initialPaused && trayCalls[0].tip == capsLockOnError);
 
-    // Active hook seeing Caps Lock toggled ON externally (e.g., elevated app) passes key through and pauses safely.
+    // Active hook seeing Caps Lock toggled ON externally (e.g., elevated app or injected input) passes key-down
+    // through to turn Caps Lock OFF cleanly without disabling NoCaps; key-up passes through and next tap works.
     resetCheck();
     hook = fakeKeyHook();
     fakeCapsKeyState = 1;
     assert(!interceptKey(caps, true));
-    assert(!enabled && !acceptingInput && !capsDown && !behavior.isPressed());
-    assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError));
-    assert(!postedMessages.empty() && postedMessages.back() == refreshMessage);
+    assert(enabled && acceptingInput && !capsDown && !behavior.isPressed());
+    assert(lastError == nullptr && postedMessages.empty() && capturedInputs.empty());
+    fakeCapsKeyState = 0;
     assert(!interceptKey(caps, false));
+    assert(enabled && acceptingInput && !capsDown && !behavior.isPressed() && capturedInputs.empty());
+    assert(interceptKey(caps, true) && behavior.isPending() && capsDown);
+    fakeTicks = 1040;
+    assert(interceptKey(caps, false) && !behavior.isPressed() && !capsDown && capturedInputs.size() == 1);
+    expectKey(capturedInputs[0][0], VK_ESCAPE, false);
+    expectKey(capturedInputs[0][1], VK_ESCAPE, true);
 
     // Orphan Caps Lock key-up when not pressed passes through instead of being swallowed.
     resetCheck();
@@ -3787,8 +3822,10 @@ int main() {
     assert(enabled && lastError == nullptr && getForegroundWindowCalls == 0);
     assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
 
-    // Leaving Caps Lock ON inside an elevated window still pauses safely with capsLockOnError once returning
-    // to a normal window, both on the next Caps Lock press and when opening the tray menu.
+    // Leaving Caps Lock ON inside an elevated window and pressing Caps Lock back in a normal window
+    // passes that key-down through to turn Caps Lock OFF cleanly without permanently disabling NoCaps;
+    // key-up passes through and the very next Caps Lock tap emits Escape immediately.
+    // Opening the tray menu (refresh) while Caps Lock is still ON continues to pause safely with capsLockOnError.
     resetCheck();
     window = fakeWindow();
     hook = fakeKeyHook();
@@ -3803,14 +3840,44 @@ int main() {
     assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 0);
     assert(enabled && acceptingInput && hook == fakeKeyHook() && postedMessages.empty() && lastError == nullptr);
     fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    // Key-down passes through to Windows (turns Caps Lock OFF) while keeping NoCaps enabled and active.
     assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 0);
-    assert(!enabled && !acceptingInput && !behavior.isPressed() && !capsDown && capturedInputs.empty());
-    assert(lastError != nullptr && wideStringsEqual(lastError, capsLockOnError));
-    assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
-    assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
-    assert(!enabled && !acceptingInput && hook == nullptr && hookUninstalls == 1 && !safetyTimerRunning);
-    assert(trayCalls.size() == 1 && trayCalls[0].icon == initialPaused && trayCalls[0].tip == capsLockOnError);
+    assert(enabled && acceptingInput && hook == fakeKeyHook() && hookUninstalls == 0 && lastError == nullptr);
+    assert(!behavior.isPressed() && !capsDown && !holdTimerRunning && !safetyTimerRunning);
+    assert(capturedInputs.empty() && postedMessages.empty() && trayCalls.empty());
+    // Windows turns Caps Lock OFF; key-up passes through cleanly.
+    fakeCapsKeyState = 0;
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 0);
+    assert(enabled && acceptingInput && hook == fakeKeyHook() && lastError == nullptr && postedMessages.empty());
+    assert(!behavior.isPressed() && !capsDown && capturedInputs.empty());
+    // Very next Caps Lock tap emits Escape immediately with zero friction.
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(behavior.isPending() && capsDown && holdTimerRunning);
+    fakeTicks = 1040;
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(!behavior.isPressed() && !capsDown && !holdTimerRunning && !safetyTimerRunning);
+    assert(enabled && acceptingInput && lastError == nullptr && capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_ESCAPE, false);
+    expectKey(capturedInputs[0][1], VK_ESCAPE, true);
     assert(openHandleBalance == 0);
+
+    // Defensive: if behavior somehow remained pending with holdTimer/mouseHook when Caps Lock ON key-down arrives,
+    // pass-through cleanly cancels the timer, disarms mouseHook off-callback, and stays active without failing.
+    resetCheck();
+    window = fakeWindow();
+    hook = fakeKeyHook();
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
+    assert(behavior.isPending() && holdTimerRunning && mouseHook == fakeMouseHook());
+    capsDown = false;
+    fakeCapsKeyState = 1;
+    postedMessages.clear();
+    assert(callKeyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 0);
+    assert(enabled && acceptingInput && hook == fakeKeyHook() && lastError == nullptr);
+    assert(!behavior.isPressed() && !capsDown && !holdTimerRunning && capturedInputs.empty());
+    assert(mouseHook == fakeMouseHook() && mouseHookUninstalls == 0 && syncMouseUnhooksInCallback == 0);
+    assert(postedMessages.size() == 1 && postedMessages[0] == disarmMouseHookMessage);
+    assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
+    assert(mouseHook == nullptr && mouseHookUninstalls == 1);
 
     resetCheck();
     window = fakeWindow();
@@ -3858,12 +3925,19 @@ int main() {
         assert(hook == nullptr && hookUninstalls == 1 && capturedInputs.empty());
         assert(pendingMode == 0 ? control.syntheticLeftDown : escapeReleasePending);
         assert(enabled && lastError == nullptr && safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
+        assert(wideStringsEqual(trayStatusText(),
+                                pendingMode == 0 ? L"Waiting to release Control" : L"Waiting to release Escape"));
+        assert(trayCalls.size() == 1
+               && trayCalls[0].tip
+                   == std::wstring(appTitle) + L" - "
+                       + (pendingMode == 0 ? L"Waiting to release Control" : L"Waiting to release Escape"));
         fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
         postedMessages.clear();
         foregroundChanged(nullptr, EVENT_SYSTEM_FOREGROUND, fakeForegroundHwnd(), 0, 0, 0, 0);
         assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
         assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
         assert(!control.syntheticLeftDown && !escapeReleasePending && acceptingInput && hook == fakeKeyHook());
+        assert(wideStringsEqual(trayStatusText(), L"Active"));
         assert(!safetyTimerRunning && capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
         expectKey(capturedInputs[0][0], pendingMode == 0 ? VK_LCONTROL : VK_ESCAPE, true);
         assert(openHandleBalance == 0);
@@ -4419,7 +4493,7 @@ int main() {
     assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
     assert(mouseHook == nullptr && mouseHookInstalls == 1 && mouseHookUninstalls == 1);
 
-    // Caps Lock already ON while a stale mouseHook is still armed disarms mouseHook off-callback:
+    // Caps Lock already ON while a stale mouseHook is still armed passes through cleanly and disarms mouseHook off-callback:
     resetCheck();
     window = fakeWindow();
     assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
@@ -4429,10 +4503,9 @@ int main() {
     fakeCapsKeyState = 1;
     postedMessages.clear();
     assert(callKeyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 0);
-    assert(!enabled && !acceptingInput && lastError != nullptr && wideStringsEqual(lastError, capsLockOnError));
+    assert(enabled && acceptingInput && lastError == nullptr && !capsDown && !behavior.isPressed());
     assert(mouseHook == fakeMouseHook() && mouseHookUninstalls == 0 && syncMouseUnhooksInCallback == 0);
-    assert(postedMessages.size() == 2 && postedMessages[0] == refreshMessage
-           && postedMessages[1] == disarmMouseHookMessage);
+    assert(postedMessages.size() == 1 && postedMessages[0] == disarmMouseHookMessage);
     assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
     assert(mouseHook == nullptr && mouseHookInstalls == 1 && mouseHookUninstalls == 1);
 

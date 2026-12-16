@@ -81,7 +81,9 @@ enum RenderIcons {
                 if let cached = rendered[pixels] {
                     png = cached
                 } else {
-                    png = try renderPNG(pixels: pixels, paused: false, colorSpace: colorSpace, bitmapInfo: bitmapInfo)
+                    png = try renderPNG(
+                        pixels: pixels, paused: false, colorSpace: colorSpace, bitmapInfo: bitmapInfo,
+                        highPrecision: true)
                     rendered[pixels] = png
                 }
                 let suffix = scale == 2 ? "@2x" : ""
@@ -282,23 +284,33 @@ enum RenderIcons {
         return dib
     }
 
-    private static func renderPNG(pixels: Int, paused: Bool, colorSpace: CGColorSpace, bitmapInfo: UInt32) throws
-        -> Data
-    {
-        var rgba = try renderPremultipliedRGBA(
-            pixels: pixels, paused: paused, colorSpace: colorSpace, bitmapInfo: bitmapInfo, label: "PNG")
-        for offset in stride(from: 0, to: rgba.count, by: 4) {
-            let (r, g, b) = unpremultiply(rgba[offset], rgba[offset + 1], rgba[offset + 2], alpha: rgba[offset + 3])
-            rgba[offset] = r
-            rgba[offset + 1] = g
-            rgba[offset + 2] = b
+    private static func renderPNG(
+        pixels: Int, paused: Bool, colorSpace: CGColorSpace, bitmapInfo: UInt32, highPrecision: Bool = false
+    ) throws -> Data {
+        var rgba: [UInt8]
+        if highPrecision {
+            rgba = try renderHighPrecisionStraightRGBA(
+                pixels: pixels, paused: paused, colorSpace: colorSpace, label: "PNG")
+        } else {
+            rgba = try renderPremultipliedRGBA(
+                pixels: pixels, paused: paused, colorSpace: colorSpace, bitmapInfo: bitmapInfo, label: "PNG")
+            for offset in stride(from: 0, to: rgba.count, by: 4) {
+                let (r, g, b) = unpremultiply(
+                    rgba[offset], rgba[offset + 1], rgba[offset + 2], alpha: rgba[offset + 3])
+                rgba[offset] = r
+                rgba[offset + 1] = g
+                rgba[offset + 2] = b
+            }
         }
 
         let adaptive = filterScanlinesAdaptive(rgba: rgba, width: pixels, height: pixels)
+        let paeth = filterScanlinesPaeth(rgba: rgba, width: pixels, height: pixels)
         let sub = filterScanlinesSub(rgba: rgba, width: pixels, height: pixels)
         var compressed = try deflateZlib(adaptive, strategy: Z_FILTERED)
         for (scanlines, strategy) in [
             (adaptive, Z_DEFAULT_STRATEGY),
+            (paeth, Z_FILTERED),
+            (paeth, Z_DEFAULT_STRATEGY),
             (sub, Z_FILTERED),
             (sub, Z_DEFAULT_STRATEGY),
         ] {
@@ -345,6 +357,53 @@ enum RenderIcons {
         return rgba
     }
 
+    // Float32 compositing avoids CoreGraphics's 8-bit gradient dithering noise so large macOS ICNS PNGs compress ~2-3x smaller.
+    private static func renderHighPrecisionStraightRGBA(
+        pixels: Int, paused: Bool, colorSpace: CGColorSpace, label: String
+    ) throws -> [UInt8] {
+        var floats = [Float](repeating: 0, count: pixels * pixels * 4)
+        let floatBitmapInfo =
+            CGBitmapInfo.floatComponents.rawValue
+            | CGImageAlphaInfo.premultipliedLast.rawValue
+            | CGBitmapInfo.byteOrder32Little.rawValue
+        let rendered = floats.withUnsafeMutableBytes { buffer -> Bool in
+            guard
+                let context = CGContext(
+                    data: buffer.baseAddress, width: pixels, height: pixels, bitsPerComponent: 32,
+                    bytesPerRow: pixels * 16, space: colorSpace, bitmapInfo: floatBitmapInfo
+                )
+            else { return false }
+            drawIcon(in: context, size: CGFloat(pixels), monochrome: false, paused: paused)
+            return true
+        }
+        guard rendered else {
+            throw NSError(
+                domain: "RenderIcons", code: 1,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "Could not create float32 graphics context for \(pixels)px \(label) icon"
+                ])
+        }
+        var rgba = [UInt8](repeating: 0, count: pixels * pixels * 4)
+        for offset in stride(from: 0, to: floats.count, by: 4) {
+            let clampedA = min(Float(1.0), max(Float(0.0), floats[offset + 3]))
+            let alpha = UInt8((clampedA * 255.0).rounded())
+            rgba[offset + 3] = alpha
+            if alpha == 0 {
+                rgba[offset] = 0
+                rgba[offset + 1] = 0
+                rgba[offset + 2] = 0
+            } else {
+                let invA = Float(1.0) / clampedA
+                rgba[offset] = UInt8((min(Float(1.0), max(Float(0.0), floats[offset] * invA)) * 255.0).rounded())
+                rgba[offset + 1] = UInt8(
+                    (min(Float(1.0), max(Float(0.0), floats[offset + 1] * invA)) * 255.0).rounded())
+                rgba[offset + 2] = UInt8(
+                    (min(Float(1.0), max(Float(0.0), floats[offset + 2] * invA)) * 255.0).rounded())
+            }
+        }
+        return rgba
+    }
+
     private static func unpremultiply(
         _ rPremul: UInt8, _ gPremul: UInt8, _ bPremul: UInt8, alpha a: UInt8
     ) -> (UInt8, UInt8, UInt8) {
@@ -374,6 +433,29 @@ enum RenderIcons {
         if pa <= pb && pa <= pc { return a }
         if pb <= pc { return b }
         return c
+    }
+
+    private static func filterScanlinesPaeth(rgba: [UInt8], width: Int, height: Int) -> [UInt8] {
+        let bpp = 4
+        let stride = width * bpp
+        var output = [UInt8](repeating: 0, count: height * (1 + stride))
+        rgba.withUnsafeBufferPointer { src in
+            output.withUnsafeMutableBufferPointer { dst in
+                for y in 0..<height {
+                    let rowStart = y * stride
+                    let prevStart = (y - 1) * stride
+                    let dstStart = y * (1 + stride)
+                    dst[dstStart] = 4
+                    for i in 0..<stride {
+                        let a: UInt8 = i >= bpp ? src[rowStart + i - bpp] : 0
+                        let b: UInt8 = y > 0 ? src[prevStart + i] : 0
+                        let c: UInt8 = (y > 0 && i >= bpp) ? src[prevStart + i - bpp] : 0
+                        dst[dstStart + 1 + i] = src[rowStart + i] &- paethPredictor(a, b, c)
+                    }
+                }
+            }
+        }
+        return output
     }
 
     private static func filterScanlinesSub(rgba: [UInt8], width: Int, height: Int) -> [UInt8] {
