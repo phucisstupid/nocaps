@@ -42,11 +42,28 @@ final class KeyboardMapping {
         let handle: Handle
     }
 
-    private var client: IOHIDEventSystemClient?
+    #if NOCAPS_CHECKS
+        typealias EventSystemClientRef = AnyObject
+        typealias ServiceClientRef = AnyObject
+
+        struct LiveHIDDriver {
+            let createClient: () -> AnyObject
+            let copyServices: (AnyObject) -> [AnyObject]?
+            let conformsToKeyboard: (AnyObject) -> Bool
+            let registryID: (AnyObject) -> CFTypeRef?
+            let copyProperty: (AnyObject, CFString) -> CFTypeRef?
+            let setProperty: (AnyObject, CFString, CFArray) -> Bool
+        }
+    #else
+        private typealias EventSystemClientRef = IOHIDEventSystemClient
+        private typealias ServiceClientRef = IOHIDServiceClient
+    #endif
+
+    private var client: EventSystemClientRef?
     private var manager: IOHIDManager?
     private(set) var trackedDevices: Set<UInt> = []
     private var isSeedingMonitor = false
-    private var serviceClients: [CachedKeyboard<IOHIDServiceClient>] = []
+    private var serviceClients: [CachedKeyboard<ServiceClientRef>] = []
     private var mappingReaders: [CachedKeyboard<() throws -> CFTypeRef?>] = []
     private var serviceCheckTimer: CFRunLoopTimer?
     private var keyboardChangePending = false
@@ -54,19 +71,40 @@ final class KeyboardMapping {
     var onKeyboardsChanged: ((Bool) -> Void)?
     private let journalPath: String
     private let listKeyboards: (() throws -> [Keyboard])?
+    #if NOCAPS_CHECKS
+        private let liveHIDDriver: LiveHIDDriver?
+        var hasCachedClient: Bool { client != nil }
+        var cachedServiceClientCount: Int { serviceClients.count }
+    #endif
 
     var hasScheduledServiceCheck: Bool {
         serviceCheckTimer != nil
     }
 
-    convenience init(journalURL: URL?, keyboards: (() throws -> [Keyboard])? = nil) {
-        self.init(journalPath: journalURL?.path, keyboards: keyboards)
-    }
+    #if NOCAPS_CHECKS
+        convenience init(
+            journalURL: URL?, keyboards: (() throws -> [Keyboard])? = nil, liveHIDDriver: LiveHIDDriver? = nil
+        ) {
+            self.init(journalPath: journalURL?.path, keyboards: keyboards, liveHIDDriver: liveHIDDriver)
+        }
 
-    init(journalPath: String? = nil, keyboards: (() throws -> [Keyboard])? = nil) {
-        self.journalPath = journalPath ?? Self.defaultJournalPath()
-        listKeyboards = keyboards
-    }
+        init(
+            journalPath: String? = nil, keyboards: (() throws -> [Keyboard])? = nil, liveHIDDriver: LiveHIDDriver? = nil
+        ) {
+            self.journalPath = journalPath ?? Self.defaultJournalPath()
+            listKeyboards = keyboards
+            self.liveHIDDriver = liveHIDDriver
+        }
+    #else
+        convenience init(journalURL: URL?, keyboards: (() throws -> [Keyboard])? = nil) {
+            self.init(journalPath: journalURL?.path, keyboards: keyboards)
+        }
+
+        init(journalPath: String? = nil, keyboards: (() throws -> [Keyboard])? = nil) {
+            self.journalPath = journalPath ?? Self.defaultJournalPath()
+            listKeyboards = keyboards
+        }
+    #endif
 
     deinit {
         if let serviceCheckTimer { CFRunLoopTimerInvalidate(serviceCheckTimer) }
@@ -76,8 +114,9 @@ final class KeyboardMapping {
             IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         }
         // Release cached IOHIDServiceClient handles before tearing down the owning IOHIDEventSystemClient.
-        serviceClients = []
-        mappingReaders = []
+        let retainedClient = client.map { Unmanaged.passRetained($0) }
+        defer { retainedClient?.release() }
+        clearCachedServices()
         client = nil
     }
 
@@ -251,20 +290,26 @@ final class KeyboardMapping {
         guard foundCaps else { throw capsChanged }
     }
 
+    @inline(never)
+    private func clearCachedServices() {
+        serviceClients = []
+        mappingReaders = []
+    }
+
+    @inline(never)
+    private func verifyServiceClients() throws -> (vanishedIDs: Set<String>, error: Error?) {
+        try verifyCached(
+            serviceClients,
+            read: { copyServiceProperty($0) },
+            fetchLiveIDs: { Set(try liveKeyboards().map(\.id)) }
+        )
+    }
+
     func verify() throws {
         if !serviceClients.isEmpty {
-            let result = try verifyCached(
-                serviceClients,
-                read: { IOHIDServiceClientCopyProperty($0, Self.propertyKey) },
-                fetchLiveIDs: {
-                    do {
-                        return Set(try liveKeyboards().map(\.id))
-                    } catch {
-                        if client == nil { serviceClients = [] }
-                        throw error
-                    }
-                }
-            )
+            let retainedClient = client.map { Unmanaged.passRetained($0) }
+            defer { retainedClient?.release() }
+            let result = try verifyServiceClients()
             if !result.vanishedIDs.isEmpty {
                 serviceClients.removeAll { result.vanishedIDs.contains($0.id) }
             }
@@ -293,6 +338,7 @@ final class KeyboardMapping {
         }
     }
 
+    @inline(never)
     private func verifyCached<Handle>(
         _ cached: [CachedKeyboard<Handle>],
         read: (Handle) throws -> CFTypeRef?,
@@ -382,8 +428,8 @@ final class KeyboardMapping {
                 let service = keyboard.service
                 return (
                     id: keyboard.id,
-                    read: { IOHIDServiceClientCopyProperty(service, Self.propertyKey) },
-                    write: { try Self.setMappings($0, for: service) }
+                    read: { self.copyServiceProperty(service) },
+                    write: { try self.setMappings($0, for: service) }
                 )
             },
             journal: &journal)
@@ -428,8 +474,8 @@ final class KeyboardMapping {
                 let service = keyboard.service
                 restoreOne(
                     id: keyboard.id,
-                    read: { IOHIDServiceClientCopyProperty(service, Self.propertyKey) },
-                    write: { try Self.setMappings($0, for: service) })
+                    read: { self.copyServiceProperty(service) },
+                    write: { try self.setMappings($0, for: service) })
             }
         }
         if journalChanged {
@@ -459,17 +505,62 @@ final class KeyboardMapping {
         }
     }
 
-    private func liveKeyboards() throws -> [(id: String, service: IOHIDServiceClient)] {
-        // IOKit requires keeping the client alive while any IOHIDServiceClient from it is queried.
-        let client = self.client ?? IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
-        self.client = client
-        guard let services = IOHIDEventSystemClientCopyServices(client) else {
-            self.client = nil
-            throw NoCapsError(
-                "macOS did not provide access to keyboard services. Check NoCaps' permissions and reopen it.")
-        }
+    private func createEventSystemClient() -> EventSystemClientRef {
+        #if NOCAPS_CHECKS
+            if let liveHIDDriver { return liveHIDDriver.createClient() }
+        #endif
+        return IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
+    }
+
+    private func copyServiceProperty(_ service: ServiceClientRef) -> CFTypeRef? {
+        #if NOCAPS_CHECKS
+            if let liveHIDDriver { return liveHIDDriver.copyProperty(service, Self.propertyKey) }
+            let hidService = Unmanaged<IOHIDServiceClient>.fromOpaque(
+                Unmanaged.passUnretained(service).toOpaque()
+            ).takeUnretainedValue()
+        #else
+            let hidService = service
+        #endif
+        return IOHIDServiceClientCopyProperty(hidService, Self.propertyKey)
+    }
+
+    private func setServiceProperty(_ mappings: [Entry], for service: ServiceClientRef) -> Bool {
+        #if NOCAPS_CHECKS
+            if let liveHIDDriver { return liveHIDDriver.setProperty(service, Self.propertyKey, mappings as CFArray) }
+            let hidService = Unmanaged<IOHIDServiceClient>.fromOpaque(
+                Unmanaged.passUnretained(service).toOpaque()
+            ).takeUnretainedValue()
+        #else
+            let hidService = service
+        #endif
+        return IOHIDServiceClientSetProperty(hidService, Self.propertyKey, mappings as CFArray)
+    }
+
+    private func copyKeyboardServices(from client: EventSystemClientRef) throws -> [(
+        id: String, service: ServiceClientRef
+    )]? {
+        #if NOCAPS_CHECKS
+            if let liveHIDDriver {
+                guard let services = liveHIDDriver.copyServices(client) else { return nil }
+                var result: [(id: String, service: ServiceClientRef)] = []
+                for service in services {
+                    guard liveHIDDriver.conformsToKeyboard(service) else { continue }
+                    guard let id = Self.registryIDString(liveHIDDriver.registryID(service)) else {
+                        throw NoCapsError("macOS returned an invalid keyboard identifier. NoCaps left it unchanged.")
+                    }
+                    result.append((id: id, service: service))
+                }
+                return result
+            }
+            let hidClient = Unmanaged<IOHIDEventSystemClient>.fromOpaque(
+                Unmanaged.passUnretained(client).toOpaque()
+            ).takeUnretainedValue()
+        #else
+            let hidClient = client
+        #endif
+        guard let services = IOHIDEventSystemClientCopyServices(hidClient) else { return nil }
         let count = CFArrayGetCount(services)
-        var result: [(id: String, service: IOHIDServiceClient)] = []
+        var result: [(id: String, service: ServiceClientRef)] = []
         try withExtendedLifetime(services) {
             for index in 0..<count {
                 guard let raw = CFArrayGetValueAtIndex(services, index) else { continue }
@@ -480,6 +571,21 @@ final class KeyboardMapping {
                 }
                 result.append((id: id, service: service))
             }
+        }
+        return result
+    }
+
+    private func liveKeyboards() throws -> [(id: String, service: ServiceClientRef)] {
+        // IOKit requires keeping the client alive while any IOHIDServiceClient from it is queried.
+        let client = self.client ?? createEventSystemClient()
+        self.client = client
+        guard let result = try copyKeyboardServices(from: client) else {
+            let retainedClient = Unmanaged.passRetained(client)
+            defer { retainedClient.release() }
+            clearCachedServices()
+            self.client = nil
+            throw NoCapsError(
+                "macOS did not provide access to keyboard services. Check NoCaps' permissions and reopen it.")
         }
         return result
     }
@@ -538,12 +644,12 @@ final class KeyboardMapping {
         return result
     }
 
-    private static func setMappings(_ mappings: [Entry], for service: IOHIDServiceClient) throws {
-        guard IOHIDServiceClientSetProperty(service, propertyKey, mappings as CFArray) else {
+    private func setMappings(_ mappings: [Entry], for service: ServiceClientRef) throws {
+        guard setServiceProperty(mappings, for: service) else {
             throw NoCapsError(
                 "macOS refused to update Caps Lock. NoCaps kept its recovery file; reopen it to restore the key.")
         }
-        guard try decodeMappings(IOHIDServiceClientCopyProperty(service, propertyKey)) == mappings else {
+        guard try Self.decodeMappings(copyServiceProperty(service)) == mappings else {
             throw NoCapsError(
                 "The Caps Lock mapping could not be verified. NoCaps kept its recovery file; reopen it to restore the key."
             )

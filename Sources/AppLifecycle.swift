@@ -107,6 +107,7 @@ final class AppLifecycle {
     private(set) var hasKeyboard = false
     private(set) var enabled = true
     private(set) var lastError: String?
+    private var lastErrorFromCleanupFailure = false
     private(set) var modalAlertOpen = false
     private var permissionPromptActive = false
 
@@ -252,7 +253,7 @@ final class AppLifecycle {
                 if !host.isRemapperRunning || keyboardsChanged {
                     hasKeyboard = try host.startRemapper() > 0
                 }
-                lastError = nil
+                clearLastError()
             } catch {
                 handleError(error)
             }
@@ -282,7 +283,7 @@ final class AppLifecycle {
     func toggleEnabled() -> Bool {
         guard !focusExistingModalAlert() else { return false }
         enabled.toggle()
-        lastError = nil
+        clearLastError()
         if enabled {
             guard resumeConsoleSessionIfNeeded() else { return false }
             accessStatus = host.checkAccessStatus()
@@ -732,21 +733,32 @@ final class AppLifecycle {
         }
     }
 
+    private func clearLastError() {
+        lastError = nil
+        lastErrorFromCleanupFailure = false
+    }
+
     private func handleError(_ error: Error) {
         enabled = false
         lastError = Self.errorMessage(for: error)
+        lastErrorFromCleanupFailure = false
         try? stopRemapping()
     }
 
     private func handleStopFailure(_ error: Error) {
         enabled = false
         lastError = Self.errorMessage(for: error)
+        lastErrorFromCleanupFailure = true
         cleanupPending = true
     }
 
     private func stopRemapping() throws {
+        let wasCleanupPending = cleanupPending
         cleanupPending = true
         cleanupPending = !(try host.stopRemapper())
+        if wasCleanupPending && !cleanupPending && lastErrorFromCleanupFailure {
+            clearLastError()
+        }
     }
 
     private func updateStatus() {

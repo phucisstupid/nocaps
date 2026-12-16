@@ -34,9 +34,17 @@ if [[ "$nocaps_identity" == "-" ]]; then
 fi
 mkdir -p ".build/ModuleCache/$host_architecture" build
 compiler=(xcrun swiftc -swift-version 5 -warnings-as-errors)
+ln -sf ../Tests/main.swift .build/ChecksMain.swift
+check_sources=(Sources/*.swift .build/ChecksMain.swift)
+for test_file in Tests/*.swift; do
+    if [[ "$test_file" != "Tests/main.swift" ]]; then
+        check_sources+=("$test_file")
+    fi
+done
 "${compiler[@]}" -module-cache-path ".build/ModuleCache/$host_architecture" \
     -target "${host_architecture}-apple-macosx13.0" \
-    Sources/AppLifecycle.swift Sources/Icon.swift Sources/KeyBehavior.swift Sources/KeyboardAccess.swift Sources/KeyboardMapping.swift Sources/KeyRemapper.swift Tests/*.swift -o .build/NoCapsChecks
+    -DNOCAPS_CHECKS \
+    "${check_sources[@]}" -o .build/NoCapsChecks
 .build/NoCapsChecks
 # Cloud providers add bundle metadata that breaks signing; build the app locally.
 tmp_root="${TMPDIR:-/tmp}"
@@ -88,7 +96,8 @@ for architecture in "${architectures[@]}"; do
 done
 (
     if [[ ! -x .build/RenderIcons || Sources/Icon.swift -nt .build/RenderIcons || scripts/render-icons.swift -nt .build/RenderIcons ]]; then
-        "${compiler[@]}" -module-cache-path ".build/ModuleCache/$host_architecture" \
+        mkdir -p ".build/ModuleCache/render-icons"
+        "${compiler[@]}" -module-cache-path ".build/ModuleCache/render-icons" \
             -target "${host_architecture}-apple-macosx13.0" \
             Sources/Icon.swift scripts/render-icons.swift -o "$staging_dir/RenderIcons"
         mv -f "$staging_dir/RenderIcons" .build/RenderIcons

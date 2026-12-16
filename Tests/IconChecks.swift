@@ -52,21 +52,15 @@ private func escapeRegionWarmScore(_ rgba: [UInt8], size: Int) -> Int {
 }
 
 func checkIcon() {
-    // Monochrome menu bar icon (active and paused) renders pure black strokes with transparent corners.
+    // Monochrome menu bar template icon renders pure black strokes with transparent corners.
     for size in [18, 36] {
-        let active = renderIconPixels(size: size, monochrome: true, paused: false)
-        let paused = renderIconPixels(size: size, monochrome: true, paused: true)
+        let active = renderIconPixels(size: size, monochrome: true)
         check(active[3] == 0 && active[active.count - 1] == 0)
-        check(paused[3] == 0 && paused[paused.count - 1] == 0)
         for i in stride(from: 0, to: active.count, by: 4) {
             check(active[i] == 0 && active[i + 1] == 0 && active[i + 2] == 0)
-            check(paused[i] == 0 && paused[i + 1] == 0 && paused[i + 2] == 0)
         }
         let activeStats = alphaStats(active)
-        let pausedStats = alphaStats(paused)
         check(activeStats.max > 200 && activeStats.sum > 0)
-        check(pausedStats.max > 0 && pausedStats.max < activeStats.max)
-        check(pausedStats.sum > 0 && pausedStats.sum < activeStats.sum)
     }
 
     // Color icon below 48 px omits the Escape glyph for small-size legibility.

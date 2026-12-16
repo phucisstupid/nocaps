@@ -117,13 +117,12 @@ enum KeyboardAccess {
     }
 
     static func tapDeniedErrorMessage(for model: PermissionModel = currentPermissionModel) -> String {
+        let pane = settingsPaneName(for: model)
         switch model {
-        case .accessibility:
-            return "Allow NoCaps in Accessibility settings, then try again."
-        case .deviceControlAndDataAccess:
-            return "Allow NoCaps in Device Control and Data Access settings, then try again."
+        case .accessibility, .deviceControlAndDataAccess:
+            return "Allow NoCaps in \(pane) settings, then try again."
         case .systemProtectionOverride:
-            return "Allow NoCaps for all apps in System & App Protection Override settings, then try again."
+            return "Allow NoCaps for all apps in \(pane) settings, then try again."
         }
     }
 
@@ -131,6 +130,7 @@ enum KeyboardAccess {
         -> PermissionGuidance?
     {
         guard model == .systemProtectionOverride else { return nil }
+        let pane = settingsPaneName(for: model)
         switch status {
         case .granted:
             return nil
@@ -141,7 +141,7 @@ enum KeyboardAccess {
                     NoCaps needs system-wide keyboard access to remap Caps Lock across all apps. \
                     It runs locally, never logs keystrokes, and makes no network requests.
 
-                    1. Open Privacy & Security → System & App Protection Override.
+                    1. Open Privacy & Security → \(pane).
                     2. Click + and choose NoCaps (under Recently Requested or Applications).
                     3. Choose Bypass System Protections (or Override System Protections) — not Choose Apps — \
                     confirm the prompts, then quit and reopen NoCaps once.
@@ -155,7 +155,7 @@ enum KeyboardAccess {
                     NoCaps is currently limited to selected apps. macOS does not deliver Caps Lock events \
                     to NoCaps under per-app access, so Caps Lock remapping is paused.
 
-                    1. Open Privacy & Security → System & App Protection Override.
+                    1. Open Privacy & Security → \(pane).
                     2. Select NoCaps, click − to remove it, then click + to add NoCaps again.
                     3. Choose Bypass System Protections (or Override System Protections) — not Choose Apps — \
                     confirm the prompts, then quit and reopen NoCaps once.

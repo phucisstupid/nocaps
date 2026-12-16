@@ -60,6 +60,7 @@ final class KeyRemapper {
     private static let inactiveDeadline: CFAbsoluteTime = 63_113_904_000.0
     private static let reusableTimerInterval: CFTimeInterval = 31_536_000.0
     static let marker: Int64 = 0x4E6F_4361_7073
+    static let holdTimeoutMarker: Int64 = 0x4E6F_4361_7074
     private static let controlFlags: CGEventFlags = [.maskControl, CGEventFlags(rawValue: 1)]
     private static let nonModifierKeyClassFlags: CGEventFlags = [.maskNumericPad, .maskHelp]
     private static let heldMouseEventMask: CGEventMask =
@@ -100,6 +101,7 @@ final class KeyRemapper {
     private var inEventTapCallback = false
     private var inHeldMouseCallback = false
     private var inIdleMouseCallback = false
+    private var holdTimeoutControlDownPending = false
     private var lastVerifyNs: UInt64 = 0
     var onInputSuspended: ((Error?) -> Void)?
     var onWakeFromIdle: (() -> Void)?
@@ -244,6 +246,7 @@ final class KeyRemapper {
         guard inputState == .active, !behavior.isPressed else { return false }
         if let holdTimer { CFRunLoopTimerInvalidate(holdTimer) }
         holdTimer = nil
+        holdTimeoutControlDownPending = false
         disableHeldMouseTap()
         needsMappingVerify = true
         sawInput = false
@@ -897,6 +900,9 @@ final class KeyRemapper {
             suspendInput()
             return forwarded
         }
+        if type == .flagsChanged && event.getIntegerValueField(.eventSourceUserData) == Self.holdTimeoutMarker {
+            return handleHoldTimeoutControlDown(event: event)
+        }
         if inputState != .active {
             return handleNonActive(proxy: proxy, type: type, event: event)
         }
@@ -915,6 +921,17 @@ final class KeyRemapper {
     }
 
     @inline(never)
+    private func handleHoldTimeoutControlDown(event: CGEvent) -> Unmanaged<CGEvent>? {
+        guard inputState == .active, behavior.isHoldingControl, holdTimeoutControlDownPending else {
+            return nil
+        }
+        holdTimeoutControlDownPending = false
+        guard allowsInput() else { return nil }
+        if !sawInput { sawInput = true }
+        return Unmanaged.passUnretained(event)
+    }
+
+    @inline(never)
     private func handleNonActive(proxy: CGEventTapProxy?, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         guard inputState == .idle else { return Unmanaged.passUnretained(event) }
         inputState = .active
@@ -926,11 +943,12 @@ final class KeyRemapper {
 
     @inline(never)
     private func handleCaps(proxy: CGEventTapProxy?, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        guard allowsInput() else { return Unmanaged.passUnretained(event) }
+        guard allowsInput() else { return nil }
         if type == .keyUp {
             let wasPending = behavior.isPending
             let actions = behavior.release(atNanoseconds: wasPending ? event.timestamp : 0)
             if !behavior.isPressed {
+                holdTimeoutControlDownPending = false
                 if wasPending { disarmHold() }
                 disableHeldMouseTap()
             }
@@ -1034,7 +1052,7 @@ final class KeyRemapper {
 
     private func handleHoldTimeout() {
         guard inputState == .active, behavior.isPending, allowsInput() else { return }
-        send(behavior.promote(), flags: physicalFlags(), location: nil, proxy: nil)
+        send(behavior.promote(), flags: physicalFlags(), location: nil, proxy: nil, marker: Self.holdTimeoutMarker)
     }
 
     private func disarmHold() {
@@ -1073,6 +1091,7 @@ final class KeyRemapper {
     }
 
     private func cancelPress() {
+        holdTimeoutControlDownPending = false
         if inputState == .idle {
             inputState = .active
             idleMouseTapArmed = false
@@ -1117,17 +1136,23 @@ final class KeyRemapper {
         return event.flags.rawValue & bit != 0
     }
 
-    private func send(_ actions: KeyActions, flags: CGEventFlags, location: CGPoint?, proxy: CGEventTapProxy?) {
+    private func send(
+        _ actions: KeyActions, flags: CGEventFlags, location: CGPoint?, proxy: CGEventTapProxy?,
+        marker: Int64 = KeyRemapper.marker
+    ) {
         switch actions {
         case .none: break
-        case .one(let action): emit(action, flags: flags, location: location, proxy: proxy)
+        case .one(let action): emit(action, flags: flags, location: location, proxy: proxy, marker: marker)
         case .controlTap:
-            emit(.controlDown, flags: flags, location: location, proxy: proxy)
-            emit(.controlUp, flags: flags, location: location, proxy: proxy)
+            emit(.controlDown, flags: flags, location: location, proxy: proxy, marker: marker)
+            emit(.controlUp, flags: flags, location: location, proxy: proxy, marker: marker)
         }
     }
 
-    private func emit(_ action: KeyAction, flags: CGEventFlags, location: CGPoint?, proxy: CGEventTapProxy?) {
+    private func emit(
+        _ action: KeyAction, flags: CGEventFlags, location: CGPoint?, proxy: CGEventTapProxy?,
+        marker: Int64 = KeyRemapper.marker
+    ) {
         let source: CGEventSource?
         if let eventSource {
             source = eventSource
@@ -1142,7 +1167,7 @@ final class KeyRemapper {
             if let type { event.type = type }
             if let location { event.location = location }
             event.flags = eventFlags
-            event.setIntegerValueField(.eventSourceUserData, value: Self.marker)
+            event.setIntegerValueField(.eventSourceUserData, value: marker)
             return event
         }
         func deliver(_ event: CGEvent) {
@@ -1160,6 +1185,9 @@ final class KeyRemapper {
             if let event = make(
                 kVK_Control, down: true, type: .flagsChanged, eventFlags: sanitized.union(Self.controlFlags))
             {
+                if marker == Self.holdTimeoutMarker {
+                    holdTimeoutControlDownPending = true
+                }
                 deliver(event)
             }
         case .controlUp:

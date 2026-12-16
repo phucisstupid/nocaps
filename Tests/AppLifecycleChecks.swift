@@ -1,3 +1,5 @@
+import AppKit
+import Darwin
 import Foundation
 
 private struct LifecycleFailure: Error {}
@@ -531,19 +533,95 @@ private func checkCleanupRetryBackoffAndRecovery() {
         )
     }
 
-    // Session resignation cancels retry timer while preserving cleanupPending; activation restarts fast retries.
+    // Session resignation cancels retry timer while preserving cleanupPending and lastError; activation restarts fast retries.
     lifecycle.handleSessionChanged(.didResignActive)
-    check(!host.sessionIsActive && lifecycle.cleanupPending && lifecycle.safetyMode == .off)
+    check(
+        !host.sessionIsActive && lifecycle.cleanupPending && lifecycle.lastError == "Transient IOKit error"
+            && lifecycle.safetyMode == .off)
+    // Refresh while session is inactive does not resolve cleanupPending or clear lastError.
+    host.stopError = nil
+    lifecycle.refresh()
+    check(lifecycle.cleanupPending && lifecycle.lastError == "Transient IOKit error")
+    host.stopError = NoCapsError("Transient IOKit error")
     lifecycle.handleSessionChanged(.didBecomeActive)
     check(
-        host.sessionIsActive && lifecycle.cleanupPending
+        host.sessionIsActive && lifecycle.cleanupPending && lifecycle.lastError == "Transient IOKit error"
             && lifecycle.safetyMode == .cleanupRetry(step: 0)
             && host.schedules.last?.delay == AppLifecycle.activeCheckInterval)
 
-    // Once stop succeeds, cleanupPending clears and safety timer cancels cleanly.
+    // Once stop succeeds, cleanupPending clears, stale cleanup lastError clears, and safety timer cancels cleanly.
     host.stopError = nil
     lifecycle.handleSafetyTimerFired()
-    check(!lifecycle.cleanupPending && lifecycle.safetyMode == .off && !lifecycle.safetyTimerArmed)
+    check(
+        !lifecycle.cleanupPending && lifecycle.lastError == nil
+            && lifecycle.safetyMode == .off && !lifecycle.safetyTimerArmed
+            && lifecycle.statusSnapshot.statusText == "paused"
+            && lifecycle.statusSnapshot.menuTitle == "NoCaps 2.2 — Paused"
+            && lifecycle.statusSnapshot.toolTip == "NoCaps 2.2 — paused"
+            && !lifecycle.statusSnapshot.toolTipIsError)
+
+    // Manual Quit -> restore failure -> Keep Running -> deferred cleanup retry clears stale restore error cleanly.
+    let quitHost = MockLifecycleHost()
+    let quitLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: quitHost)
+    check(!quitLifecycle.launch(preflightedStatus: { .granted }))
+    quitHost.stopError = NoCapsError("NoCaps kept its recovery file; reopen it to restore the key.")
+    check(quitLifecycle.handleShouldTerminate(isSystemShutdown: false) { _ in false } == .terminateCancel)
+    check(
+        !quitLifecycle.enabled && quitLifecycle.cleanupPending
+            && quitLifecycle.lastError == "NoCaps kept its recovery file; reopen it to restore the key."
+            && quitLifecycle.statusSnapshot.menuTitle == "NoCaps 2.2 — Paused (needs attention)"
+            && quitLifecycle.statusSnapshot.toolTipIsError)
+    quitHost.stopError = nil
+    quitLifecycle.handleSafetyTimerFired()
+    check(
+        !quitLifecycle.cleanupPending && quitLifecycle.lastError == nil
+            && quitLifecycle.statusSnapshot.statusText == "paused"
+            && quitLifecycle.statusSnapshot.menuTitle == "NoCaps 2.2 — Paused"
+            && !quitLifecycle.statusSnapshot.toolTipIsError
+            && quitLifecycle.safetyMode == .off)
+
+    // Launch initial stop failure clears its stale error once deferred retry succeeds.
+    let launchFailHost = MockLifecycleHost()
+    launchFailHost.stopError = NoCapsError("Could not restore journal.")
+    let launchFailLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: launchFailHost)
+    check(!launchFailLifecycle.launch(preflightedStatus: { .granted }))
+    check(launchFailLifecycle.cleanupPending && launchFailLifecycle.lastError == "Could not restore journal.")
+    launchFailHost.stopError = nil
+    launchFailLifecycle.handleSafetyTimerFired()
+    check(
+        !launchFailLifecycle.cleanupPending && launchFailLifecycle.lastError == nil
+            && launchFailLifecycle.statusSnapshot.menuTitle == "NoCaps 2.2 — Paused"
+            && !launchFailLifecycle.statusSnapshot.toolTipIsError)
+
+    // Non-cleanup error (e.g., Caps Lock ON / competing app) is preserved when stop succeeds immediately AND
+    // even when stop fails once during handleError and later succeeds on cleanupRetry.
+    let capsOnHost = MockLifecycleHost()
+    let capsOnLifecycle = AppLifecycle(appTitle: "NoCaps 2.2", host: capsOnHost)
+    capsOnHost.startError = NoCapsError("Turn Caps Lock off before enabling NoCaps.")
+    check(!capsOnLifecycle.launch(preflightedStatus: { .granted }))
+    check(
+        !capsOnLifecycle.enabled && !capsOnLifecycle.cleanupPending
+            && capsOnLifecycle.lastError == "Turn Caps Lock off before enabling NoCaps."
+            && capsOnLifecycle.statusSnapshot.menuTitle == "NoCaps 2.2 — Paused (needs attention)")
+    capsOnLifecycle.handleMenuWillOpen()
+    check(capsOnLifecycle.lastError == "Turn Caps Lock off before enabling NoCaps.")
+
+    let deferredNonCleanupHost = MockLifecycleHost()
+    let deferredNonCleanup = AppLifecycle(appTitle: "NoCaps 2.2", host: deferredNonCleanupHost)
+    check(!deferredNonCleanup.launch(preflightedStatus: { .granted }))
+    deferredNonCleanupHost.stopError = NoCapsError("Transient restore busy")
+    deferredNonCleanup.handleInputSuspended(error: NoCapsError("Another app changed Caps Lock."))
+    check(
+        !deferredNonCleanup.enabled && deferredNonCleanup.cleanupPending
+            && deferredNonCleanup.lastError == "Another app changed Caps Lock."
+            && deferredNonCleanup.safetyMode == .cleanupRetry(step: 0))
+    deferredNonCleanupHost.stopError = nil
+    deferredNonCleanup.handleSafetyTimerFired()
+    check(
+        !deferredNonCleanup.cleanupPending && deferredNonCleanup.safetyMode == .off
+            && deferredNonCleanup.lastError == "Another app changed Caps Lock."
+            && deferredNonCleanup.statusSnapshot.menuTitle == "NoCaps 2.2 — Paused (needs attention)"
+            && deferredNonCleanup.statusSnapshot.toolTipIsError)
 }
 
 private func checkIdleMouseProbeAndIdleSecureInput() {
@@ -1833,4 +1911,367 @@ private func checkModalReentrancyGuards() {
     check(
         !sigModalHost.isRemapperRunning && !sigModalLifecycle.cleanupPending
             && sigModalLifecycle.safetyMode == .off && !sigModalLifecycle.safetyTimerArmed)
+}
+
+private final class TrackingStatusButton: NSStatusBarButton {
+    var appearsDisabledSetCount = 0
+    var accessibilityLabelSetCount = 0
+    var toolTipSetCount = 0
+    var performClickCount = 0
+
+    override var appearsDisabled: Bool {
+        didSet { appearsDisabledSetCount += 1 }
+    }
+
+    override var toolTip: String? {
+        didSet { toolTipSetCount += 1 }
+    }
+
+    override func setAccessibilityLabel(_ accessibilityLabel: String?) {
+        accessibilityLabelSetCount += 1
+        super.setAccessibilityLabel(accessibilityLabel)
+    }
+
+    override func performClick(_ sender: Any?) {
+        performClickCount += 1
+    }
+}
+
+func checkMainHost(in directory: URL) throws {
+    // 1. acquireInstanceLock(in:onContention:): acquire, contention without _exit, release & re-acquire, symlink guard.
+    var contentions = 0
+    guard let firstFD = acquireInstanceLock(in: directory.path, onContention: { contentions += 1 }) else {
+        failCheck("Expected initial instance lock acquisition to succeed")
+    }
+    check(contentions == 0 && (fcntl(firstFD, F_GETFD) & FD_CLOEXEC) != 0)
+    // Second acquisition (both without and with trailing slash) hits contention without exiting.
+    check(acquireInstanceLock(in: directory.path, onContention: { contentions += 1 }) == nil && contentions == 1)
+    check(acquireInstanceLock(in: "\(directory.path)/", onContention: { contentions += 1 }) == nil && contentions == 2)
+    check(close(firstFD) == 0)
+    // After release, re-acquisition succeeds cleanly.
+    guard let secondFD = acquireInstanceLock(in: directory.path, onContention: { contentions += 1 }) else {
+        failCheck("Expected instance lock re-acquisition to succeed after close")
+    }
+    check(contentions == 2 && close(secondFD) == 0)
+    // Symlink lock path is rejected safely by O_NOFOLLOW without triggering contention.
+    let symlinkDir = directory.appendingPathComponent("symlink-lock")
+    try FileManager.default.createDirectory(at: symlinkDir, withIntermediateDirectories: true)
+    let targetFile = directory.appendingPathComponent("target.txt")
+    try Data("x".utf8).write(to: targetFile)
+    try FileManager.default.createSymbolicLink(
+        at: symlinkDir.appendingPathComponent("app.nocaps.NoCaps.lock"), withDestinationURL: targetFile)
+    check(acquireInstanceLock(in: symlinkDir.path, onContention: { contentions += 1 }) == nil && contentions == 2)
+
+    // 2. AppDelegate reusable CFRunLoopTimer scheduling, identity gating, real runloop firing, cancellation, recreation.
+    do {
+        let delegate = AppDelegate()
+        var timerFires = 0
+        delegate.testHooks = AppDelegate.TestHooks(
+            onSafetyTimerFired: { timerFires += 1 }
+        )
+        let firstSchedule = AppLifecycle.TimerSchedule(delay: 0.5, tolerance: 0.05, mode: .activeTrailing(step: 0))
+        check(delegate.scheduleSafetyTimer(firstSchedule))
+        guard let timer1 = delegate.currentSafetyTimer else {
+            failCheck("Expected safety timer to be created")
+        }
+        check(CFRunLoopTimerIsValid(timer1) && abs(CFRunLoopTimerGetTolerance(timer1) - 0.05) < 0.0001)
+
+        // Rescheduling reuses the exact same CFRunLoopTimer instance and updates tolerance + fire date.
+        let secondSchedule = AppLifecycle.TimerSchedule(delay: 0.015, tolerance: 0.002, mode: .activeTrailing(step: 1))
+        check(delegate.scheduleSafetyTimer(secondSchedule))
+        guard let timer2 = delegate.currentSafetyTimer else {
+            failCheck("Expected safety timer to remain present")
+        }
+        check(timer2 === timer1 && abs(CFRunLoopTimerGetTolerance(timer2) - 0.002) < 0.0001)
+
+        // Identity gating ignores foreign/stale CFRunLoopTimer callbacks.
+        let foreignTimer = CFRunLoopTimerCreateWithHandler(
+            kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + 60, 0, 0, 0
+        ) { _ in }
+        delegate.testDispatchSafetyTimer(foreignTimer)
+        delegate.testDispatchSafetyTimer(nil)
+        check(timerFires == 0 && delegate.currentSafetyTimer === timer1)
+
+        // Real main runloop delivery fires the active timer once.
+        let fireDeadline = Date(timeIntervalSinceNow: 1.0)
+        while timerFires == 0, Date() < fireDeadline {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.005))
+        }
+        check(timerFires == 1)
+
+        // cancelSafetyTimer invalidates and clears the timer; next schedule allocates a fresh timer.
+        delegate.cancelSafetyTimer()
+        check(delegate.currentSafetyTimer == nil && !CFRunLoopTimerIsValid(timer1))
+        check(delegate.scheduleSafetyTimer(firstSchedule))
+        guard let timer3 = delegate.currentSafetyTimer else {
+            failCheck("Expected new safety timer after cancel")
+        }
+        check(timer3 !== timer1 && CFRunLoopTimerIsValid(timer3))
+
+        // Externally invalidated timer is replaced cleanly on next scheduleSafetyTimer.
+        CFRunLoopTimerInvalidate(timer3)
+        check(!CFRunLoopTimerIsValid(timer3))
+        check(delegate.scheduleSafetyTimer(firstSchedule))
+        guard let timer4 = delegate.currentSafetyTimer else {
+            failCheck("Expected replacement safety timer after invalidation")
+        }
+        check(timer4 !== timer3 && CFRunLoopTimerIsValid(timer4))
+        delegate.cancelSafetyTimer()
+        check(delegate.currentSafetyTimer == nil && !CFRunLoopTimerIsValid(timer4))
+    }
+
+    // 3. AppDelegate.statusDidChange(_:) UI diffing updates menu items & button properties only on actual changes.
+    do {
+        let delegate = AppDelegate()
+        let header = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        let toggle = NSMenuItem(title: "Enable NoCaps", action: nil, keyEquivalent: "")
+        let permissions = NSMenuItem(title: "Allow Keyboard Access…", action: nil, keyEquivalent: "")
+        let details = NSMenuItem(title: "Show Error…", action: nil, keyEquivalent: "")
+        let button = TrackingStatusButton()
+        button.image = NSImage(size: NSSize(width: 18, height: 18))
+        delegate.configureTestUI(
+            header: header, toggle: toggle, permissions: permissions, details: details, button: button)
+
+        let activeSnapshot = AppLifecycle.StatusSnapshot(
+            enabled: true,
+            trusted: true,
+            accessStatus: .granted,
+            isPaused: false,
+            appearsDisabled: false,
+            statusText: "active",
+            menuTitle: "NoCaps 2.2 — Active",
+            accessibilityDescription: "NoCaps 2.2 — Active",
+            toolTip: "NoCaps 2.2 — active",
+            toolTipKey: "active",
+            toolTipIsError: false,
+            permissionsTitle: "Allow Keyboard Access…",
+            lastError: nil
+        )
+        delegate.statusDidChange(activeSnapshot)
+        check(
+            header.title == "NoCaps 2.2 — Active"
+                && toggle.state == .on
+                && permissions.isHidden
+                && details.isHidden
+                && !button.appearsDisabled
+                && button.image?.accessibilityDescription == "NoCaps 2.2 — Active"
+                && button.toolTip == "NoCaps 2.2 — active"
+                && button.appearsDisabledSetCount == 1
+                && button.accessibilityLabelSetCount == 1
+                && button.toolTipSetCount == 1)
+
+        // Identical snapshot triggers zero redundant AppKit button mutations.
+        delegate.statusDidChange(activeSnapshot)
+        check(
+            button.appearsDisabledSetCount == 1
+                && button.accessibilityLabelSetCount == 1
+                && button.toolTipSetCount == 1)
+
+        // Error + limited-access paused snapshot updates every changed UI element once.
+        let errorSnapshot = AppLifecycle.StatusSnapshot(
+            enabled: false,
+            trusted: false,
+            accessStatus: .limitedToSelectedApps,
+            isPaused: true,
+            appearsDisabled: true,
+            statusText: "paused — needs attention",
+            menuTitle: "NoCaps 2.2 — Paused (needs attention)",
+            accessibilityDescription: "NoCaps 2.2 — Paused (needs attention)",
+            toolTip: "Caps Lock error",
+            toolTipKey: "Caps Lock error",
+            toolTipIsError: true,
+            permissionsTitle: "Allow Full Keyboard Access…",
+            lastError: "Caps Lock error"
+        )
+        delegate.statusDidChange(errorSnapshot)
+        check(
+            header.title == "NoCaps 2.2 — Paused (needs attention)"
+                && toggle.state == .off
+                && !permissions.isHidden
+                && permissions.title == "Allow Full Keyboard Access…"
+                && !details.isHidden
+                && button.appearsDisabled
+                && button.image?.accessibilityDescription == "NoCaps 2.2 — Paused (needs attention)"
+                && button.toolTip == "Caps Lock error"
+                && button.appearsDisabledSetCount == 2
+                && button.accessibilityLabelSetCount == 2
+                && button.toolTipSetCount == 2)
+
+        // Changing only toolTipKey / toolTipIsError updates toolTip without touching appearsDisabled or accessibilityLabel.
+        let updatedErrorSnapshot = AppLifecycle.StatusSnapshot(
+            enabled: false,
+            trusted: false,
+            accessStatus: .limitedToSelectedApps,
+            isPaused: true,
+            appearsDisabled: true,
+            statusText: "paused — needs attention",
+            menuTitle: "NoCaps 2.2 — Paused (needs attention)",
+            accessibilityDescription: "NoCaps 2.2 — Paused (needs attention)",
+            toolTip: "Different error",
+            toolTipKey: "Different error",
+            toolTipIsError: true,
+            permissionsTitle: "Allow Full Keyboard Access…",
+            lastError: "Different error"
+        )
+        delegate.statusDidChange(updatedErrorSnapshot)
+        check(
+            button.toolTip == "Different error"
+                && button.appearsDisabledSetCount == 2
+                && button.accessibilityLabelSetCount == 2
+                && button.toolTipSetCount == 3)
+    }
+
+    // 4. AppDelegate.applicationShouldHandleReopen / handleReopen: modal focus vs status button performClick.
+    do {
+        let delegate = AppDelegate()
+        check(
+            delegate.responds(to: #selector(NSApplicationDelegate.applicationShouldHandleReopen(_:hasVisibleWindows:))))
+        let button = TrackingStatusButton()
+        var focusModalCalls = 0
+        var hasExternalModal = false
+        delegate.testStatusButton = button
+        delegate.testHooks = AppDelegate.TestHooks(
+            hasModalWindow: { hasExternalModal },
+            focusModalWindow: { focusModalCalls += 1 }
+        )
+
+        // No modal open: opens status menu via performClick(nil) and returns false.
+        check(!delegate.handleReopen())
+        check(button.performClickCount == 1 && focusModalCalls == 0)
+
+        // Modal alert open via lifecycle.performModalAlert: focuses existing modal without clicking status button.
+        delegate.appLifecycle.performModalAlert(fallback: ()) {
+            check(!delegate.handleReopen())
+        }
+        check(button.performClickCount == 1 && focusModalCalls == 1)
+
+        // External modal window open (NSApp.modalWindow != nil): focuses modal without clicking status button.
+        hasExternalModal = true
+        check(!delegate.handleReopen())
+        check(button.performClickCount == 1 && focusModalCalls == 2)
+        hasExternalModal = false
+        check(!delegate.handleReopen())
+        check(button.performClickCount == 2 && focusModalCalls == 2)
+    }
+
+    // 5. AppDelegate.promptForPermissions: never steals focus when already trusted; activates only for modals or requestAccess.
+    do {
+        var sessionActive = true
+        var remapperRunning = false
+        var accessStatus: KeyboardAccess.AccessStatus = .granted
+        var startError: Error?
+        var model: KeyboardAccess.PermissionModel = .accessibility
+        var guidanceConfirmed = true
+        var requestResult: KeyboardAccess.AccessStatus = .denied
+        var events: [String] = []
+        var openedURLs: [String] = []
+
+        let delegate = AppDelegate()
+        delegate.testHooks = AppDelegate.TestHooks(
+            sessionIsActive: { sessionActive },
+            isRemapperRunning: { remapperRunning },
+            hasRemapperEventTap: { remapperRunning },
+            isRemapperIdle: { false },
+            isRemapperKeyPressed: { false },
+            hasModalWindow: { false },
+            isConsoleSession: { true },
+            isScreenLocked: { false },
+            isSecureInputEnabled: { false },
+            checkAccessStatus: { accessStatus },
+            hasAllApplicationsTrust: { accessStatus == .granted },
+            startRemapper: {
+                if let startError { throw startError }
+                remapperRunning = true
+                return 1
+            },
+            stopRemapper: {
+                remapperRunning = false
+                return sessionActive
+            },
+            updateSession: { sessionActive = $0 },
+            permissionModel: model,
+            requestAccess: {
+                events.append("requestAccess")
+                accessStatus = requestResult
+                return requestResult
+            },
+            activateApp: { events.append("activate") },
+            focusModalWindow: { events.append("focusModal") },
+            openSettingsURL: {
+                events.append("openSettings")
+                openedURLs.append($0.absoluteString)
+            },
+            presentGuidanceModal: { guidance in
+                events.append("guidance:\(guidance.title)")
+                return guidanceConfirmed
+            },
+            presentErrorModal: { message in
+                events.append("error:\(message)")
+            }
+        )
+        check(!delegate.appLifecycle.launch(preflightedStatus: { .granted }))
+        delegate.cancelSafetyTimer()
+
+        // (a) Already trusted & healthy: ZERO activateApp calls (does not steal foreground focus).
+        events.removeAll()
+        openedURLs.removeAll()
+        delegate.promptForPermissions(
+            checkPermission: true, showActivationError: true, openSettingsWithoutGuidance: true)
+        check(events.isEmpty && openedURLs.isEmpty)
+        delegate.cancelSafetyTimer()
+
+        // (b) Already trusted with activation failure (e.g., Caps Lock ON): activates ONLY when presenting error modal.
+        remapperRunning = false
+        startError = NoCapsError("Turn Caps Lock off before enabling NoCaps.")
+        events.removeAll()
+        delegate.promptForPermissions(
+            checkPermission: true, showActivationError: true, openSettingsWithoutGuidance: true)
+        check(events == ["activate", "error:Turn Caps Lock off before enabling NoCaps."] && openedURLs.isEmpty)
+        startError = nil
+        delegate.cancelSafetyTimer()
+
+        // (c) Untrusted on pre-27.3 (.accessibility): activates strictly before requestAccess, then opens Settings.
+        accessStatus = .denied
+        requestResult = .denied
+        model = .accessibility
+        delegate.testHooks?.permissionModel = model
+        events.removeAll()
+        openedURLs.removeAll()
+        delegate.promptForPermissions(
+            checkPermission: true, showActivationError: true, openSettingsWithoutGuidance: true)
+        check(
+            events == ["activate", "requestAccess", "openSettings"]
+                && openedURLs == [KeyboardAccess.settingsURLString(for: .accessibility)])
+
+        // (d) Untrusted on 27.3+ (.systemProtectionOverride), user clicks "Later": activates only for guidance modal.
+        model = .systemProtectionOverride
+        delegate.testHooks?.permissionModel = model
+        guidanceConfirmed = false
+        events.removeAll()
+        openedURLs.removeAll()
+        delegate.promptForPermissions(
+            checkPermission: true, showActivationError: true, openSettingsWithoutGuidance: true)
+        check(events == ["activate", "guidance:Allow Keyboard Access in System Settings"] && openedURLs.isEmpty)
+
+        // (e) Untrusted on 27.3+, user confirms guidance and grants access: no Settings open, no error modal.
+        guidanceConfirmed = true
+        requestResult = .granted
+        events.removeAll()
+        openedURLs.removeAll()
+        delegate.promptForPermissions(
+            checkPermission: true, showActivationError: true, openSettingsWithoutGuidance: true)
+        check(
+            events == ["activate", "guidance:Allow Keyboard Access in System Settings", "activate", "requestAccess"]
+                && openedURLs.isEmpty)
+        delegate.cancelSafetyTimer()
+
+        // (f) Existing modal alert open: focuses modal and skips permission prompt entirely.
+        events.removeAll()
+        delegate.appLifecycle.performModalAlert(fallback: ()) {
+            delegate.promptForPermissions(
+                checkPermission: true, showActivationError: true, openSettingsWithoutGuidance: true)
+        }
+        check(events == ["focusModal"])
+    }
+    print("Main host: instance lock, reusable CFRunLoopTimer, status diffing, reopen, and permission focus passed")
 }

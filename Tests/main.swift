@@ -484,13 +484,217 @@ private func checkKeyboardMonitoring(in directory: URL) throws {
     }
 }
 
-checkKeyBehavior()
-checkIcon()
-checkKeyboardAccess()
-checkAppLifecycle()
-try withTestDirectory("mapping", checkKeyboardMapping)
-try withTestDirectory("monitoring", checkKeyboardMonitoring)
-try runKeyRemapperChecks()
-print(
-    "NoCaps macOS checks: behavior, icons, permissions, lifecycle, mapping recovery, session cleanup, dispatch, mouse chords, and idle passed"
-)
+private func checkLiveHIDClientLifetime(in directory: URL) throws {
+    final class TrackedHIDClient {
+        let id: Int
+        var liveServices = 0
+        var released = false
+        let onRelease: (Int, Int) -> Void
+
+        init(id: Int, onRelease: @escaping (Int, Int) -> Void) {
+            self.id = id
+            self.onRelease = onRelease
+        }
+
+        deinit {
+            released = true
+            onRelease(id, liveServices)
+        }
+    }
+
+    final class TrackedHIDService {
+        let registryID: UInt64
+        unowned let owner: TrackedHIDClient
+        var property: CFTypeRef?
+        let onRelease: (UInt64, Bool) -> Void
+
+        init(
+            registryID: UInt64, owner: TrackedHIDClient, property: CFTypeRef?,
+            onRelease: @escaping (UInt64, Bool) -> Void
+        ) {
+            self.registryID = registryID
+            self.owner = owner
+            self.property = property
+            self.onRelease = onRelease
+            owner.liveServices += 1
+        }
+
+        deinit {
+            owner.liveServices -= 1
+            onRelease(registryID, owner.released)
+        }
+    }
+
+    let src = KeyboardMapping.sourceKey
+    let dst = KeyboardMapping.destinationKey
+    let unrelated: KeyboardMapping.Entry = [src: 0x7_0000_00E3, dst: 0x7_0000_00E0]
+    let journalURL = directory.appendingPathComponent("hid-lifetime.plist")
+
+    var events: [String] = []
+    var nextClientID = 0
+    var failCopyServices = false
+    var returnEmptyServices = false
+    var currentProperty: CFTypeRef? = [unrelated] as CFArray
+
+    func makeDriver() -> KeyboardMapping.LiveHIDDriver {
+        KeyboardMapping.LiveHIDDriver(
+            createClient: {
+                nextClientID += 1
+                let id = nextClientID
+                return TrackedHIDClient(id: id) { releasedID, remainingServices in
+                    check(
+                        remainingServices == 0,
+                        "IOHIDEventSystemClient \(releasedID) released with \(remainingServices) live service handle(s)"
+                    )
+                    events.append("client-deinit:\(releasedID)")
+                }
+            },
+            copyServices: { rawClient in
+                if failCopyServices { return nil }
+                if returnEmptyServices { return [] }
+                let client = rawClient as! TrackedHIDClient
+                let service = TrackedHIDService(registryID: 42, owner: client, property: currentProperty) {
+                    regID, ownerAlreadyReleased in
+                    check(!ownerAlreadyReleased, "IOHIDServiceClient \(regID) outlived its IOHIDEventSystemClient")
+                    events.append("service-deinit:\(regID)")
+                }
+                return [service]
+            },
+            conformsToKeyboard: { _ in true },
+            registryID: { rawService in
+                let service = rawService as! TrackedHIDService
+                return NSNumber(value: service.registryID)
+            },
+            copyProperty: { rawService, _ in
+                let service = rawService as! TrackedHIDService
+                return service.property
+            },
+            setProperty: { rawService, _, value in
+                let service = rawService as! TrackedHIDService
+                service.property = value
+                currentProperty = value
+                return true
+            }
+        )
+    }
+
+    // 1. Re-apply() when IOHIDEventSystemClientCopyServices returns nil clears serviceClients BEFORE releasing client.
+    do {
+        events.removeAll()
+        nextClientID = 0
+        failCopyServices = false
+        returnEmptyServices = false
+        currentProperty = [unrelated] as CFArray
+        let mapping = KeyboardMapping(journalURL: journalURL, liveHIDDriver: makeDriver())
+        let applied = try mapping.apply()
+        check(applied == 1)
+        check(mapping.hasCachedClient && mapping.cachedServiceClientCount == 1)
+        failCopyServices = true
+        expectMappingError { _ = try mapping.apply() }
+        check(!mapping.hasCachedClient && mapping.cachedServiceClientCount == 0)
+        check(events == ["service-deinit:42", "client-deinit:1"])
+        failCopyServices = false
+        try mapping.restore()
+    }
+
+    // 2. verify() when read fails and liveKeyboards() fails keeps old client alive until verifyCached's stack copy unwinds.
+    do {
+        events.removeAll()
+        nextClientID = 0
+        failCopyServices = false
+        returnEmptyServices = false
+        currentProperty = [unrelated] as CFArray
+        weak var liveService: TrackedHIDService?
+        let baseDriver = makeDriver()
+        let verifyDriver = KeyboardMapping.LiveHIDDriver(
+            createClient: baseDriver.createClient,
+            copyServices: { rawClient in
+                let services = baseDriver.copyServices(rawClient)
+                liveService = services?.first as? TrackedHIDService
+                return services
+            },
+            conformsToKeyboard: baseDriver.conformsToKeyboard,
+            registryID: baseDriver.registryID,
+            copyProperty: baseDriver.copyProperty,
+            setProperty: baseDriver.setProperty
+        )
+        let mapping = KeyboardMapping(journalURL: journalURL, liveHIDDriver: verifyDriver)
+        let applied = try mapping.apply()
+        check(applied == 1)
+        check(mapping.hasCachedClient && mapping.cachedServiceClientCount == 1)
+        liveService?.property = nil
+        liveService = nil
+        failCopyServices = true
+        expectMappingError { try mapping.verify() }
+        check(!mapping.hasCachedClient && mapping.cachedServiceClientCount == 0)
+        check(events == ["service-deinit:42", "client-deinit:1"])
+        failCopyServices = false
+        try mapping.restore()
+    }
+
+    // 3. verify() when the final keyboard vanishes releases its handle before dropping the client, and deinit does too.
+    do {
+        events.removeAll()
+        nextClientID = 0
+        failCopyServices = false
+        returnEmptyServices = false
+        currentProperty = [unrelated] as CFArray
+        weak var liveService: TrackedHIDService?
+        let baseDriver = makeDriver()
+        let vanishDriver = KeyboardMapping.LiveHIDDriver(
+            createClient: baseDriver.createClient,
+            copyServices: { rawClient in
+                let services = baseDriver.copyServices(rawClient)
+                liveService = services?.first as? TrackedHIDService
+                return services
+            },
+            conformsToKeyboard: baseDriver.conformsToKeyboard,
+            registryID: baseDriver.registryID,
+            copyProperty: baseDriver.copyProperty,
+            setProperty: baseDriver.setProperty
+        )
+        let mapping = KeyboardMapping(journalURL: journalURL, liveHIDDriver: vanishDriver)
+        let applied = try mapping.apply()
+        check(applied == 1)
+        liveService?.property = nil
+        liveService = nil
+        returnEmptyServices = true
+        try mapping.verify()
+        check(!mapping.hasCachedClient && mapping.cachedServiceClientCount == 0)
+        check(events == ["service-deinit:42", "client-deinit:1"])
+        returnEmptyServices = false
+        try mapping.restore()
+    }
+
+    // 4. deinit releases cached serviceClients strictly before releasing the owning client.
+    do {
+        events.removeAll()
+        nextClientID = 0
+        failCopyServices = false
+        returnEmptyServices = false
+        currentProperty = [unrelated] as CFArray
+        do {
+            let mapping = KeyboardMapping(journalURL: journalURL, liveHIDDriver: makeDriver())
+            let applied = try mapping.apply()
+            check(applied == 1)
+        }
+        check(events == ["service-deinit:42", "client-deinit:1"])
+        let cleanup = KeyboardMapping(journalURL: journalURL, liveHIDDriver: makeDriver())
+        try cleanup.restore()
+    }
+}
+
+func runNoCapsChecks() throws {
+    checkKeyBehavior()
+    checkIcon()
+    checkKeyboardAccess()
+    checkAppLifecycle()
+    try withTestDirectory("main-host", checkMainHost)
+    try withTestDirectory("mapping", checkKeyboardMapping)
+    try withTestDirectory("hid-lifetime", checkLiveHIDClientLifetime)
+    try withTestDirectory("monitoring", checkKeyboardMonitoring)
+    try runKeyRemapperChecks()
+    print(
+        "NoCaps macOS checks: behavior, icons, permissions, lifecycle, main host, mapping recovery, HID lifetime, session cleanup, dispatch, mouse chords, and idle passed"
+    )
+}

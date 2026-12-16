@@ -26,6 +26,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
     private var displayedAccessibilityDescription: String?
     private var displayedToolTipKey: String?
     private var displayedToolTipIsError = false
+    #if NOCAPS_CHECKS
+        struct TestHooks {
+            var sessionIsActive: (() -> Bool)?
+            var isRemapperRunning: (() -> Bool)?
+            var hasRemapperEventTap: (() -> Bool)?
+            var isRemapperIdle: (() -> Bool)?
+            var isRemapperKeyPressed: (() -> Bool)?
+            var hasModalWindow: (() -> Bool)?
+            var isConsoleSession: (() -> Bool)?
+            var isScreenLocked: (() -> Bool)?
+            var isSecureInputEnabled: (() -> Bool)?
+            var checkAccessStatus: (() -> KeyboardAccess.AccessStatus)?
+            var hasAllApplicationsTrust: (() -> Bool)?
+            var startRemapper: (() throws -> Int)?
+            var stopRemapper: (() throws -> Bool)?
+            var updateSession: ((Bool) throws -> Void)?
+            var permissionModel: KeyboardAccess.PermissionModel?
+            var requestAccess: (() -> KeyboardAccess.AccessStatus)?
+            var activateApp: (() -> Void)?
+            var focusModalWindow: (() -> Void)?
+            var openSettingsURL: ((URL) -> Void)?
+            var presentGuidanceModal: ((KeyboardAccess.PermissionGuidance) -> Bool)?
+            var presentErrorModal: ((String) -> Void)?
+            var onSafetyTimerFired: (() -> Void)?
+        }
+
+        var testHooks: TestHooks?
+        var testStatusButton: NSStatusBarButton?
+        var currentSafetyTimer: CFRunLoopTimer? { timer }
+        var appLifecycle: AppLifecycle { lifecycle }
+
+        func configureTestUI(
+            header: NSMenuItem, toggle: NSMenuItem, permissions: NSMenuItem, details: NSMenuItem,
+            button: NSStatusBarButton
+        ) {
+            statusHeader = header
+            self.toggle = toggle
+            self.permissions = permissions
+            self.details = details
+            testStatusButton = button
+        }
+
+        func testDispatchSafetyTimer(_ firedTimer: CFRunLoopTimer?) {
+            handleSafetyTimerFired(firedTimer)
+        }
+    #endif
+
+    private var statusButton: NSStatusBarButton? {
+        #if NOCAPS_CHECKS
+            if let testStatusButton { return testStatusButton }
+        #endif
+        return statusItem?.button
+    }
 
     override init() {
         super.init()
@@ -158,18 +211,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
 
     // MARK: - AppLifecycleHost
 
-    var sessionIsActive: Bool { remapper.sessionIsActive }
-    var isRemapperRunning: Bool { remapper.isRunning }
-    var hasRemapperEventTap: Bool { remapper.hasEventTap }
-    var isRemapperIdle: Bool { remapper.isIdle }
-    var isRemapperKeyPressed: Bool { remapper.isKeyPressed }
-    var hasModalWindow: Bool { NSApp.modalWindow != nil }
+    var sessionIsActive: Bool {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.sessionIsActive { return override() }
+        #endif
+        return remapper.sessionIsActive
+    }
 
-    func isConsoleSession() -> Bool { KeyRemapper.isConsoleSession() }
-    func isScreenLocked() -> Bool { KeyRemapper.isScreenLocked() }
-    func isSecureInputEnabled() -> Bool { IsSecureEventInputEnabled() }
-    func checkAccessStatus() -> KeyboardAccess.AccessStatus { KeyboardAccess.checkStatus() }
-    func hasAllApplicationsTrust() -> Bool { KeyboardAccess.hasAllApplicationsTrust() }
+    var isRemapperRunning: Bool {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.isRemapperRunning { return override() }
+        #endif
+        return remapper.isRunning
+    }
+
+    var hasRemapperEventTap: Bool {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.hasRemapperEventTap { return override() }
+        #endif
+        return remapper.hasEventTap
+    }
+
+    var isRemapperIdle: Bool {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.isRemapperIdle { return override() }
+        #endif
+        return remapper.isIdle
+    }
+
+    var isRemapperKeyPressed: Bool {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.isRemapperKeyPressed { return override() }
+        #endif
+        return remapper.isKeyPressed
+    }
+
+    var hasModalWindow: Bool {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.hasModalWindow { return override() }
+        #endif
+        return NSApp?.modalWindow != nil
+    }
+
+    func isConsoleSession() -> Bool {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.isConsoleSession { return override() }
+        #endif
+        return KeyRemapper.isConsoleSession()
+    }
+
+    func isScreenLocked() -> Bool {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.isScreenLocked { return override() }
+        #endif
+        return KeyRemapper.isScreenLocked()
+    }
+
+    func isSecureInputEnabled() -> Bool {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.isSecureInputEnabled { return override() }
+        #endif
+        return IsSecureEventInputEnabled()
+    }
+
+    func checkAccessStatus() -> KeyboardAccess.AccessStatus {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.checkAccessStatus { return override() }
+        #endif
+        return KeyboardAccess.checkStatus()
+    }
+
+    func hasAllApplicationsTrust() -> Bool {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.hasAllApplicationsTrust { return override() }
+        #endif
+        return KeyboardAccess.hasAllApplicationsTrust()
+    }
+
     func consumeRecentInput() -> Bool { remapper.consumeRecentInput() }
     func checkEventTapEnabled() -> Bool { remapper.checkEventTapEnabled() }
     func verifyMapping() throws -> Bool { try remapper.verifyMapping() }
@@ -177,14 +295,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
     func enterIdle() -> Bool { remapper.enterIdle() }
     func disableIdleMouseTap() { remapper.disableIdleMouseTap() }
     func rearmIdleMouseTap() { remapper.rearmIdleMouseTap() }
-    func startRemapper() throws -> Int { try remapper.start() }
-    func stopRemapper() throws -> Bool { try remapper.stop() }
-    func updateSession(isActive: Bool) throws { try remapper.updateSession(isActive: isActive) }
+
+    func startRemapper() throws -> Int {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.startRemapper { return try override() }
+        #endif
+        return try remapper.start()
+    }
+
+    func stopRemapper() throws -> Bool {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.stopRemapper { return try override() }
+        #endif
+        return try remapper.stop()
+    }
+
+    func updateSession(isActive: Bool) throws {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.updateSession {
+                try override(isActive)
+                return
+            }
+        #endif
+        try remapper.updateSession(isActive: isActive)
+    }
+
     func reclaimMemory() { malloc_zone_pressure_relief(nil, 0) }
 
-    func focusModalWindow() {
+    private func activateApp() {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.activateApp {
+                override()
+                return
+            }
+        #endif
         NSApp.activate(ignoringOtherApps: true)
-        NSApp.modalWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    private func currentPermissionModel() -> KeyboardAccess.PermissionModel {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.permissionModel { return override }
+        #endif
+        return KeyboardAccess.currentPermissionModel
+    }
+
+    private func requestKeyboardAccess() -> KeyboardAccess.AccessStatus {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.requestAccess { return override() }
+        #endif
+        return KeyboardAccess.requestAccess()
+    }
+
+    private func openSettingsURL(_ url: URL) {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.openSettingsURL {
+                override(url)
+                return
+            }
+        #endif
+        NSWorkspace.shared.open(url)
+    }
+
+    func focusModalWindow() {
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.focusModalWindow {
+                override()
+                return
+            }
+        #endif
+        activateApp()
+        NSApp?.modalWindow?.makeKeyAndOrderFront(nil)
     }
 
     func scheduleSafetyTimer(_ schedule: AppLifecycle.TimerSchedule) -> Bool {
@@ -236,7 +416,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
             let hideDetails = snapshot.lastError == nil
             if details.isHidden != hideDetails { details.isHidden = hideDetails }
         }
-        if let button = statusItem?.button {
+        if let button = statusButton {
             if displayedDisabled != snapshot.appearsDisabled {
                 displayedDisabled = snapshot.appearsDisabled
                 button.appearsDisabled = snapshot.appearsDisabled
@@ -256,6 +436,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
 
     private func handleSafetyTimerFired(_ firedTimer: CFRunLoopTimer?) {
         guard let firedTimer, timer === firedTimer else { return }
+        #if NOCAPS_CHECKS
+            if let override = testHooks?.onSafetyTimerFired {
+                override()
+                return
+            }
+        #endif
         lifecycle.handleSafetyTimerFired()
     }
 
@@ -314,20 +500,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
             checkPermission: true, showActivationError: true, openSettingsWithoutGuidance: true)
     }
 
-    private func promptForPermissions(
+    func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
+        handleReopen()
+    }
+
+    func handleReopen() -> Bool {
+        if lifecycle.focusExistingModalAlert() {
+            return false
+        }
+        statusButton?.performClick(nil)
+        return false
+    }
+
+    func promptForPermissions(
         checkPermission: Bool, showActivationError: Bool, openSettingsWithoutGuidance: Bool
     ) {
         guard !lifecycle.focusExistingModalAlert() else { return }
-        NSApp.activate(ignoringOtherApps: true)
+        let model = currentPermissionModel()
         let result = lifecycle.runPermissionPrompt(
             checkPermission: checkPermission,
             showActivationError: showActivationError,
             openSettingsWithoutGuidance: openSettingsWithoutGuidance,
+            permissionModel: model,
             confirmGuidance: { showPermissionGuidance($0) },
-            requestAccess: { KeyboardAccess.requestAccess() }
+            requestAccess: {
+                activateApp()
+                return requestKeyboardAccess()
+            }
         )
-        if result.shouldOpenSettings, let url = URL(string: KeyboardAccess.settingsURLString()) {
-            NSWorkspace.shared.open(url)
+        if result.shouldOpenSettings, let url = URL(string: KeyboardAccess.settingsURLString(for: model)) {
+            openSettingsURL(url)
         }
         if let error = result.errorToShow {
             showError(error)
@@ -402,7 +604,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
     }
 
     private func presentQuitRestoreFailureAlert(_ message: String) -> Bool {
-        NSApp.activate(ignoringOtherApps: true)
+        activateApp()
         let shouldQuitAnyway = autoreleasepool {
             let alert = NSAlert()
             alert.messageText = "NoCaps needs attention"
@@ -419,7 +621,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
 
     private func showPermissionGuidance(_ guidance: KeyboardAccess.PermissionGuidance) -> Bool {
         lifecycle.performModalAlert(fallback: false) {
-            NSApp.activate(ignoringOtherApps: true)
+            activateApp()
+            #if NOCAPS_CHECKS
+                if let override = testHooks?.presentGuidanceModal {
+                    return override(guidance)
+                }
+            #endif
             let shouldOpen = autoreleasepool {
                 let alert = NSAlert()
                 alert.messageText = guidance.title
@@ -436,7 +643,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
 
     private func showError(_ message: String) {
         lifecycle.performModalAlert(fallback: ()) {
-            NSApp.activate(ignoringOtherApps: true)
+            activateApp()
+            #if NOCAPS_CHECKS
+                if let override = testHooks?.presentErrorModal {
+                    override(message)
+                    return
+                }
+            #endif
             autoreleasepool {
                 let alert = NSAlert()
                 alert.messageText = "NoCaps needs attention"
@@ -455,8 +668,11 @@ private func acquireInstanceLock() -> Int32? {
     var buffer = [CChar](repeating: 0, count: length)
     let written = confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, length)
     guard written > 1, written <= length else { return nil }
-    let rawDir = String(cString: buffer)
-    let dir = rawDir.hasSuffix("/") ? rawDir : "\(rawDir)/"
+    return acquireInstanceLock(in: String(cString: buffer))
+}
+
+func acquireInstanceLock(in directory: String, onContention: () -> Void = { _exit(0) }) -> Int32? {
+    let dir = directory.hasSuffix("/") ? directory : "\(directory)/"
     let lockPath = "\(dir)app.nocaps.NoCaps.lock"
     let fd = open(lockPath, O_CREAT | O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0o600)
     guard fd >= 0 else { return nil }
@@ -464,7 +680,7 @@ private func acquireInstanceLock() -> Int32? {
         if errno == EINTR { continue }
         let err = errno
         _ = close(fd)
-        if err == EWOULDBLOCK { _exit(0) }
+        if err == EWOULDBLOCK { onContention() }
         return nil
     }
     return fd
@@ -479,20 +695,24 @@ private func appVersion() -> String {
     return Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? String ?? "?"
 }
 
-// Keep the lock file descriptor open for the process lifetime; the kernel releases the flock on exit.
-_ = acquireInstanceLock()
-let delegate = AppDelegate()
-delegate.installSignalHandlers()
-delegate.beginAccessPreflight()
-let app = NSApplication.shared
-let pid = getpid()
-if let bundleID = CFBundleGetMainBundle().flatMap(CFBundleGetIdentifier) as String?,
-    NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).contains(where: {
-        $0.processIdentifier != pid
-    })
-{
-    _exit(0)
-}
-app.setActivationPolicy(.accessory)
-app.delegate = delegate
-app.run()
+#if !NOCAPS_CHECKS
+    // Keep the lock file descriptor open for the process lifetime; the kernel releases the flock on exit.
+    _ = acquireInstanceLock()
+    let delegate = AppDelegate()
+    delegate.installSignalHandlers()
+    delegate.beginAccessPreflight()
+    let app = NSApplication.shared
+    let pid = getpid()
+    if let bundleID = CFBundleGetMainBundle().flatMap(CFBundleGetIdentifier) as String?,
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).contains(where: {
+            $0.processIdentifier != pid
+        })
+    {
+        _exit(0)
+    }
+    app.setActivationPolicy(.accessory)
+    app.delegate = delegate
+    app.run()
+#else
+    try runNoCapsChecks()
+#endif

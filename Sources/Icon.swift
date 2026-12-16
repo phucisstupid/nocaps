@@ -7,7 +7,7 @@ func drawIcon(in context: CGContext, size: CGFloat, monochrome: Bool, paused: Bo
     let unit = size / 100
     context.scaleBy(x: unit, y: unit)
     if monochrome {
-        drawMonochromeIcon(in: context, paused: paused)
+        drawMonochromeIcon(in: context)
     } else {
         drawColorIcon(in: context, unit: unit, paused: paused)
     }
@@ -31,9 +31,9 @@ private func makeSquirclePath(in rect: CGRect, exponent: CGFloat) -> CGPath {
     return path
 }
 
-private func drawMonochromeIcon(in context: CGContext, paused: Bool) {
+private func drawMonochromeIcon(in context: CGContext) {
     context.addPath(makeSquirclePath(in: CGRect(x: 9, y: 9, width: 82, height: 82), exponent: 4.5))
-    context.setStrokeColor(gray: 0, alpha: paused ? 0.45 : 1)
+    context.setStrokeColor(gray: 0, alpha: 1)
     context.setLineWidth(7.2)
     context.strokePath()
 

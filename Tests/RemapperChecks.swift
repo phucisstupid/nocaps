@@ -318,7 +318,7 @@ private func checkEventDispatch(in directory: URL) throws {
     check(dispatch(kVK_F20, .keyUp, at: 2.92) == nil && actions.isEmpty && remapper.isKeyPressed)
     check(dispatch(kVK_F20, .keyUp, at: 2.93) == nil && actions == [.escape, .escape] && !remapper.isKeyPressed)
 
-    // Hold timer promotes repeatedly across consecutive holds (reusing timer), and carries physical flags.
+    // Hold timer promotes repeatedly across consecutive holds (reusing timer), tags holdTimeoutMarker, and carries physical flags.
     for holdIndex in 0..<2 {
         actions.removeAll()
         delivered.removeAll()
@@ -328,15 +328,91 @@ private func checkEventDispatch(in directory: URL) throws {
         check(
             actions == [.controlDown] && delivered.count == 1
                 && delivered[0].flags == expectedControlFlags.union(.maskShift))
-        checkControlEvents(delivered)
+        checkControlEvents(delivered, marker: KeyRemapper.holdTimeoutMarker)
+        // Valid in-flight holdTimeoutMarker .controlDown arriving while still holding Control forwards cleanly once;
+        // a duplicate after it is consumed is swallowed.
+        let inFlightDown = delivered[0]
+        check(
+            remapper.handle(proxy: nil, type: .flagsChanged, event: inFlightDown)?.takeUnretainedValue()
+                === inFlightDown)
+        check(remapper.handle(proxy: nil, type: .flagsChanged, event: inFlightDown) == nil)
         physicalFlags = []
         check(
             dispatch(kVK_F20, .keyUp, at: 3.3 + Double(holdIndex)) == nil
                 && actions == [.controlDown, .controlUp] && delivered.count == 2 && delivered[1].flags == [])
-        checkControlEvents(delivered)
+        checkControlEvents([delivered[1]], marker: KeyRemapper.marker)
     }
 
-    // Secure Input while holding Control releases synthetic Control, suspends cleanly, and forwards event.
+    // Tap-queue inversion regression: holdTimer posts .controlDown (holdTimeoutMarker), F20 .keyUp releases .controlUp
+    // first, and the delayed holdTimeoutMarker .controlDown arrives afterwards -> must be swallowed when idle,
+    // when a new pending Caps press has started, and when a new Caps press promoted via chord.
+    actions.removeAll()
+    delivered.removeAll()
+    check(dispatch(kVK_F20, .keyDown, at: 4.0) == nil)
+    waitOnMainRunLoop { actions == [.controlDown] }
+    check(actions == [.controlDown] && delivered.count == 1)
+    let delayedHoldDown = delivered[0]
+    checkControlEvents([delayedHoldDown], marker: KeyRemapper.holdTimeoutMarker)
+    check(dispatch(kVK_F20, .keyUp, at: 4.2) == nil && actions == [.controlDown, .controlUp] && !remapper.isKeyPressed)
+    checkControlEvents([delivered[1]], marker: KeyRemapper.marker)
+    // 1. Arriving while idle: swallowed so Control is never stuck held.
+    check(remapper.handle(proxy: nil, type: .flagsChanged, event: delayedHoldDown) == nil)
+    // Normal self-marked Control event while idle still forwards cleanly.
+    let idleMarkedCtrl = keyboardEvent(kVK_Control, type: .flagsChanged, flags: [], at: 4.21)
+    idleMarkedCtrl.setIntegerValueField(.eventSourceUserData, value: KeyRemapper.marker)
+    check(
+        remapper.handle(proxy: nil, type: .flagsChanged, event: idleMarkedCtrl)?.takeUnretainedValue()
+            === idleMarkedCtrl)
+    // 2. Arriving after a second pending Caps press starts: swallowed without promoting press #2 (tap still emits Escape).
+    actions.removeAll()
+    delivered.removeAll()
+    check(dispatch(kVK_F20, .keyDown, at: 4.3) == nil)
+    check(remapper.handle(proxy: nil, type: .flagsChanged, event: delayedHoldDown) == nil)
+    check(dispatch(kVK_F20, .keyUp, at: 4.32) == nil && actions == [.escape, .escape])
+    // 3. Arriving after a second Caps press promotes via chord: swallowed because no holdTimeout is in flight for press #2.
+    actions.removeAll()
+    delivered.removeAll()
+    check(dispatch(kVK_F20, .keyDown, at: 4.4) == nil)
+    _ = dispatch(kVK_ANSI_C, .keyDown, at: 4.41)
+    check(actions == [.controlDown])
+    check(remapper.handle(proxy: nil, type: .flagsChanged, event: delayedHoldDown) == nil)
+    check(dispatch(kVK_F20, .keyUp, at: 4.42) == nil && actions == [.controlDown, .controlUp])
+    // 4. Arriving while Deep Idle: swallowed without waking from idle.
+    check(remapper.enterIdle() && remapper.isIdle)
+    check(remapper.handle(proxy: nil, type: .flagsChanged, event: delayedHoldDown) == nil && remapper.isIdle)
+    _ = dispatch(kVK_ANSI_A, .keyDown, at: 4.45)
+    check(!remapper.isIdle)
+
+    // Delayed holdTimeoutMarker .controlDown arriving after Secure Input enables is swallowed and releases Control.
+    actions.removeAll()
+    delivered.removeAll()
+    var secureHoldRefreshes = 0
+    let secureHoldRemapper = KeyRemapper(
+        mapping: mapping,
+        eventCollector: {
+            actions.append($0)
+            delivered.append($1)
+        },
+        acceptingInput: true,
+        secureInputEnabled: { secureInput },
+        physicalFlags: { physicalFlags })
+    secureHoldRemapper.onInputSuspended = { _ in secureHoldRefreshes += 1 }
+    try secureHoldRemapper.updateSession(isActive: true)
+    check(
+        secureHoldRemapper.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 4.5))
+            == nil)
+    waitOnMainRunLoop { actions == [.controlDown] }
+    let secureHoldDown = delivered[0]
+    secureInput = true
+    check(secureHoldRemapper.handle(proxy: nil, type: .flagsChanged, event: secureHoldDown) == nil)
+    check(actions == [.controlDown, .controlUp] && !secureHoldRemapper.isKeyPressed)
+    // Stale holdTimeoutMarker arriving once stopped is also swallowed.
+    check(secureHoldRemapper.handle(proxy: nil, type: .flagsChanged, event: secureHoldDown) == nil)
+    waitOnMainRunLoop { secureHoldRefreshes == 1 }
+    check(secureHoldRefreshes == 1)
+    secureInput = false
+
+    // Secure Input while holding Control releases synthetic Control, suspends cleanly, and forwards non-F20 event.
     actions.removeAll()
     delivered.removeAll()
     check(dispatch(kVK_F20, .keyDown, at: 5) == nil)
@@ -347,6 +423,67 @@ private func checkEventDispatch(in directory: URL) throws {
     check(forwardedDuringSecure != nil && actions == [.controlDown, .controlUp] && !remapper.isKeyPressed)
     waitOnMainRunLoop { refreshes == 1 }
     check(refreshes == 1)
+
+    // Secure Input enabling mid-press swallows raw kVK_F20 keyUp (held & pending) and keyDown instead of leaking F20.
+    // 1. Held Control -> Secure Input -> F20 keyUp releases Control, suspends, and swallows raw F20.
+    secureInput = false
+    actions.removeAll()
+    delivered.removeAll()
+    var secureF20HeldRefreshes = 0
+    let secureF20Held = KeyRemapper(
+        mapping: mapping,
+        eventCollector: {
+            actions.append($0)
+            delivered.append($1)
+        },
+        acceptingInput: true,
+        secureInputEnabled: { secureInput },
+        physicalFlags: { [] })
+    secureF20Held.onInputSuspended = { _ in secureF20HeldRefreshes += 1 }
+    try secureF20Held.updateSession(isActive: true)
+    check(
+        secureF20Held.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 5.2)) == nil)
+    _ = secureF20Held.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_ANSI_A, type: .keyDown, at: 5.21))
+    check(actions == [.controlDown])
+    secureInput = true
+    check(secureF20Held.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 5.22)) == nil)
+    check(actions == [.controlDown, .controlUp] && !secureF20Held.isKeyPressed)
+    checkControlEvents(delivered)
+    waitOnMainRunLoop { secureF20HeldRefreshes == 1 }
+    check(secureF20HeldRefreshes == 1)
+
+    // 2. Pending press -> Secure Input -> F20 keyUp cancels without Escape/Control, suspends, and swallows raw F20.
+    secureInput = false
+    actions.removeAll()
+    var secureF20PendingRefreshes = 0
+    let secureF20Pending = KeyRemapper(
+        mapping: mapping, eventCollector: { a, _ in actions.append(a) },
+        acceptingInput: true, secureInputEnabled: { secureInput }, physicalFlags: { [] })
+    secureF20Pending.onInputSuspended = { _ in secureF20PendingRefreshes += 1 }
+    try secureF20Pending.updateSession(isActive: true)
+    check(
+        secureF20Pending.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 5.4))
+            == nil)
+    secureInput = true
+    check(
+        secureF20Pending.handle(proxy: nil, type: .keyUp, event: keyboardEvent(kVK_F20, type: .keyUp, at: 5.41)) == nil)
+    check(actions.isEmpty && !secureF20Pending.isKeyPressed)
+    waitOnMainRunLoop { secureF20PendingRefreshes == 1 }
+    check(secureF20PendingRefreshes == 1)
+
+    // 3. Idle -> Secure Input -> F20 keyDown suspends and swallows raw F20.
+    actions.removeAll()
+    var secureF20DownRefreshes = 0
+    let secureF20Down = KeyRemapper(
+        mapping: mapping, eventCollector: { a, _ in actions.append(a) },
+        acceptingInput: true, secureInputEnabled: { secureInput }, physicalFlags: { [] })
+    secureF20Down.onInputSuspended = { _ in secureF20DownRefreshes += 1 }
+    try secureF20Down.updateSession(isActive: true)
+    check(
+        secureF20Down.handle(proxy: nil, type: .keyDown, event: keyboardEvent(kVK_F20, type: .keyDown, at: 5.6)) == nil)
+    check(actions.isEmpty && !secureF20Down.isKeyPressed)
+    waitOnMainRunLoop { secureF20DownRefreshes == 1 }
+    check(secureF20DownRefreshes == 1)
 
     // Secure Input during pending hold suspends cleanly without emitting Control.
     secureInput = false
@@ -1860,11 +1997,11 @@ private func checkMonitorStartupPreservesEarlyPress(in directory: URL) throws {
     try remapper.stop()
 }
 
-private func checkControlEvents(_ events: [CGEvent]) {
+private func checkControlEvents(_ events: [CGEvent], marker: Int64 = KeyRemapper.marker) {
     check(
         events.allSatisfy {
             $0.type == .flagsChanged
                 && $0.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_Control)
-                && $0.getIntegerValueField(.eventSourceUserData) == KeyRemapper.marker
+                && $0.getIntegerValueField(.eventSourceUserData) == marker
         })
 }
