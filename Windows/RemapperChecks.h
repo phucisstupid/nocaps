@@ -36,6 +36,11 @@ std::vector<TrayCall> trayCalls;
 bool traySucceeds = true;
 int hookInstalls = 0, hookUninstalls = 0, nextHookCalls = 0;
 bool hookInstallSucceeds = true;
+int mouseHookInstalls = 0, mouseHookUninstalls = 0;
+bool mouseHookInstallSucceeds = true;
+bool inMouseHookCallback = false;
+int syncMouseUnhooksInCallback = 0;
+std::size_t capturedInputsAtNextHook = 0;
 SHORT fakeAsyncKeyStates[256]{};
 int asyncKeyStateCalls = 0;
 SHORT& fakeAsyncCapsState = fakeAsyncKeyStates[VK_CAPITAL];
@@ -89,7 +94,33 @@ BOOL fakeTrackCommand = 0;
 bool modalUiOpenDuringTrack = false;
 void (*onTrackPopupMenu)() = nullptr;
 int unhookWinEventCalls = 0, wtsUnregisterCalls = 0, postQuitMessageCalls = 0;
+std::vector<HWINEVENTHOOK> unhookedWinEvents;
 int lastQuitCode = -1;
+HWND fakeForegroundWindow = nullptr;
+DWORD fakeOwnProcessId = 1000;
+DWORD fakeForegroundThreadId = 2;
+DWORD fakeForegroundPid = 5000;
+DWORD fakeLastError = ERROR_SUCCESS;
+int getForegroundWindowCalls = 0, openProcessCalls = 0, openProcessTokenCalls = 0,
+    ownTokenQueries = 0, foregroundTokenQueries = 0, getTokenInfoCalls = 0,
+    closeHandleCalls = 0, openHandleBalance = 0;
+bool openProcessSucceeds = true;
+DWORD openProcessFailureError = ERROR_ACCESS_DENIED;
+bool openOwnTokenSucceeds = true;
+bool openForegroundTokenSucceeds = true;
+DWORD openForegroundTokenFailureError = ERROR_ACCESS_DENIED;
+bool getOwnIntegritySucceeds = true, getOwnUiAccessSucceeds = true;
+bool getForegroundIntegritySucceeds = true, getForegroundUiAccessSucceeds = true;
+DWORD fakeOwnIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+DWORD fakeOwnUiAccess = 0;
+DWORD fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+DWORD fakeForegroundUiAccess = 0;
+UCHAR fakeOwnSidSubAuthCount = 1, fakeForegroundSidSubAuthCount = 1;
+bool fakeForegroundNullSid = false;
+bool fakeForegroundNullSubAuthPtr = false;
+bool fakeForegroundNullRidPtr = false;
+DWORD fakeIntegrityBytesOverride = 0;
+DWORD fakeUiAccessBytesOverride = 0;
 bool powerNotifySucceeds = true;
 int registerPowerCalls = 0, unregisterPowerCalls = 0;
 HANDLE lastPowerRecipient = nullptr;
@@ -113,12 +144,21 @@ HWND lastWtsUnregisterWindow = nullptr;
 HDESK fakeInputDesk() { return reinterpret_cast<HDESK>(&fakeInputDesktop); }
 HDESK fakeThreadDesk() { return reinterpret_cast<HDESK>(&fakeThreadDesktop); }
 HWINEVENTHOOK fakeDesktopHook() { return reinterpret_cast<HWINEVENTHOOK>(&behavior); }
+HWINEVENTHOOK fakeForegroundHook() { return reinterpret_cast<HWINEVENTHOOK>(&foregroundHook); }
 HPOWERNOTIFY fakePowerNotify() { return reinterpret_cast<HPOWERNOTIFY>(&powerNotifySucceeds); }
 HDEVNOTIFY fakeDeviceNotify() { return reinterpret_cast<HDEVNOTIFY>(&deviceNotifySucceeds); }
 HHOOK fakeKeyHook() { return reinterpret_cast<HHOOK>(&control); }
+HHOOK fakeMouseHook() { return reinterpret_cast<HHOOK>(&mouseHook); }
 HMENU fakeMenuHandle() { return reinterpret_cast<HMENU>(&menuItems); }
 HWND fakeWindow() { return reinterpret_cast<HWND>(&window); }
 HWND fakePopupWindow() { return reinterpret_cast<HWND>(&fakeLastActivePopup); }
+HWND fakeForegroundHwnd() { return reinterpret_cast<HWND>(&fakeForegroundPid); }
+HWND fakeSecondForegroundHwnd() { return reinterpret_cast<HWND>(&fakeForegroundThreadId); }
+HANDLE fakeProcessHandle() { return reinterpret_cast<HANDLE>(&openProcessCalls); }
+HANDLE fakeOwnTokenHandle() { return reinterpret_cast<HANDLE>(&ownTokenQueries); }
+HANDLE fakeForegroundTokenHandle() { return reinterpret_cast<HANDLE>(&foregroundTokenQueries); }
+PSID fakeOwnSid() { return reinterpret_cast<PSID>(&fakeOwnIntegrity); }
+PSID fakeForegroundSid() { return reinterpret_cast<PSID>(&fakeForegroundIntegrity); }
 WPARAM packAnchor(short x, short y) noexcept {
     return MAKEWPARAM(static_cast<WORD>(x), static_cast<WORD>(y));
 }
@@ -183,18 +223,44 @@ BOOL WINAPI mockShellNotify(DWORD msg, PNOTIFYICONDATAW d) {
     trayCalls.push_back({msg, d->uFlags, d->uVersion, d->hIcon, d->szTip});
     return traySucceeds ? TRUE : FALSE;
 }
-HHOOK WINAPI mockSetHook(int, HOOKPROC, HINSTANCE, DWORD) {
-    ++hookInstalls;
-    return hookInstallSucceeds ? fakeKeyHook() : nullptr;
+HHOOK WINAPI mockSetHook(int idHook, HOOKPROC proc, HINSTANCE, DWORD) {
+    if (idHook == WH_KEYBOARD_LL) {
+        assert(proc == keyboardHook);
+        ++hookInstalls;
+        return hookInstallSucceeds ? fakeKeyHook() : nullptr;
+    }
+    if (idHook == WH_MOUSE_LL) {
+        assert(proc == mouseHookProc);
+        ++mouseHookInstalls;
+        return mouseHookInstallSucceeds ? fakeMouseHook() : nullptr;
+    }
+    assert(false);
+    return nullptr;
 }
-BOOL WINAPI mockUnhook(HHOOK h) { assert(h == fakeKeyHook()); ++hookUninstalls; return TRUE; }
+BOOL WINAPI mockUnhook(HHOOK h) {
+    if (h == fakeKeyHook()) {
+        ++hookUninstalls;
+        return TRUE;
+    }
+    if (h == fakeMouseHook()) {
+        if (inMouseHookCallback) ++syncMouseUnhooksInCallback;
+        ++mouseHookUninstalls;
+        return TRUE;
+    }
+    assert(false);
+    return FALSE;
+}
 SHORT WINAPI mockAsyncKeyState(int vk) {
     assert(vk > 0 && vk <= 0xFF);
     ++asyncKeyStateCalls;
     return fakeAsyncKeyStates[vk];
 }
 SHORT WINAPI mockGetKeyState(int vk) { return vk == VK_CAPITAL ? fakeCapsKeyState : 0; }
-LRESULT WINAPI mockNextHook(HHOOK, int, WPARAM, LPARAM) { ++nextHookCalls; return 0; }
+LRESULT WINAPI mockNextHook(HHOOK, int, WPARAM, LPARAM) {
+    ++nextHookCalls;
+    capturedInputsAtNextHook = capturedInputs.size();
+    return 0;
+}
 int WINAPI mockMessageBox(HWND, LPCWSTR text, LPCWSTR, UINT flags) {
     ++messageBoxCalls;
     lastMessageBoxText = text ? text : L"";
@@ -323,8 +389,122 @@ HWND WINAPI mockFindWindow(LPCWSTR className, LPCWSTR windowName) {
 DWORD WINAPI mockGetWindowThreadProcessId(HWND target, LPDWORD processId) {
     ++windowThreadProcessIdCalls;
     lastPidQueryWindow = target;
+    if (fakeForegroundWindow != nullptr && target == fakeForegroundWindow) {
+        if (processId) *processId = fakeForegroundPid;
+        return fakeForegroundThreadId;
+    }
     if (processId) *processId = fakeExistingProcessId;
     return fakeExistingThreadId;
+}
+HWND WINAPI mockGetForegroundWindow() {
+    ++getForegroundWindowCalls;
+    return fakeForegroundWindow;
+}
+DWORD WINAPI mockGetCurrentProcessId() {
+    return fakeOwnProcessId;
+}
+HANDLE WINAPI mockOpenProcess(DWORD access, BOOL inherit, DWORD pid) {
+    assert(access == PROCESS_QUERY_LIMITED_INFORMATION && inherit == FALSE);
+    assert(pid == fakeForegroundPid);
+    ++openProcessCalls;
+    if (!openProcessSucceeds) {
+        fakeLastError = openProcessFailureError;
+        return nullptr;
+    }
+    fakeLastError = ERROR_SUCCESS;
+    ++openHandleBalance;
+    return fakeProcessHandle();
+}
+BOOL WINAPI mockOpenProcessToken(HANDLE process, DWORD access, PHANDLE token) {
+    assert(access == TOKEN_QUERY && token != nullptr);
+    ++openProcessTokenCalls;
+    if (process == GetCurrentProcess()) {
+        ++ownTokenQueries;
+        if (!openOwnTokenSucceeds) {
+            fakeLastError = ERROR_ACCESS_DENIED;
+            return FALSE;
+        }
+        *token = fakeOwnTokenHandle();
+        ++openHandleBalance;
+        return TRUE;
+    }
+    assert(process == fakeProcessHandle());
+    ++foregroundTokenQueries;
+    if (!openForegroundTokenSucceeds) {
+        fakeLastError = openForegroundTokenFailureError;
+        return FALSE;
+    }
+    *token = fakeForegroundTokenHandle();
+    ++openHandleBalance;
+    return TRUE;
+}
+BOOL WINAPI mockGetTokenInformation(HANDLE token, TOKEN_INFORMATION_CLASS infoClass,
+                                    LPVOID info, DWORD length, PDWORD returnLength) {
+    assert(returnLength != nullptr);
+    ++getTokenInfoCalls;
+    const bool isOwn = token == fakeOwnTokenHandle();
+    assert(isOwn || token == fakeForegroundTokenHandle());
+    if (infoClass == TokenIntegrityLevel) {
+        if (isOwn ? !getOwnIntegritySucceeds : !getForegroundIntegritySucceeds) {
+            fakeLastError = ERROR_INSUFFICIENT_BUFFER;
+            return FALSE;
+        }
+        const DWORD needed = fakeIntegrityBytesOverride
+            ? fakeIntegrityBytesOverride
+            : static_cast<DWORD>(sizeof(TOKEN_MANDATORY_LABEL));
+        *returnLength = needed;
+        if (length < sizeof(TOKEN_MANDATORY_LABEL)) {
+            fakeLastError = ERROR_INSUFFICIENT_BUFFER;
+            return FALSE;
+        }
+        TOKEN_MANDATORY_LABEL label{};
+        label.Label.Sid = isOwn ? fakeOwnSid() : (fakeForegroundNullSid ? nullptr : fakeForegroundSid());
+        std::memcpy(info, &label, sizeof(label));
+        return TRUE;
+    }
+    if (infoClass == TokenUIAccess) {
+        if (isOwn ? !getOwnUiAccessSucceeds : !getForegroundUiAccessSucceeds) {
+            fakeLastError = ERROR_ACCESS_DENIED;
+            return FALSE;
+        }
+        const DWORD needed = fakeUiAccessBytesOverride
+            ? fakeUiAccessBytesOverride
+            : static_cast<DWORD>(sizeof(DWORD));
+        *returnLength = needed;
+        if (length < sizeof(DWORD)) {
+            fakeLastError = ERROR_INSUFFICIENT_BUFFER;
+            return FALSE;
+        }
+        const DWORD value = isOwn ? fakeOwnUiAccess : fakeForegroundUiAccess;
+        std::memcpy(info, &value, sizeof(value));
+        return TRUE;
+    }
+    assert(false);
+    return FALSE;
+}
+PUCHAR WINAPI mockGetSidSubAuthorityCount(PSID sid) {
+    if (sid == fakeOwnSid()) return &fakeOwnSidSubAuthCount;
+    assert(sid == fakeForegroundSid());
+    return fakeForegroundNullSubAuthPtr ? nullptr : &fakeForegroundSidSubAuthCount;
+}
+PDWORD WINAPI mockGetSidSubAuthority(PSID sid, DWORD index) {
+    if (sid == fakeOwnSid()) {
+        assert(index == static_cast<DWORD>(fakeOwnSidSubAuthCount - 1));
+        return &fakeOwnIntegrity;
+    }
+    assert(sid == fakeForegroundSid());
+    assert(index == static_cast<DWORD>(fakeForegroundSidSubAuthCount - 1));
+    return fakeForegroundNullRidPtr ? nullptr : &fakeForegroundIntegrity;
+}
+BOOL WINAPI mockCloseHandle(HANDLE handle) {
+    assert(handle == fakeProcessHandle() || handle == fakeOwnTokenHandle() || handle == fakeForegroundTokenHandle());
+    ++closeHandleCalls;
+    assert(openHandleBalance > 0);
+    --openHandleBalance;
+    return TRUE;
+}
+DWORD WINAPI mockGetLastError() {
+    return fakeLastError;
 }
 BOOL WINAPI mockAllowSetForegroundWindow(DWORD processId) {
     ++allowForegroundCalls;
@@ -338,8 +518,9 @@ UINT mockWindowDpi(HWND handle) noexcept {
     return handle ? fakeWindowDpi : 0;
 }
 BOOL WINAPI mockUnhookWinEvent(HWINEVENTHOOK handle) {
-    assert(handle == fakeDesktopHook());
+    assert(handle == fakeDesktopHook() || handle == fakeForegroundHook());
     ++unhookWinEventCalls;
+    unhookedWinEvents.push_back(handle);
     return TRUE;
 }
 HPOWERNOTIFY WINAPI mockRegisterSuspendResumeNotification(HANDLE recipient, DWORD flags) {
@@ -408,6 +589,7 @@ void resetCheck() {
     acceptingInput = enabled = sessionActive = sessionNotificationRegistered = true;
     sleeping = endingSession = modalUiOpen = capsDown = escapeReleasePending = safetyTimerRunning = false;
     safetyTimerInterval = 0;
+    pendingGeneration = 0;
     lastError = nullptr;
     releaseErrorPending = false;
     trayRegistered = true;
@@ -415,14 +597,19 @@ void resetCheck() {
     lastTrayIcon = nullptr;
     window = nullptr;
     desktopHook = fakeDesktopHook();
+    foregroundHook = fakeForegroundHook();
     powerNotify = fakePowerNotify();
     deviceNotify = fakeDeviceNotify();
     hook = nullptr;
+    mouseHook = nullptr;
     activeIcon = nullptr;
     pausedIcon = nullptr;
     iconDpi = 0;
     taskbarCreated = 0;
     threadDesktopNameBytes = 0;
+    ownTokenInfoCached = false;
+    ownIntegrityLevel = 0;
+    ownUiAccess = false;
     capturedInputs.clear();
     acceptedCount = std::numeric_limits<UINT>::max();
     allowHoldTimer = allowSafetyTimer = true;
@@ -443,6 +630,11 @@ void resetCheck() {
     trayCalls.clear();
     hookInstalls = hookUninstalls = nextHookCalls = 0;
     hookInstallSucceeds = true;
+    mouseHookInstalls = mouseHookUninstalls = 0;
+    mouseHookInstallSucceeds = true;
+    inMouseHookCallback = false;
+    syncMouseUnhooksInCallback = 0;
+    capturedInputsAtNextHook = 0;
     std::memset(fakeAsyncKeyStates, 0, sizeof(fakeAsyncKeyStates));
     asyncKeyStateCalls = 0;
     fakeCapsKeyState = 0;
@@ -493,7 +685,32 @@ void resetCheck() {
     modalUiOpenDuringTrack = false;
     onTrackPopupMenu = nullptr;
     unhookWinEventCalls = wtsUnregisterCalls = postQuitMessageCalls = 0;
+    unhookedWinEvents.clear();
     lastQuitCode = -1;
+    fakeForegroundWindow = nullptr;
+    fakeOwnProcessId = 1000;
+    fakeForegroundThreadId = 2;
+    fakeForegroundPid = 5000;
+    fakeLastError = ERROR_SUCCESS;
+    getForegroundWindowCalls = openProcessCalls = openProcessTokenCalls = 0;
+    ownTokenQueries = foregroundTokenQueries = getTokenInfoCalls = closeHandleCalls = openHandleBalance = 0;
+    openProcessSucceeds = true;
+    openProcessFailureError = ERROR_ACCESS_DENIED;
+    openOwnTokenSucceeds = true;
+    openForegroundTokenSucceeds = true;
+    openForegroundTokenFailureError = ERROR_ACCESS_DENIED;
+    getOwnIntegritySucceeds = getOwnUiAccessSucceeds = true;
+    getForegroundIntegritySucceeds = getForegroundUiAccessSucceeds = true;
+    fakeOwnIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    fakeOwnUiAccess = 0;
+    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    fakeForegroundUiAccess = 0;
+    fakeOwnSidSubAuthCount = fakeForegroundSidSubAuthCount = 1;
+    fakeForegroundNullSid = false;
+    fakeForegroundNullSubAuthPtr = false;
+    fakeForegroundNullRidPtr = false;
+    fakeIntegrityBytesOverride = 0;
+    fakeUiAccessBytesOverride = 0;
     powerNotifySucceeds = true;
     registerPowerCalls = unregisterPowerCalls = 0;
     lastPowerRecipient = nullptr;
@@ -524,6 +741,23 @@ KBDLLHOOKSTRUCT makeKey(DWORD vk, DWORD scan = 0, DWORD flags = 0, ULONG_PTR ext
     KBDLLHOOKSTRUCT k{};
     k.vkCode = vk; k.scanCode = scan; k.flags = flags; k.dwExtraInfo = extra;
     return k;
+}
+
+MSLLHOOKSTRUCT makeMouse(DWORD flags = 0, DWORD mouseData = 0, ULONG_PTR extra = 0) {
+    MSLLHOOKSTRUCT m{};
+    m.mouseData = mouseData;
+    m.flags = flags;
+    m.dwExtraInfo = extra;
+    return m;
+}
+
+LRESULT callMouseHook(int code, WPARAM msg, LPARAM data) {
+    const int before = syncMouseUnhooksInCallback;
+    inMouseHookCallback = true;
+    const LRESULT result = mouseHookProc(code, msg, data);
+    inMouseHookCallback = false;
+    assert(syncMouseUnhooksInCallback == before);
+    return result;
 }
 
 DEV_BROADCAST_DEVICEINTERFACE_W makeDeviceInterface(
@@ -581,8 +815,17 @@ int main() {
     getLastActivePopup = mockGetLastActivePopup;
     getCursorPos = mockGetCursorPos;
     findWindow = mockFindWindow;
+    getForegroundWindow = mockGetForegroundWindow;
+    getCurrentProcessId = mockGetCurrentProcessId;
     getWindowThreadProcessId = mockGetWindowThreadProcessId;
     allowSetForegroundWindow = mockAllowSetForegroundWindow;
+    openProcess = mockOpenProcess;
+    openProcessToken = mockOpenProcessToken;
+    getTokenInformation = mockGetTokenInformation;
+    getSidSubAuthorityCount = mockGetSidSubAuthorityCount;
+    getSidSubAuthority = mockGetSidSubAuthority;
+    closeHandle = mockCloseHandle;
+    getLastError = mockGetLastError;
     windowDpi = mockWindowDpi;
     unhookWinEvent = mockUnhookWinEvent;
     registerSuspendResumeNotification = mockRegisterSuspendResumeNotification;
@@ -1968,7 +2211,7 @@ int main() {
     fakeTrackCommand = 0;
     assert(windowProcedure(fakeWindow(), trayMessage, packAnchor(20, 30), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
     assert(menuItems.size() == 7 && menuItems[0].text == std::wstring(appTitle) + L" - Needs attention"
-           && menuItems[4].id == errorCommand && menuItems[4].text == L"Show Error...");
+           && menuItems[4].id == errorCommand && menuItems[4].text == L"&Show Error...");
 
     // Partial SendInput failure on chord promotion preserves its SendInput error even after showMenu() releases Control.
     resetCheck();
@@ -2311,9 +2554,11 @@ int main() {
     assert(menuItems.size() == 6);
     assert(menuItems[0].flags == static_cast<UINT>(MF_STRING | MF_DISABLED | MF_GRAYED)
            && menuItems[0].text == std::wstring(appTitle) + L" - Active");
-    assert(menuItems[2].id == toggleCommand && (menuItems[2].flags & static_cast<UINT>(MF_CHECKED)) != 0);
-    assert(menuItems[3].id == loginCommand && (menuItems[3].flags & static_cast<UINT>(MF_CHECKED)) != 0);
-    assert(menuItems[5].id == quitCommand && menuItems[5].text == L"Quit NoCaps");
+    assert(menuItems[2].id == toggleCommand && (menuItems[2].flags & static_cast<UINT>(MF_CHECKED)) != 0
+           && menuItems[2].text == L"&Enable NoCaps");
+    assert(menuItems[3].id == loginCommand && (menuItems[3].flags & static_cast<UINT>(MF_CHECKED)) != 0
+           && menuItems[3].text == L"&Launch at Login");
+    assert(menuItems[5].id == quitCommand && menuItems[5].text == L"&Quit NoCaps");
     assert(postedMessages.size() == 2 && postedMessages[0] == WM_NULL && postedWParams[0] == 0
            && postedMessages[1] == WM_COMMAND && postedWParams[1] == toggleCommand);
     assert(workingSetTrims == 0);
@@ -2456,8 +2701,11 @@ int main() {
     assert(menuItems.size() == 7);
     assert(menuItems[0].flags == static_cast<UINT>(MF_STRING | MF_DISABLED | MF_GRAYED)
            && menuItems[0].text == std::wstring(appTitle) + L" - Needs attention");
-    assert(menuItems[2].id == toggleCommand && (menuItems[2].flags & static_cast<UINT>(MF_CHECKED)) == 0);
-    assert(menuItems[4].id == errorCommand && menuItems[4].text == L"Show Error...");
+    assert(menuItems[2].id == toggleCommand && (menuItems[2].flags & static_cast<UINT>(MF_CHECKED)) == 0
+           && menuItems[2].text == L"&Enable NoCaps");
+    assert(menuItems[3].id == loginCommand && menuItems[3].text == L"&Launch at Login");
+    assert(menuItems[4].id == errorCommand && menuItems[4].text == L"&Show Error...");
+    assert(menuItems[6].id == quitCommand && menuItems[6].text == L"&Quit NoCaps");
     assert(workingSetTrims == 1);
 
     // Opening the menu while waiting for desktop recovers cleanly to Active when desktop is available and Caps Lock is off.
@@ -2495,7 +2743,7 @@ int main() {
            && trayCalls[0].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
            && trayCalls[0].tip == capsLockOnError);
     assert(menuItems.size() == 7 && menuItems[0].text == std::wstring(appTitle) + L" - Needs attention");
-    assert(menuItems[4].id == errorCommand && menuItems[4].text == L"Show Error...");
+    assert(menuItems[4].id == errorCommand && menuItems[4].text == L"&Show Error...");
     assert(workingSetTrims == 0);
 
     // Opening the menu while physically holding Caps Lock must not disrupt the active press or uninstall the hook.
@@ -2567,8 +2815,9 @@ int main() {
     assert(menuItems.size() == 7);
     assert(menuItems[0].flags == static_cast<UINT>(MF_STRING | MF_DISABLED | MF_GRAYED)
            && menuItems[0].text == std::wstring(appTitle) + L" - Needs attention");
-    assert(menuItems[2].id == toggleCommand && (menuItems[2].flags & static_cast<UINT>(MF_CHECKED)) == 0);
-    assert(menuItems[4].id == errorCommand && menuItems[4].text == L"Show Error...");
+    assert(menuItems[2].id == toggleCommand && (menuItems[2].flags & static_cast<UINT>(MF_CHECKED)) == 0
+           && menuItems[2].text == L"&Enable NoCaps");
+    assert(menuItems[4].id == errorCommand && menuItems[4].text == L"&Show Error...");
     assert(postedMessages.size() == 2 && postedMessages[1] == WM_COMMAND && postedWParams[1] == errorCommand);
 
     fakeCursorPos = {111, 222};
@@ -2730,7 +2979,9 @@ int main() {
     assert(control.syntheticLeftDown && safetyTimerRunning);
     assert(windowProcedure(fakeWindow(), WM_DESTROY, 0, 0) == 0);
     assert(hook == nullptr && hookUninstalls == 1 && !control.syntheticLeftDown);
-    assert(desktopHook == nullptr && unhookWinEventCalls == 1);
+    assert(desktopHook == nullptr && foregroundHook == nullptr && unhookWinEventCalls == 2);
+    assert(unhookedWinEvents.size() == 2 && unhookedWinEvents[0] == fakeDesktopHook()
+           && unhookedWinEvents[1] == fakeForegroundHook());
     assert(powerNotify == nullptr && unregisterPowerCalls == 1);
     assert(deviceNotify == nullptr && unregisterDeviceCalls == 1);
     assert(!safetyTimerRunning && safetyTimerKills == 1);
@@ -2742,8 +2993,9 @@ int main() {
            && destroyedIcons[0] == initialActive && destroyedIcons[1] == initialPaused);
     assert(postQuitMessageCalls == 1 && lastQuitCode == 0);
 
-    // WM_DESTROY with pausedIcon fallback (nullptr) and unregistered power/device/session notifications skips those cleanups cleanly.
+    // WM_DESTROY with pausedIcon fallback (nullptr) and unregistered power/device/session/foreground notifications skips those cleanups cleanly.
     resetCheck();
+    foregroundHook = nullptr;
     powerNotify = nullptr;
     deviceNotify = nullptr;
     sessionNotificationRegistered = false;
@@ -2751,6 +3003,8 @@ int main() {
     pausedIcon = nullptr;
     iconDpi = 96;
     assert(windowProcedure(fakeWindow(), WM_DESTROY, 0, 0) == 0);
+    assert(desktopHook == nullptr && foregroundHook == nullptr && unhookWinEventCalls == 1
+           && unhookedWinEvents.size() == 1 && unhookedWinEvents[0] == fakeDesktopHook());
     assert(powerNotify == nullptr && unregisterPowerCalls == 0);
     assert(deviceNotify == nullptr && unregisterDeviceCalls == 0);
     assert(!sessionNotificationRegistered && wtsUnregisterCalls == 0 && lastWtsUnregisterWindow == nullptr);
@@ -3057,6 +3311,506 @@ int main() {
     };
     assert(windowProcedure(fakeWindow(), WM_CLOSE, 0, 0) == 0);
     assert(!modalUiOpen && messageBoxCalls == 1 && destroyWindowCalls == 0 && workingSetTrims == 1);
+
+    // 12. Elevated foreground detection (UIPI), foregroundChanged hook, and stuck-Control prevention.
+    // 12a. foregroundWindowIsElevated() edge cases + own-token caching + zero handle leaks.
+    resetCheck();
+    fakeForegroundWindow = nullptr;
+    assert(!foregroundWindowIsElevated());
+    assert(getForegroundWindowCalls == 1 && windowThreadProcessIdCalls == 0 && openProcessCalls == 0
+           && openHandleBalance == 0);
+
+    // Zero PID or GetWindowThreadProcessId failure -> false without OpenProcess.
+    fakeForegroundWindow = fakeForegroundHwnd();
+    fakeForegroundThreadId = 0;
+    fakeForegroundPid = 5000;
+    assert(!foregroundWindowIsElevated() && openProcessCalls == 0 && openHandleBalance == 0);
+    fakeForegroundThreadId = 2;
+    fakeForegroundPid = 0;
+    assert(!foregroundWindowIsElevated() && openProcessCalls == 0 && openHandleBalance == 0);
+
+    // Same PID (NoCaps's own window) -> false without OpenProcess.
+    fakeForegroundPid = fakeOwnProcessId;
+    assert(!foregroundWindowIsElevated() && openProcessCalls == 0 && openHandleBalance == 0);
+
+    // OpenProcess failure: ERROR_ACCESS_DENIED (PPL/higher privilege) -> true; exited PID -> false.
+    fakeForegroundPid = 5000;
+    openProcessSucceeds = false;
+    openProcessFailureError = ERROR_ACCESS_DENIED;
+    assert(foregroundWindowIsElevated() && openProcessCalls == 1 && openProcessTokenCalls == 0
+           && openHandleBalance == 0);
+    openProcessFailureError = ERROR_INVALID_PARAMETER;
+    assert(!foregroundWindowIsElevated() && openProcessCalls == 2 && openProcessTokenCalls == 0
+           && openHandleBalance == 0);
+
+    // OpenProcessToken failure: ERROR_ACCESS_DENIED -> true; other error -> false; process handle always closed.
+    openProcessSucceeds = true;
+    openForegroundTokenSucceeds = false;
+    openForegroundTokenFailureError = ERROR_ACCESS_DENIED;
+    assert(foregroundWindowIsElevated() && openHandleBalance == 0);
+    openForegroundTokenFailureError = ERROR_INVALID_HANDLE;
+    assert(!foregroundWindowIsElevated() && openHandleBalance == 0);
+
+    // Normal Medium IL foreground vs Medium IL own process -> false; own token lazily queried once and cached.
+    openForegroundTokenSucceeds = true;
+    fakeOwnIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    fakeOwnUiAccess = 0;
+    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    fakeForegroundUiAccess = 0;
+    ownTokenQueries = 0;
+    foregroundTokenQueries = 0;
+    getTokenInfoCalls = 0;
+    closeHandleCalls = 0;
+    assert(!foregroundWindowIsElevated() && ownTokenInfoCached && ownTokenQueries == 1
+           && foregroundTokenQueries == 1 && getTokenInfoCalls == 4 && closeHandleCalls == 3
+           && openHandleBalance == 0);
+    assert(!foregroundWindowIsElevated() && ownTokenQueries == 1 && foregroundTokenQueries == 2
+           && getTokenInfoCalls == 6 && closeHandleCalls == 5 && openHandleBalance == 0);
+
+    // Lower IL (Low/AppContainer) -> false; Higher IL (High/Taskmgr, System) -> true; own token stays cached.
+    fakeForegroundIntegrity = SECURITY_MANDATORY_LOW_RID;
+    assert(!foregroundWindowIsElevated() && ownTokenQueries == 1 && openHandleBalance == 0);
+    fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+    assert(foregroundWindowIsElevated() && ownTokenQueries == 1 && openHandleBalance == 0);
+    fakeForegroundIntegrity = SECURITY_MANDATORY_SYSTEM_RID;
+    assert(foregroundWindowIsElevated() && ownTokenQueries == 1 && openHandleBalance == 0);
+
+    // Multi-subauthority SID uses the final subauthority RID.
+    fakeForegroundSidSubAuthCount = 3;
+    fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+    assert(foregroundWindowIsElevated() && openHandleBalance == 0);
+    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    assert(!foregroundWindowIsElevated() && openHandleBalance == 0);
+    fakeForegroundSidSubAuthCount = 1;
+
+    // Equal IL + UIAccess: elevated when ownUiAccess == false, not elevated when ownUiAccess == true.
+    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    fakeForegroundUiAccess = 1;
+    assert(foregroundWindowIsElevated() && ownTokenQueries == 1 && openHandleBalance == 0);
+    // Lower IL + UIAccess is NOT higher privilege than Medium IL.
+    fakeForegroundIntegrity = SECURITY_MANDATORY_LOW_RID;
+    assert(!foregroundWindowIsElevated() && openHandleBalance == 0);
+    // Re-cache own token with UIAccess enabled: equal IL + UIAccess is no longer elevated.
+    ownTokenInfoCached = false;
+    fakeOwnUiAccess = 1;
+    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    fakeForegroundUiAccess = 1;
+    assert(!foregroundWindowIsElevated() && ownTokenInfoCached && ownUiAccess && ownTokenQueries == 2
+           && openHandleBalance == 0);
+
+    // Token query / malformed SID error paths fail safely with zero handle leaks.
+    resetCheck();
+    fakeForegroundWindow = fakeForegroundHwnd();
+    fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+    openOwnTokenSucceeds = false;
+    assert(!foregroundWindowIsElevated() && !ownTokenInfoCached && openHandleBalance == 0);
+    openOwnTokenSucceeds = true;
+    getOwnIntegritySucceeds = false;
+    assert(!foregroundWindowIsElevated() && !ownTokenInfoCached && openHandleBalance == 0);
+    getOwnIntegritySucceeds = true;
+    getOwnUiAccessSucceeds = false;
+    assert(!foregroundWindowIsElevated() && !ownTokenInfoCached && openHandleBalance == 0);
+    getOwnUiAccessSucceeds = true;
+    assert(foregroundWindowIsElevated() && ownTokenInfoCached && openHandleBalance == 0);
+    getForegroundIntegritySucceeds = false;
+    assert(!foregroundWindowIsElevated() && openHandleBalance == 0);
+    getForegroundIntegritySucceeds = true;
+    getForegroundUiAccessSucceeds = false;
+    assert(!foregroundWindowIsElevated() && openHandleBalance == 0);
+    getForegroundUiAccessSucceeds = true;
+    fakeForegroundNullSid = true;
+    assert(!foregroundWindowIsElevated() && openHandleBalance == 0);
+    fakeForegroundNullSid = false;
+    fakeForegroundSidSubAuthCount = 0;
+    assert(!foregroundWindowIsElevated() && openHandleBalance == 0);
+    fakeForegroundSidSubAuthCount = 1;
+    fakeForegroundNullSubAuthPtr = true;
+    assert(!foregroundWindowIsElevated() && openHandleBalance == 0);
+    fakeForegroundNullSubAuthPtr = false;
+    fakeForegroundNullRidPtr = true;
+    assert(!foregroundWindowIsElevated() && openHandleBalance == 0);
+    fakeForegroundNullRidPtr = false;
+    fakeIntegrityBytesOverride = static_cast<DWORD>(sizeof(TOKEN_MANDATORY_LABEL) - 1);
+    assert(!foregroundWindowIsElevated() && openHandleBalance == 0);
+    fakeIntegrityBytesOverride = 0;
+    fakeUiAccessBytesOverride = static_cast<DWORD>(sizeof(DWORD) - 1);
+    assert(!foregroundWindowIsElevated() && openHandleBalance == 0);
+    fakeUiAccessBytesOverride = 0;
+
+    // 12b. foregroundChanged idle fast path (ZERO PostMessageW & ZERO GetForegroundWindow when idle) and normal-window switching.
+    resetCheck();
+    fakeForegroundWindow = fakeForegroundHwnd();
+    fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+    foregroundChanged(nullptr, EVENT_SYSTEM_FOREGROUND, fakeForegroundHwnd(), 0, 0, 0, 0);
+    assert(postedMessages.empty() && getForegroundWindowCalls == 0);
+
+    // Switching between normal (non-elevated) windows while holding Control must NOT cancel or post refreshMessage.
+    resetCheck();
+    fakeForegroundWindow = fakeForegroundHwnd();
+    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    assert(interceptKey(caps, true) && windowProcedure(nullptr, WM_TIMER, holdTimer, 0) == 0);
+    assert(behavior.isHoldingControl() && control.syntheticLeftDown);
+    postedMessages.clear();
+    fakeForegroundWindow = fakeSecondForegroundHwnd();
+    foregroundChanged(nullptr, EVENT_SYSTEM_FOREGROUND, fakeSecondForegroundHwnd(), 0, 0, 0, 0);
+    assert(postedMessages.empty() && behavior.isHoldingControl() && control.syntheticLeftDown);
+
+    // Fast path untouched: normal keys, idle Left Control, and 30 Hz Caps autorepeat never query GetForegroundWindow.
+    resetCheck();
+    fakeForegroundWindow = fakeForegroundHwnd();
+    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&keyA)) == 0);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&leftCtrl)) == 0);
+    assert(keyboardHook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&leftCtrl)) == 0);
+    assert(getForegroundWindowCalls == 0);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+    const int fgCallsAfterCapsDown = getForegroundWindowCalls;
+    assert(fgCallsAfterCapsDown == 1);
+    for (int i = 0; i < 5; ++i) {
+        assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+    }
+    assert(getForegroundWindowCalls == fgCallsAfterCapsDown);
+
+    // 12c. CapsLock + Shift + Esc -> Task Manager elevated foreground -> lost VK_CAPITAL up ->
+    // foregroundChanged + refresh recovers automatically when normal focus returns, without ever disabling NoCaps.
+    resetCheck();
+    window = fakeWindow();
+    hook = fakeKeyHook();
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialActive;
+    fakeForegroundWindow = fakeForegroundHwnd();
+    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&caps)) == 1);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&leftShift)) == 1);
+    assert(behavior.isHoldingControl() && capsDown && control.syntheticLeftDown && safetyTimerRunning);
+    auto escKey = makeKey(VK_ESCAPE, 0x01);
+    assert(keyboardHook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&escKey)) == 0);
+    // Task Manager launches elevated on Default desktop; UIPI blocks SendInput and swallows VK_CAPITAL up.
+    fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+    acceptedCount = 0;
+    postedMessages.clear();
+    capturedInputs.clear();
+    foregroundChanged(nullptr, EVENT_SYSTEM_FOREGROUND, fakeForegroundHwnd(), 0, 0, 0, 0);
+    assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
+    assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
+    assert(!behavior.isPressed() && !capsDown && !acceptingInput && hook == nullptr && hookUninstalls == 1);
+    assert(control.syntheticLeftDown && enabled && lastError == nullptr);
+    assert(safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
+    assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, true);
+    // Switching to another elevated window does not spam refreshMessage; safetyTimer ticks skip futile SendInput & hook install.
+    postedMessages.clear();
+    fakeForegroundWindow = fakeSecondForegroundHwnd();
+    foregroundChanged(nullptr, EVENT_SYSTEM_FOREGROUND, fakeSecondForegroundHwnd(), 0, 0, 0, 0);
+    assert(postedMessages.empty());
+    assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+    assert(capturedInputs.size() == 1 && hook == nullptr && hookInstalls == 0);
+    assert(control.syntheticLeftDown && enabled && lastError == nullptr && safetyTimerRunning);
+    // Returning focus to a normal window: foregroundChanged triggers immediate release of VK_LCONTROL and hook resume.
+    fakeForegroundWindow = fakeForegroundHwnd();
+    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    acceptedCount = std::numeric_limits<UINT>::max();
+    foregroundChanged(nullptr, EVENT_SYSTEM_FOREGROUND, fakeForegroundHwnd(), 0, 0, 0, 0);
+    assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
+    assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
+    assert(!control.syntheticLeftDown && !behavior.isPressed() && !capsDown);
+    assert(enabled && lastError == nullptr && acceptingInput && hook == fakeKeyHook() && hookInstalls == 1);
+    assert(!safetyTimerRunning && capturedInputs.size() == 2 && capturedInputs[1].size() == 1);
+    expectKey(capturedInputs[1][0], VK_LCONTROL, true);
+    assert(openHandleBalance == 0);
+
+    // 12d. Defense-in-depth: safetyTimer alone catches elevated foreground while holding Control (even if foregroundHook missed event).
+    resetCheck();
+    window = fakeWindow();
+    hook = fakeKeyHook();
+    fakeForegroundWindow = fakeForegroundHwnd();
+    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), WM_TIMER, holdTimer, 0) == 0);
+    assert(behavior.isHoldingControl() && capsDown && control.syntheticLeftDown && safetyTimerRunning);
+    capturedInputs.clear();
+    fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+    acceptedCount = 0;
+    assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+    assert(!behavior.isPressed() && !capsDown && !acceptingInput && hook == nullptr && hookUninstalls == 1);
+    assert(control.syntheticLeftDown && enabled && lastError == nullptr);
+    assert(safetyTimerRunning && safetyTimerInterval == fastSafetyInterval && capturedInputs.size() == 1);
+    // Repeated safetyTimer tick while still elevated does not reinstall hook, call fail(), or spam SendInput.
+    assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+    assert(hook == nullptr && hookInstalls == 0 && capturedInputs.size() == 1 && enabled && lastError == nullptr);
+    // Focus returns to normal window -> next safetyTimer releases VK_LCONTROL and resumes automatically.
+    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    acceptedCount = std::numeric_limits<UINT>::max();
+    assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+    assert(!control.syntheticLeftDown && enabled && lastError == nullptr && acceptingInput && hook == fakeKeyHook());
+    assert(!safetyTimerRunning && capturedInputs.size() == 2 && capturedInputs[1].size() == 1);
+    expectKey(capturedInputs[1][0], VK_LCONTROL, true);
+
+    // 12e. escapeReleasePending while elevated skips hook reinstall and futile SendInput until normal focus returns.
+    resetCheck();
+    window = fakeWindow();
+    acceptingInput = false;
+    escapeReleasePending = true;
+    fakeForegroundWindow = fakeForegroundHwnd();
+    fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+    acceptedCount = 0;
+    assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+    assert(escapeReleasePending && !acceptingInput && hook == nullptr && hookInstalls == 0);
+    assert(capturedInputs.empty() && enabled && lastError == nullptr && safetyTimerRunning);
+    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    acceptedCount = std::numeric_limits<UINT>::max();
+    postedMessages.clear();
+    foregroundChanged(nullptr, EVENT_SYSTEM_FOREGROUND, fakeForegroundHwnd(), 0, 0, 0, 0);
+    assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
+    assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
+    assert(!escapeReleasePending && enabled && lastError == nullptr && acceptingInput && hook == fakeKeyHook());
+    assert(!safetyTimerRunning && capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
+    expectKey(capturedInputs[0][0], VK_ESCAPE, true);
+
+    // 12f. Elevated focus during 180 ms pending window (WM_TIMER(holdTimer) and interceptTrackedKey) cancels safely without fail().
+    resetCheck();
+    window = fakeWindow();
+    hook = fakeKeyHook();
+    fakeForegroundWindow = fakeForegroundHwnd();
+    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    assert(interceptKey(caps, true) && behavior.isPending() && capsDown && holdTimerRunning);
+    assert(windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0 && mouseHook == fakeMouseHook());
+    fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+    acceptedCount = 0;
+    postedMessages.clear();
+    assert(windowProcedure(fakeWindow(), WM_TIMER, holdTimer, 0) == 0);
+    assert(!acceptingInput && !behavior.isPressed() && !capsDown && !holdTimerRunning && mouseHook == nullptr);
+    assert(mouseHookUninstalls == 1 && capturedInputs.empty() && enabled && lastError == nullptr);
+    assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
+
+    // interceptTrackedKey seeing elevated foreground on Caps down or chord key down cancels cleanly without fail().
+    resetCheck();
+    window = fakeWindow();
+    fakeForegroundWindow = fakeForegroundHwnd();
+    fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+    postedMessages.clear();
+    assert(!interceptKey(caps, true));
+    assert(!acceptingInput && !behavior.isPressed() && !capsDown && capturedInputs.empty());
+    assert(enabled && lastError == nullptr && postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
+
+    resetCheck();
+    window = fakeWindow();
+    fakeForegroundWindow = fakeForegroundHwnd();
+    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+    assert(interceptKey(caps, true) && behavior.isPending() && capsDown);
+    assert(windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0 && mouseHook == fakeMouseHook());
+    fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+    postedMessages.clear();
+    assert(!interceptKey(keyA, true));
+    assert(!acceptingInput && !behavior.isPressed() && !capsDown && !holdTimerRunning && mouseHook == nullptr);
+    assert(mouseHookUninstalls == 1 && capturedInputs.empty() && enabled && lastError == nullptr);
+    assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
+
+    // 13. Sub-180 ms mouse-chord promotion via deferred, short-lived WH_MOUSE_LL hook.
+    // 13a. Fast Escape tap before armMouseHookMessage runs installs ZERO mouse hooks.
+    resetCheck();
+    window = fakeWindow();
+    assert(interceptKey(caps, true) && behavior.isPending() && pendingGeneration == 1 && mouseHookInstalls == 0);
+    assert(postedMessages.size() == 1 && postedMessages[0] == armMouseHookMessage && postedWParams[0] == 1);
+    fakeTicks = 1050;
+    assert(interceptKey(caps, false) && !behavior.isPressed() && mouseHook == nullptr && mouseHookInstalls == 0);
+    assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 2);
+    expectKey(capturedInputs[0][0], VK_ESCAPE, false);
+    expectKey(capturedInputs[0][1], VK_ESCAPE, true);
+    assert(windowProcedure(fakeWindow(), armMouseHookMessage, 1, 0) == 0);
+    assert(mouseHook == nullptr && mouseHookInstalls == 0 && mouseHookUninstalls == 0);
+
+    // 13b. Stale armMouseHookMessage generation, !acceptingInput, idempotent arm, and WH_MOUSE_LL failure fallback.
+    resetCheck();
+    window = fakeWindow();
+    assert(interceptKey(caps, true) && pendingGeneration == 1);
+    fakeTicks = 1040;
+    assert(interceptKey(caps, false) && !behavior.isPressed());
+    fakeTicks = 1080;
+    assert(interceptKey(caps, true) && behavior.isPending() && pendingGeneration == 2);
+    assert(windowProcedure(fakeWindow(), armMouseHookMessage, 1, 0) == 0);
+    assert(mouseHook == nullptr && mouseHookInstalls == 0);
+    assert(windowProcedure(fakeWindow(), armMouseHookMessage, 2, 0) == 0);
+    assert(mouseHook == fakeMouseHook() && mouseHookInstalls == 1);
+    // Duplicate armMouseHookMessage for same generation is a no-op while already armed.
+    assert(windowProcedure(fakeWindow(), armMouseHookMessage, 2, 0) == 0);
+    assert(mouseHook == fakeMouseHook() && mouseHookInstalls == 1);
+    // Stale disarmMouseHookMessage while a press is still pending & acceptingInput must NOT unhook the active mouseHook.
+    assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
+    assert(mouseHook == fakeMouseHook() && mouseHookUninstalls == 0);
+    // Releasing Caps Lock synchronously disarms mouseHook.
+    fakeTicks = 1120;
+    assert(interceptKey(caps, false) && mouseHook == nullptr && mouseHookUninstalls == 1);
+
+    resetCheck();
+    window = fakeWindow();
+    assert(interceptKey(caps, true) && pendingGeneration == 1);
+    acceptingInput = false;
+    assert(windowProcedure(fakeWindow(), armMouseHookMessage, 1, 0) == 0);
+    assert(mouseHook == nullptr && mouseHookInstalls == 0);
+
+    resetCheck();
+    window = fakeWindow();
+    mouseHookInstallSucceeds = false;
+    assert(interceptKey(caps, true) && pendingGeneration == 1);
+    assert(windowProcedure(fakeWindow(), armMouseHookMessage, 1, 0) == 0);
+    assert(mouseHook == nullptr && mouseHookInstalls == 1 && enabled && lastError == nullptr && behavior.isPending());
+
+    // 13c. mouseHookProc ignores non-HC_ACTION, WM_MOUSEMOVE, button-ups, LLMHF_INJECTED, and null data.
+    resetCheck();
+    window = fakeWindow();
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
+    assert(mouseHook == fakeMouseHook());
+    postedMessages.clear();
+    auto normalMouse = makeMouse();
+    auto injectedMouse = makeMouse(LLMHF_INJECTED);
+    openDesktopCalls = 0;
+    getForegroundWindowCalls = 0;
+    assert(callMouseHook(-1, WM_LBUTTONDOWN, reinterpret_cast<LPARAM>(&normalMouse)) == 0);
+    assert(callMouseHook(HC_ACTION, WM_MOUSEMOVE, reinterpret_cast<LPARAM>(&normalMouse)) == 0);
+    assert(callMouseHook(HC_ACTION, WM_LBUTTONUP, reinterpret_cast<LPARAM>(&normalMouse)) == 0);
+    assert(callMouseHook(HC_ACTION, WM_RBUTTONUP, reinterpret_cast<LPARAM>(&normalMouse)) == 0);
+    assert(callMouseHook(HC_ACTION, WM_MBUTTONUP, reinterpret_cast<LPARAM>(&normalMouse)) == 0);
+    assert(callMouseHook(HC_ACTION, WM_XBUTTONUP, reinterpret_cast<LPARAM>(&normalMouse)) == 0);
+    assert(callMouseHook(HC_ACTION, WM_LBUTTONDOWN, reinterpret_cast<LPARAM>(&injectedMouse)) == 0);
+    assert(callMouseHook(HC_ACTION, WM_MOUSEWHEEL, reinterpret_cast<LPARAM>(&injectedMouse)) == 0);
+    assert(callMouseHook(HC_ACTION, WM_LBUTTONDOWN, 0) == 0);
+    assert(nextHookCalls == 9 && openDesktopCalls == 0 && getForegroundWindowCalls == 0);
+    assert(behavior.isPending() && holdTimerRunning && !safetyTimerRunning && capturedInputs.empty());
+    assert(postedMessages.empty() && mouseHook == fakeMouseHook() && mouseHookUninstalls == 0);
+
+    // 13d. All 6 mouse-chord messages promote immediately to VK_LCONTROL down before callNextHookEx and disarm off-callback.
+    constexpr WPARAM mouseChordMessages[] = {
+        WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_XBUTTONDOWN, WM_MOUSEWHEEL, WM_MOUSEHWHEEL};
+    for (const WPARAM mouseMsg : mouseChordMessages) {
+        resetCheck();
+        window = fakeWindow();
+        assert(interceptKey(caps, true) && behavior.isPending() && holdTimerRunning);
+        assert(windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
+        assert(mouseHook == fakeMouseHook() && mouseHookInstalls == 1);
+        postedMessages.clear();
+        auto mouseEvent = makeMouse(
+            0, mouseMsg == WM_MOUSEWHEEL || mouseMsg == WM_MOUSEHWHEEL ? static_cast<DWORD>(120u << 16) : DWORD{0});
+        assert(callMouseHook(HC_ACTION, mouseMsg, reinterpret_cast<LPARAM>(&mouseEvent)) == 0);
+        assert(nextHookCalls == 1 && capturedInputsAtNextHook == 1);
+        assert(behavior.isHoldingControl() && !holdTimerRunning && holdTimerKills == 1);
+        assert(safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
+        assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
+        expectKey(capturedInputs[0][0], VK_LCONTROL, false);
+        assert(mouseHook == fakeMouseHook() && mouseHookUninstalls == 0);
+        assert(postedMessages.size() == 1 && postedMessages[0] == disarmMouseHookMessage);
+        // Second mouse click arriving before disarmMouseHookMessage runs is a safe no-op.
+        assert(callMouseHook(HC_ACTION, WM_RBUTTONDOWN, reinterpret_cast<LPARAM>(&mouseEvent)) == 0);
+        assert(nextHookCalls == 2 && capturedInputs.size() == 1 && postedMessages.size() == 1);
+        // Off-callback disarmMouseHookMessage unhooks cleanly.
+        assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
+        assert(mouseHook == nullptr && mouseHookUninstalls == 1);
+        // Releasing Caps Lock releases VK_LCONTROL and stops safetyTimer cleanly.
+        assert(interceptKey(caps, false) && !behavior.isPressed() && !control.syntheticLeftDown && !safetyTimerRunning);
+        assert(capturedInputs.size() == 2 && capturedInputs[1].size() == 1);
+        expectKey(capturedInputs[1][0], VK_LCONTROL, true);
+        assert(mouseHookInstalls == mouseHookUninstalls);
+    }
+
+    // 13e. Winlogon desktop & elevated foreground during mouse chord cancel safely off-callback without fail().
+    for (int mode = 0; mode < 2; ++mode) {
+        resetCheck();
+        window = fakeWindow();
+        assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
+        assert(mouseHook == fakeMouseHook());
+        if (mode == 0) {
+            fakeInputDesktop = L"Winlogon";
+        } else {
+            fakeForegroundWindow = fakeForegroundHwnd();
+            fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+        }
+        postedMessages.clear();
+        auto click = makeMouse();
+        assert(callMouseHook(HC_ACTION, WM_LBUTTONDOWN, reinterpret_cast<LPARAM>(&click)) == 0);
+        assert(nextHookCalls == 1 && !acceptingInput && !capsDown && !behavior.isPressed());
+        assert(!holdTimerRunning && holdTimerKills == 1 && capturedInputs.empty());
+        assert(enabled && lastError == nullptr);
+        assert(mouseHook == fakeMouseHook() && mouseHookUninstalls == 0);
+        assert(postedMessages.size() == 2 && postedMessages[0] == refreshMessage
+               && postedMessages[1] == disarmMouseHookMessage);
+        assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
+        assert(mouseHook == nullptr && mouseHookUninstalls == 1 && mouseHookInstalls == mouseHookUninstalls);
+    }
+
+    // 13f. Physical Left Control held + sub-180 ms mouse chord promotes cleanly without duplicate VK_LCONTROL down.
+    resetCheck();
+    window = fakeWindow();
+    assert(!interceptKey(leftCtrl, true) && control.physicalLeftDown);
+    setAsyncKeyDown(VK_LCONTROL, true);
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
+    postedMessages.clear();
+    auto click = makeMouse();
+    assert(callMouseHook(HC_ACTION, WM_LBUTTONDOWN, reinterpret_cast<LPARAM>(&click)) == 0);
+    assert(behavior.isHoldingControl() && !holdTimerRunning && safetyTimerRunning && capturedInputs.empty());
+    assert(postedMessages.size() == 1 && postedMessages[0] == disarmMouseHookMessage);
+    assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0 && mouseHook == nullptr);
+    setAsyncKeyDown(VK_LCONTROL, false);
+    assert(interceptKey(leftCtrl, false) && !control.physicalLeftDown && control.syntheticLeftDown);
+    assert(interceptKey(caps, false) && !control.syntheticLeftDown && !safetyTimerRunning);
+    assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, true);
+
+    // Mouse-chord promotion failure (safetyTimer or SendInput failure) still disarms mouseHook cleanly off-callback.
+    resetCheck();
+    window = fakeWindow();
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
+    allowSafetyTimer = false;
+    postedMessages.clear();
+    assert(callMouseHook(HC_ACTION, WM_LBUTTONDOWN, reinterpret_cast<LPARAM>(&click)) == 0);
+    assert(!behavior.isPressed() && !enabled && !acceptingInput && lastError != nullptr);
+    assert(mouseHook == fakeMouseHook() && mouseHookUninstalls == 0);
+    assert(postedMessages.size() == 2 && postedMessages[0] == refreshMessage
+           && postedMessages[1] == disarmMouseHookMessage);
+    assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
+    assert(mouseHook == nullptr && mouseHookUninstalls == 1 && mouseHookInstalls == mouseHookUninstalls);
+
+    // 13g. Synchronous mouseHook cleanup across holdTimer, keyboard chord, WM_DEVICECHANGE, stopHook(), and WM_DESTROY.
+    // holdTimer timeout:
+    resetCheck();
+    window = fakeWindow();
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
+    assert(windowProcedure(fakeWindow(), WM_TIMER, holdTimer, 0) == 0);
+    assert(behavior.isHoldingControl() && mouseHook == nullptr && mouseHookInstalls == 1 && mouseHookUninstalls == 1);
+
+    // Keyboard chord promotion:
+    resetCheck();
+    window = fakeWindow();
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
+    assert(interceptKey(keyJ, true) && behavior.isHoldingControl());
+    assert(mouseHook == nullptr && mouseHookInstalls == 1 && mouseHookUninstalls == 1);
+
+    // Keyboard removal (WM_DEVICECHANGE):
+    resetCheck();
+    window = fakeWindow();
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
+    auto kbRemovedMouse = makeDeviceInterface(expectedKeyboardGuid);
+    assert(windowProcedure(fakeWindow(), WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE,
+                           reinterpret_cast<LPARAM>(&kbRemovedMouse)) == TRUE);
+    assert(!behavior.isPressed() && mouseHook == nullptr && mouseHookInstalls == 1 && mouseHookUninstalls == 1);
+
+    // stopHook() (suspend/lock/pause):
+    resetCheck();
+    window = fakeWindow();
+    hook = fakeKeyHook();
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
+    stopHook();
+    assert(hook == nullptr && hookUninstalls == 1 && mouseHook == nullptr && mouseHookInstalls == 1
+           && mouseHookUninstalls == 1);
+
+    // WM_DESTROY with mouseHook and foregroundHook both active:
+    resetCheck();
+    window = fakeWindow();
+    hook = fakeKeyHook();
+    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
+    assert(mouseHook == fakeMouseHook());
+    assert(windowProcedure(fakeWindow(), WM_DESTROY, 0, 0) == 0);
+    assert(hook == nullptr && hookUninstalls == 1 && mouseHook == nullptr && mouseHookUninstalls == 1);
+    assert(desktopHook == nullptr && foregroundHook == nullptr && unhookWinEventCalls == 2);
 
     std::puts("Windows remapper checks passed");
 }

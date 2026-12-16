@@ -4,6 +4,7 @@
 #include <dbt.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <type_traits>
 
 #include "ControlState.h"
@@ -30,6 +31,8 @@ constexpr ULONG_PTR marker = 0x4E6F4361;
 constexpr UINT trayMessage = WM_APP + 1;
 constexpr UINT refreshMessage = WM_APP + 2;
 constexpr UINT reopenMessage = WM_APP + 3;
+constexpr UINT armMouseHookMessage = WM_APP + 4;
+constexpr UINT disarmMouseHookMessage = WM_APP + 5;
 constexpr UINT_PTR holdTimer = 1;
 constexpr UINT_PTR safetyTimer = 2;
 constexpr UINT fastSafetyInterval = 250;
@@ -50,6 +53,7 @@ bool capsDown = false;
 bool escapeReleasePending = false;
 bool safetyTimerRunning = false;
 UINT safetyTimerInterval = 0;
+std::uint32_t pendingGeneration = 0;
 bool enabled = true;
 bool sessionActive = false;
 bool sleeping = false;
@@ -62,7 +66,9 @@ static_assert(trayTipCapacity == 128, "NOTIFYICONDATAW::szTip must hold 128 wide
 
 HWND window = nullptr;
 HHOOK hook = nullptr;
+HHOOK mouseHook = nullptr;
 HWINEVENTHOOK desktopHook = nullptr;
+HWINEVENTHOOK foregroundHook = nullptr;
 HPOWERNOTIFY powerNotify = nullptr;
 HDEVNOTIFY deviceNotify = nullptr;
 HICON activeIcon = nullptr;
@@ -77,6 +83,9 @@ UINT taskbarCreated = 0;
 
 wchar_t threadDesktopName[256];
 DWORD threadDesktopNameBytes = 0;
+bool ownTokenInfoCached = false;
+DWORD ownIntegrityLevel = 0;
+bool ownUiAccess = false;
 
 #ifdef NOCAPS_CHECKS
 decltype(&SendInput) sendInput = SendInput;
@@ -112,8 +121,17 @@ decltype(&SetForegroundWindow) setForegroundWindow = SetForegroundWindow;
 decltype(&GetLastActivePopup) getLastActivePopup = GetLastActivePopup;
 decltype(&GetCursorPos) getCursorPos = GetCursorPos;
 decltype(&FindWindowW) findWindow = FindWindowW;
+decltype(&GetForegroundWindow) getForegroundWindow = GetForegroundWindow;
+decltype(&GetCurrentProcessId) getCurrentProcessId = GetCurrentProcessId;
 decltype(&GetWindowThreadProcessId) getWindowThreadProcessId = GetWindowThreadProcessId;
 decltype(&AllowSetForegroundWindow) allowSetForegroundWindow = AllowSetForegroundWindow;
+decltype(&OpenProcess) openProcess = OpenProcess;
+decltype(&OpenProcessToken) openProcessToken = OpenProcessToken;
+decltype(&GetTokenInformation) getTokenInformation = GetTokenInformation;
+decltype(&GetSidSubAuthorityCount) getSidSubAuthorityCount = GetSidSubAuthorityCount;
+decltype(&GetSidSubAuthority) getSidSubAuthority = GetSidSubAuthority;
+decltype(&CloseHandle) closeHandle = CloseHandle;
+decltype(&GetLastError) getLastError = GetLastError;
 decltype(&UnhookWinEvent) unhookWinEvent = UnhookWinEvent;
 decltype(&RegisterSuspendResumeNotification) registerSuspendResumeNotification =
     RegisterSuspendResumeNotification;
@@ -160,8 +178,17 @@ decltype(&PostQuitMessage) postQuitMessage = PostQuitMessage;
 #define getLastActivePopup GetLastActivePopup
 #define getCursorPos GetCursorPos
 #define findWindow FindWindowW
+#define getForegroundWindow GetForegroundWindow
+#define getCurrentProcessId GetCurrentProcessId
 #define getWindowThreadProcessId GetWindowThreadProcessId
 #define allowSetForegroundWindow AllowSetForegroundWindow
+#define openProcess OpenProcess
+#define openProcessToken OpenProcessToken
+#define getTokenInformation GetTokenInformation
+#define getSidSubAuthorityCount GetSidSubAuthorityCount
+#define getSidSubAuthority GetSidSubAuthority
+#define closeHandle CloseHandle
+#define getLastError GetLastError
 #define unhookWinEvent UnhookWinEvent
 #define registerSuspendResumeNotification RegisterSuspendResumeNotification
 #define unregisterSuspendResumeNotification UnregisterSuspendResumeNotification
@@ -183,6 +210,25 @@ public:
 
 private:
     bool& flag_;
+};
+
+class ScopedHandle {
+public:
+    explicit ScopedHandle(HANDLE handle = nullptr) noexcept : handle_(handle) {}
+    ~ScopedHandle() { reset(); }
+    ScopedHandle(const ScopedHandle&) = delete;
+    ScopedHandle& operator=(const ScopedHandle&) = delete;
+
+    void reset(HANDLE next = nullptr) noexcept {
+        if (handle_) closeHandle(handle_);
+        handle_ = next;
+    }
+
+    HANDLE get() const noexcept { return handle_; }
+    explicit operator bool() const noexcept { return handle_ != nullptr; }
+
+private:
+    HANDLE handle_ = nullptr;
 };
 
 class HeapBuffer {
@@ -353,12 +399,23 @@ void trimWorkingSet() {
                                0);
 }
 
+bool foregroundWindowIsElevated() noexcept;
+
 void CALLBACK desktopSwitched(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
     if ((!enabled || !sessionNotificationRegistered || !sessionActive || sleeping || endingSession)
         && !hook && !behavior.isPressed() && !control.syntheticLeftDown && !escapeReleasePending) {
         return;
     }
     postMessage(window, refreshMessage, 0, 0);
+}
+
+void CALLBACK foregroundChanged(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
+    if (!behavior.isPressed() && !control.syntheticLeftDown && !escapeReleasePending) return;
+    if (behavior.isPressed()) {
+        if (foregroundWindowIsElevated()) postMessage(window, refreshMessage, 0, 0);
+    } else if (!foregroundWindowIsElevated()) {
+        postMessage(window, refreshMessage, 0, 0);
+    }
 }
 
 UINT safetyTimerIntervalNeeded() noexcept {
@@ -436,6 +493,76 @@ bool inputDesktopIsActive() {
         && bytesEqual(inputName, threadDesktopName, inputNameBytes);
 }
 
+bool queryTokenPrivilege(HANDLE token, DWORD& integrityRid, bool& uiAccess) noexcept {
+    alignas(TOKEN_MANDATORY_LABEL) unsigned char labelBuffer[256];
+    DWORD bytes = 0;
+    if (getTokenInformation(token, TokenIntegrityLevel, labelBuffer,
+                            static_cast<DWORD>(sizeof(labelBuffer)), &bytes) == FALSE
+        || bytes < static_cast<DWORD>(sizeof(TOKEN_MANDATORY_LABEL))) {
+        return false;
+    }
+    TOKEN_MANDATORY_LABEL label{};
+    auto* dst = reinterpret_cast<unsigned char*>(&label);
+    for (std::size_t i = 0; i < sizeof(label); ++i) dst[i] = labelBuffer[i];
+    if (!label.Label.Sid) return false;
+    const UCHAR* subAuthorityCount = getSidSubAuthorityCount(label.Label.Sid);
+    if (!subAuthorityCount || *subAuthorityCount == 0) return false;
+    const DWORD* rid = getSidSubAuthority(label.Label.Sid, static_cast<DWORD>(*subAuthorityCount - 1));
+    if (!rid) return false;
+
+    DWORD uiAccessValue = 0;
+    DWORD uiAccessBytes = 0;
+    if (getTokenInformation(token, TokenUIAccess, &uiAccessValue,
+                            static_cast<DWORD>(sizeof(uiAccessValue)), &uiAccessBytes) == FALSE
+        || uiAccessBytes < static_cast<DWORD>(sizeof(uiAccessValue))) {
+        return false;
+    }
+    integrityRid = *rid;
+    uiAccess = uiAccessValue != 0;
+    return true;
+}
+
+bool ensureOwnTokenPrivilege() noexcept {
+    if (ownTokenInfoCached) return true;
+    HANDLE rawToken = nullptr;
+    if (openProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken) == FALSE || !rawToken) {
+        return false;
+    }
+    ScopedHandle token(rawToken);
+    DWORD integrity = 0;
+    bool uiAccess = false;
+    if (!queryTokenPrivilege(token.get(), integrity, uiAccess)) return false;
+    ownIntegrityLevel = integrity;
+    ownUiAccess = uiAccess;
+    ownTokenInfoCached = true;
+    return true;
+}
+
+bool foregroundWindowIsElevated() noexcept {
+    const HWND foreground = getForegroundWindow();
+    if (!foreground) return false;
+    DWORD foregroundPid = 0;
+    if (!getWindowThreadProcessId(foreground, &foregroundPid)
+        || foregroundPid == 0
+        || foregroundPid == getCurrentProcessId()) {
+        return false;
+    }
+    ScopedHandle process(openProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, foregroundPid));
+    if (!process) return getLastError() == ERROR_ACCESS_DENIED;
+    HANDLE rawToken = nullptr;
+    if (openProcessToken(process.get(), TOKEN_QUERY, &rawToken) == FALSE) {
+        return getLastError() == ERROR_ACCESS_DENIED;
+    }
+    if (!rawToken) return false;
+    ScopedHandle token(rawToken);
+    if (!ensureOwnTokenPrivilege()) return false;
+    DWORD foregroundIntegrity = 0;
+    bool foregroundUiAccess = false;
+    if (!queryTokenPrivilege(token.get(), foregroundIntegrity, foregroundUiAccess)) return false;
+    return foregroundIntegrity > ownIntegrityLevel
+        || (foregroundIntegrity == ownIntegrityLevel && foregroundUiAccess && !ownUiAccess);
+}
+
 constexpr WORD syntheticScanCode(WORD key) noexcept {
     // PS/2 Set 1 make codes are layout-invariant; populate wScan alongside wVk so
     // scan-code-driven targets (WSLg, RDP, VMs, Parsec, SDL/GLFW) recognize synthetic keys.
@@ -503,8 +630,16 @@ bool releaseKeys() {
     return !control.syntheticLeftDown && !escapeReleasePending;
 }
 
-void cancelPress() {
+void stopMouseHook() noexcept {
+    if (mouseHook) {
+        unhookWindowsHookEx(mouseHook);
+        mouseHook = nullptr;
+    }
+}
+
+void cancelPress(bool disarmMouseHookSync = true) {
     if (behavior.isPending()) killTimer(window, holdTimer);
+    if (disarmMouseHookSync) stopMouseHook();
     behavior.reset();
     if (!releaseKeys()) {
         acceptingInput = false;
@@ -613,7 +748,7 @@ bool interceptTrackedKey(const KBDLLHOOKSTRUCT& key, bool down) {
         return false;
     }
     if (caps && down && capsDown) return true;
-    if ((caps || behavior.isPressed()) && !inputDesktopIsActive()) {
+    if ((caps || behavior.isPressed()) && (!inputDesktopIsActive() || foregroundWindowIsElevated())) {
         acceptingInput = false;
         capsDown = false;
         if (leftControl) control.physicalEvent(down, false);
@@ -628,6 +763,7 @@ bool interceptTrackedKey(const KBDLLHOOKSTRUCT& key, bool down) {
         if (!down) {
             if (!capsDown && !behavior.isPressed()) return false;
             capsDown = false;
+            stopMouseHook();
             KeyAction action;
             if (behavior.isPending()) {
                 killTimer(window, holdTimer);
@@ -649,6 +785,9 @@ bool interceptTrackedKey(const KBDLLHOOKSTRUCT& key, bool down) {
                 behavior.reset();
                 capsDown = false;
                 fail(L"Windows could not monitor the Caps Lock press safely.");
+            } else {
+                ++pendingGeneration;
+                postMessage(window, armMouseHookMessage, static_cast<WPARAM>(pendingGeneration), 0);
             }
         }
         return true;
@@ -657,6 +796,7 @@ bool interceptTrackedKey(const KBDLLHOOKSTRUCT& key, bool down) {
         // Ignore hardware autorepeat of keys already physically held down.
         if (vk > 0u && vk <= 0xFFu && (getAsyncKeyState(static_cast<int>(vk)) & 0x8000)) return false;
         killTimer(window, holdTimer);
+        stopMouseHook();
         return promotePending(&key);
     }
     return false;
@@ -682,6 +822,45 @@ LRESULT CALLBACK keyboardHook(int code, WPARAM message, LPARAM data) {
             || isTrackedKey(key.vkCode)) {
             return keyboardHookSlow(message, data);
         }
+    }
+    return callNextHookEx(nullptr, code, message, data);
+}
+
+constexpr bool isMouseChordMessage(WPARAM message) noexcept {
+    switch (message) {
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_XBUTTONDOWN:
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+NOCAPS_NOINLINE void handleMouseChord(LPARAM data) {
+    if (!data) return;
+    const auto& mouse = *reinterpret_cast<const MSLLHOOKSTRUCT*>(data);
+    if (mouse.flags & LLMHF_INJECTED) return;
+    if (!acceptingInput || !behavior.isPending()) return;
+    if (!inputDesktopIsActive() || foregroundWindowIsElevated()) {
+        acceptingInput = false;
+        capsDown = false;
+        cancelPress(false);
+        postMessage(window, refreshMessage, 0, 0);
+        postMessage(window, disarmMouseHookMessage, 0, 0);
+        return;
+    }
+    killTimer(window, holdTimer);
+    promotePending();
+    postMessage(window, disarmMouseHookMessage, 0, 0);
+}
+
+LRESULT CALLBACK mouseHookProc(int code, WPARAM message, LPARAM data) {
+    if (code == HC_ACTION && message != WM_MOUSEMOVE && isMouseChordMessage(message)) {
+        handleMouseChord(data);
     }
     return callNextHookEx(nullptr, code, message, data);
 }
@@ -889,9 +1068,22 @@ void refresh(bool allowTrim) {
         setFailure(capsLockOnError);
         canRemap = false;
     }
-    if (!canRemap || !acceptingInput) stopHook();
+    const bool elevatedForeground =
+        (behavior.isPressed() || control.syntheticLeftDown || escapeReleasePending)
+        && foregroundWindowIsElevated();
+    if (!canRemap || !acceptingInput || (elevatedForeground && behavior.isPressed())) {
+        if (elevatedForeground && !behavior.isPressed()) {
+            acceptingInput = false;
+            capsDown = false;
+            stopMouseHook();
+            if (hook) unhookWindowsHookEx(hook);
+            hook = nullptr;
+        } else {
+            stopHook();
+        }
+    }
     // Finish pending releases and wait for Caps to come up before installing the hook.
-    if (canRemap && !hook && releaseKeys()) {
+    if (canRemap && !hook && !elevatedForeground && releaseKeys()) {
         if (!(getAsyncKeyState(VK_CAPITAL) & 0x8000)) {
             capsDown = false;
             control.physicalLeftDown = (getAsyncKeyState(VK_LCONTROL) & 0x8000) != 0;
@@ -1046,11 +1238,11 @@ void showMenu(WPARAM anchor) {
     formatTrayTip(header, trayStatusText());
     appendMenu(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, header);
     appendMenu(menu, MF_SEPARATOR, 0, nullptr);
-    appendMenu(menu, MF_STRING | (enabled ? MF_CHECKED : 0), toggleCommand, L"Enable NoCaps");
-    appendMenu(menu, MF_STRING | (atLogin ? MF_CHECKED : 0), loginCommand, L"Launch at Login");
-    if (lastError) appendMenu(menu, MF_STRING, errorCommand, L"Show Error...");
+    appendMenu(menu, MF_STRING | (enabled ? MF_CHECKED : 0), toggleCommand, L"&Enable NoCaps");
+    appendMenu(menu, MF_STRING | (atLogin ? MF_CHECKED : 0), loginCommand, L"&Launch at Login");
+    if (lastError) appendMenu(menu, MF_STRING, errorCommand, L"&Show Error...");
     appendMenu(menu, MF_SEPARATOR, 0, nullptr);
-    appendMenu(menu, MF_STRING, quitCommand, L"Quit NoCaps");
+    appendMenu(menu, MF_STRING, quitCommand, L"&Quit NoCaps");
     POINT point{};
     if (anchor != 0) {
         point.x = static_cast<short>(LOWORD(anchor));
@@ -1102,6 +1294,15 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
             showMenu(0);
         }
         return 0;
+    case armMouseHookMessage:
+        if (acceptingInput && behavior.isPending()
+            && wParam == static_cast<WPARAM>(pendingGeneration) && !mouseHook) {
+            mouseHook = setWindowsHookEx(WH_MOUSE_LL, mouseHookProc, GetModuleHandleW(nullptr), 0);
+        }
+        return 0;
+    case disarmMouseHookMessage:
+        if (!behavior.isPending() || !acceptingInput) stopMouseHook();
+        return 0;
     case WM_DPICHANGED:
         if (const UINT dpi = LOWORD(wParam)) reloadTrayIcons(dpi);
         return 0;
@@ -1137,13 +1338,14 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
     case WM_TIMER:
         if (wParam == holdTimer) {
             killTimer(handle, holdTimer);
+            stopMouseHook();
             if (!acceptingInput) {
                 capsDown = false;
                 cancelPress();
                 if (clearResolvedReleaseError()) updateTray();
             } else if (!behavior.isPending()) {
                 return 0;
-            } else if (!inputDesktopIsActive()) {
+            } else if (!inputDesktopIsActive() || foregroundWindowIsElevated()) {
                 acceptingInput = false;
                 capsDown = false;
                 cancelPress();
@@ -1191,6 +1393,8 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
         stopHook();
         if (desktopHook) unhookWinEvent(desktopHook);
         desktopHook = nullptr;
+        if (foregroundHook) unhookWinEvent(foregroundHook);
+        foregroundHook = nullptr;
         if (powerNotify) {
             unregisterSuspendResumeNotification(powerNotify);
             powerNotify = nullptr;
@@ -1235,6 +1439,8 @@ int run(HINSTANCE instance) {
     ensureSessionMonitoring(window);
     desktopHook = SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, nullptr,
                                   desktopSwitched, 0, 0, WINEVENT_OUTOFCONTEXT);
+    foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
+                                     foregroundChanged, 0, 0, WINEVENT_OUTOFCONTEXT);
     registerPowerNotifications(window);
     registerKeyboardNotifications(window);
     refresh();
