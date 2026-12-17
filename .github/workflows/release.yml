@@ -174,16 +174,16 @@ jobs:
           if actual != expected:
               sys.exit(f"NoCaps.zip Info.plist version {actual!r} != {expected!r}")
           '
-          RELEASE_NOTES_VERSION="2.2"
+          RELEASE_NOTES_VERSION="2.3"
           if [[ "$RELEASE_TAG" != "v$RELEASE_NOTES_VERSION" ]]; then
             printf 'Release notes version v%s does not match release tag %s.\n' "$RELEASE_NOTES_VERSION" "$RELEASE_TAG" >&2
             exit 1
           fi
           cat > release-notes.md <<'NOTES'
-          - Adapt macOS keyboard permission checks and requests to macOS 27.3's System & App Protection Override model, including all-applications trust checks.
-          - Detect per-app Choose Apps grants and live permission downgrades on macOS 27.3+ so NoCaps pauses safely instead of leaving Caps Lock mapped to F20.
-          - Add macOS 27.3 setup guidance, OS-versioned permission error messages, and updated Privacy & Security settings deep links.
-          - Update macOS permission documentation and add permission model self-checks.
+          - Add immediate mouse-chord promotion (Control+Click, Drag, and Scroll) on macOS and Windows, including trackpad momentum-scroll filtering on macOS and a short-lived mouse hook on Windows.
+          - Harden macOS security and lifecycle handling: enable Hardened Runtime with dylib allowlist verification, handle SIGHUP and clean shutdown/lock/wake/HID recovery, add single-instance reopen IPC, and shrink the app icon bundle.
+          - Harden Windows safety and tray polish: pause safely around elevated windows and inactive desktops to prevent stuck Control, fix fast-chord scan-code replay (including Right Shift, Num Lock, and Pause), load wtsapi32.dll strictly from System32 with /DEPENDENTLOADFLAG:0x800, and add Visual Styles, multi-DPI active/paused tray icons, status headers, and quit confirmation.
+          - Improve the documentation site with no-JS fallbacks and keyboard/accessibility fixes, add the MIT license file, and expand automated tests, binary verification, and SHA-pinned CI workflows.
           NOTES
           if [[ ! -s release-notes.md ]] || grep -vq '^- ' release-notes.md; then
             echo 'Release notes must be a non-empty bullet list of changes only.' >&2
