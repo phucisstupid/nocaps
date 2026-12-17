@@ -1602,22 +1602,33 @@ int main() {
     assert(trayCalls.size() == 13 && trayCalls[12].message == NIM_MODIFY
            && trayCalls[12].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
            && trayCalls[12].tip == std::wstring(appTitle) + L" - Waiting to release Escape");
-    // Pending release status still takes precedence over Waiting for your session when !acceptingInput,
-    // while lastError ("Needs attention") and !enabled ("Paused") still take precedence over pending release.
+    // Pending release status when !acceptingInput takes precedence over both !enabled ("Paused")
+    // and !sessionNotificationRegistered ("Waiting for your session"), while lastError ("Needs attention")
+    // remains highest and normal active holds (acceptingInput == true) still report "Active".
     sessionNotificationRegistered = false;
     assert(wideStringsEqual(trayStatusText(), L"Waiting to release Escape"));
     control.syntheticLeftDown = true;
     assert(wideStringsEqual(trayStatusText(), L"Waiting to release Control"));
     enabled = false;
-    assert(wideStringsEqual(trayStatusText(), L"Paused"));
-    enabled = true;
+    assert(wideStringsEqual(trayStatusText(), L"Waiting to release Control"));
+    control.syntheticLeftDown = false;
+    assert(wideStringsEqual(trayStatusText(), L"Waiting to release Escape"));
     lastError = capsLockOnError;
+    assert(wideStringsEqual(trayStatusText(), L"Needs attention"));
+    enabled = true;
+    control.syntheticLeftDown = true;
     assert(wideStringsEqual(trayStatusText(), L"Needs attention"));
     lastError = nullptr;
     control.syntheticLeftDown = false;
     escapeReleasePending = false;
+    enabled = false;
+    assert(wideStringsEqual(trayStatusText(), L"Paused"));
+    enabled = true;
     sessionNotificationRegistered = true;
     acceptingInput = true;
+    control.syntheticLeftDown = true;
+    assert(wideStringsEqual(trayStatusText(), L"Active") && trayShowsActiveIcon());
+    control.syntheticLeftDown = false;
     updateTray();
     assert(trayCalls.size() == 14 && trayCalls[13].message == NIM_MODIFY
            && trayCalls[13].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
@@ -1629,6 +1640,45 @@ int main() {
            && trayCalls[14].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
            && trayCalls[14].icon == initialPaused
            && trayCalls[14].tip == capsLockOnError);
+
+    // Pausing via toggleCommand while synthetic Control or Escape cannot be released shows
+    // "Waiting to release ..." (never hides stuck key behind "Paused"), then updates to "Paused" on recovery.
+    for (int keyMode = 0; keyMode < 2; ++keyMode) {
+        resetCheck();
+        window = fakeWindow();
+        hook = fakeKeyHook();
+        activeIcon = initialActive;
+        pausedIcon = initialPaused;
+        lastTrayIcon = initialActive;
+        if (keyMode == 0) {
+            assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), WM_TIMER, holdTimer, 0) == 0);
+            assert(behavior.isHoldingControl() && control.syntheticLeftDown);
+            assert(wideStringsEqual(trayStatusText(), L"Active") && trayShowsActiveIcon());
+            capturedInputs.clear();
+        } else {
+            escapeReleasePending = true;
+        }
+        fakeInputDesktop = L"Winlogon";
+        assert(windowProcedure(fakeWindow(), WM_COMMAND, MAKEWPARAM(toggleCommand, 0), 0) == 0);
+        assert(!enabled && !acceptingInput && hook == nullptr && hookUninstalls == 1 && lastError == nullptr);
+        assert(capturedInputs.empty() && safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
+        assert(keyMode == 0 ? control.syntheticLeftDown : escapeReleasePending);
+        const wchar_t* expectedWaiting = keyMode == 0 ? L"Waiting to release Control" : L"Waiting to release Escape";
+        assert(wideStringsEqual(trayStatusText(), expectedWaiting) && !trayShowsActiveIcon());
+        assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_MODIFY
+               && trayCalls[0].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
+               && trayCalls[0].icon == initialPaused
+               && trayCalls[0].tip == std::wstring(appTitle) + L" - " + expectedWaiting);
+        fakeInputDesktop = L"Default";
+        assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+        assert(!enabled && !acceptingInput && !control.syntheticLeftDown && !escapeReleasePending);
+        assert(!safetyTimerRunning && capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
+        expectKey(capturedInputs[0][0], keyMode == 0 ? VK_LCONTROL : VK_ESCAPE, true);
+        assert(wideStringsEqual(trayStatusText(), L"Paused"));
+        assert(trayCalls.size() == 2 && trayCalls[1].message == NIM_MODIFY
+               && trayCalls[1].flags == static_cast<UINT>(NIF_TIP | NIF_SHOWTIP)
+               && trayCalls[1].tip == std::wstring(appTitle) + L" - Paused");
+    }
 
     // Icon-only updateTray() (iconChanged && !tipChanged) preserves NIF_SHOWTIP without resending NIF_TIP.
     resetCheck();
@@ -3678,17 +3728,19 @@ int main() {
     expectKey(capturedInputs[0][0], VK_LCONTROL, true);
     assert(openHandleBalance == 0);
 
-    // 12e. Direct releaseKeys() UIPI silent-drop invariants & escapeReleasePending while elevated (acceptedCount = UINT_MAX).
+    // 12e. Direct releaseKeys() UIPI silent-drop & inactive-desktop (Winlogon) invariants (acceptedCount = UINT_MAX).
     resetCheck();
     fakeForegroundWindow = fakeForegroundHwnd();
     fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
     control.syntheticLeftDown = true;
     control.physicalLeftDown = false;
     assert(!releaseKeys() && control.syntheticLeftDown && capturedInputs.empty());
-    // Physical Left Control holding Control needs no SendInput, so releaseKeys() clears syntheticLeftDown without querying foreground.
+    // Physical Left Control holding Control needs no SendInput, so releaseKeys() clears syntheticLeftDown without querying desktop/foreground.
     control.physicalLeftDown = true;
+    const int desktopCallsBeforePhysicalRelease = openDesktopCalls;
     const int fgCallsBeforePhysicalRelease = getForegroundWindowCalls;
     assert(releaseKeys() && !control.syntheticLeftDown && capturedInputs.empty()
+           && openDesktopCalls == desktopCallsBeforePhysicalRelease
            && getForegroundWindowCalls == fgCallsBeforePhysicalRelease);
     // Physical Left Control held + escapeReleasePending while elevated clears syntheticLeftDown while preserving escapeReleasePending.
     control.syntheticLeftDown = true;
@@ -3696,6 +3748,35 @@ int main() {
     escapeReleasePending = true;
     assert(!releaseKeys() && !control.syntheticLeftDown && escapeReleasePending && capturedInputs.empty());
     assert(openHandleBalance == 0);
+
+    // Parallel inactive-desktop (Winlogon / disconnected desktop) releaseKeys() guard with non-elevated foreground and acceptedCount = UINT_MAX.
+    resetCheck();
+    fakeInputDesktop = L"Winlogon";
+    fakeForegroundWindow = nullptr;
+    control.syntheticLeftDown = true;
+    control.physicalLeftDown = false;
+    assert(!releaseKeys() && control.syntheticLeftDown && capturedInputs.empty() && getForegroundWindowCalls == 0);
+    // Physical Left Control handoff on Winlogon still clears syntheticLeftDown without SendInput or desktop queries.
+    control.physicalLeftDown = true;
+    const int winlogonDesktopCallsBeforePhysical = openDesktopCalls;
+    assert(releaseKeys() && !control.syntheticLeftDown && capturedInputs.empty()
+           && openDesktopCalls == winlogonDesktopCallsBeforePhysical && getForegroundWindowCalls == 0);
+    // Physical Left Control held + escapeReleasePending on Winlogon clears syntheticLeftDown while preserving escapeReleasePending.
+    control.syntheticLeftDown = true;
+    control.physicalLeftDown = true;
+    escapeReleasePending = true;
+    assert(!releaseKeys() && !control.syntheticLeftDown && escapeReleasePending && capturedInputs.empty()
+           && getForegroundWindowCalls == 0);
+    // Disconnected/inaccessible desktop (OpenInputDesktop fails) also refuses SendInput and retains pending releases.
+    fakeInputDesktop = L"Default";
+    openDesktopSucceeds = false;
+    control.syntheticLeftDown = true;
+    control.physicalLeftDown = false;
+    assert(!releaseKeys() && control.syntheticLeftDown && escapeReleasePending && capturedInputs.empty());
+    openDesktopSucceeds = true;
+    assert(releaseKeys() && !control.syntheticLeftDown && !escapeReleasePending && capturedInputs.size() == 2);
+    expectKey(capturedInputs[0][0], VK_LCONTROL, true);
+    expectKey(capturedInputs[1][0], VK_ESCAPE, true);
 
     resetCheck();
     window = fakeWindow();
@@ -3716,6 +3797,32 @@ int main() {
     assert(!safetyTimerRunning && capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
     expectKey(capturedInputs[0][0], VK_ESCAPE, true);
     assert(openHandleBalance == 0);
+
+    // safetyTimer / desktopSwitched recovery from Winlogon with pending Control or Escape (acceptedCount = UINT_MAX).
+    for (int keyMode = 0; keyMode < 2; ++keyMode) {
+        resetCheck();
+        window = fakeWindow();
+        acceptingInput = false;
+        if (keyMode == 0) {
+            control.syntheticLeftDown = true;
+        } else {
+            escapeReleasePending = true;
+        }
+        fakeInputDesktop = L"Winlogon";
+        assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+        assert((keyMode == 0 ? control.syntheticLeftDown : escapeReleasePending)
+               && !acceptingInput && hook == nullptr && hookInstalls == 0 && capturedInputs.empty());
+        assert(enabled && lastError == nullptr && safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
+        fakeInputDesktop = L"Default";
+        postedMessages.clear();
+        desktopSwitched(nullptr, EVENT_SYSTEM_DESKTOPSWITCH, nullptr, 0, 0, 0, 0);
+        assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
+        assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
+        assert(!control.syntheticLeftDown && !escapeReleasePending && enabled && lastError == nullptr);
+        assert(acceptingInput && hook == fakeKeyHook() && !safetyTimerRunning);
+        assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
+        expectKey(capturedInputs[0][0], keyMode == 0 ? VK_LCONTROL : VK_ESCAPE, true);
+    }
 
     // 12f. Elevated focus across WM_TIMER(holdTimer) and interceptTrackedKey (acceptedCount = UINT_MAX):
     // cancels safely with zero doomed SendInput and preserves pending synthetic releases until normal focus returns.
@@ -3909,45 +4016,57 @@ int main() {
     assert(menuItems[4].id == errorCommand && menuItems[4].text == L"&Show Error...");
     assert(openHandleBalance == 0);
 
-    // Pending synthetic release (control.syntheticLeftDown or escapeReleasePending) while elevated still cancels
-    // safely via acceptingInput = false + refreshMessage and releases cleanly once normal focus returns.
-    for (int pendingMode = 0; pendingMode < 2; ++pendingMode) {
-        resetCheck();
-        window = fakeWindow();
-        hook = fakeKeyHook();
-        fakeForegroundWindow = fakeForegroundHwnd();
-        fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
-        if (pendingMode == 0) {
-            control.syntheticLeftDown = true;
-        } else {
-            escapeReleasePending = true;
+    // Pending synthetic release (control.syntheticLeftDown or escapeReleasePending) while elevated or on Winlogon
+    // cancels safely via acceptingInput = false + refreshMessage without doomed SendInput (acceptedCount = UINT_MAX)
+    // and releases cleanly once normal focus / Default desktop returns.
+    for (int blockMode = 0; blockMode < 2; ++blockMode) {
+        for (int pendingMode = 0; pendingMode < 2; ++pendingMode) {
+            resetCheck();
+            window = fakeWindow();
+            hook = fakeKeyHook();
+            if (blockMode == 0) {
+                fakeForegroundWindow = fakeForegroundHwnd();
+                fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+            } else {
+                fakeInputDesktop = L"Winlogon";
+            }
+            if (pendingMode == 0) {
+                control.syntheticLeftDown = true;
+            } else {
+                escapeReleasePending = true;
+            }
+            postedMessages.clear();
+            assert(!interceptKey(caps, true));
+            assert(!acceptingInput && !behavior.isPressed() && !capsDown && capturedInputs.empty());
+            assert(pendingMode == 0 ? control.syntheticLeftDown : escapeReleasePending);
+            assert(enabled && lastError == nullptr && safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
+            assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
+            assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
+            assert(hook == nullptr && hookUninstalls == 1 && capturedInputs.empty());
+            assert(pendingMode == 0 ? control.syntheticLeftDown : escapeReleasePending);
+            assert(enabled && lastError == nullptr && safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
+            assert(wideStringsEqual(trayStatusText(),
+                                    pendingMode == 0 ? L"Waiting to release Control" : L"Waiting to release Escape"));
+            assert(trayCalls.size() == 1
+                   && trayCalls[0].tip
+                       == std::wstring(appTitle) + L" - "
+                           + (pendingMode == 0 ? L"Waiting to release Control" : L"Waiting to release Escape"));
+            postedMessages.clear();
+            if (blockMode == 0) {
+                fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+                foregroundChanged(nullptr, EVENT_SYSTEM_FOREGROUND, fakeForegroundHwnd(), 0, 0, 0, 0);
+            } else {
+                fakeInputDesktop = L"Default";
+                desktopSwitched(nullptr, EVENT_SYSTEM_DESKTOPSWITCH, nullptr, 0, 0, 0, 0);
+            }
+            assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
+            assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
+            assert(!control.syntheticLeftDown && !escapeReleasePending && acceptingInput && hook == fakeKeyHook());
+            assert(wideStringsEqual(trayStatusText(), L"Active"));
+            assert(!safetyTimerRunning && capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
+            expectKey(capturedInputs[0][0], pendingMode == 0 ? VK_LCONTROL : VK_ESCAPE, true);
+            assert(openHandleBalance == 0);
         }
-        postedMessages.clear();
-        assert(!interceptKey(caps, true));
-        assert(!acceptingInput && !behavior.isPressed() && !capsDown && capturedInputs.empty());
-        assert(pendingMode == 0 ? control.syntheticLeftDown : escapeReleasePending);
-        assert(enabled && lastError == nullptr && safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
-        assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
-        assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
-        assert(hook == nullptr && hookUninstalls == 1 && capturedInputs.empty());
-        assert(pendingMode == 0 ? control.syntheticLeftDown : escapeReleasePending);
-        assert(enabled && lastError == nullptr && safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
-        assert(wideStringsEqual(trayStatusText(),
-                                pendingMode == 0 ? L"Waiting to release Control" : L"Waiting to release Escape"));
-        assert(trayCalls.size() == 1
-               && trayCalls[0].tip
-                   == std::wstring(appTitle) + L" - "
-                       + (pendingMode == 0 ? L"Waiting to release Control" : L"Waiting to release Escape"));
-        fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
-        postedMessages.clear();
-        foregroundChanged(nullptr, EVENT_SYSTEM_FOREGROUND, fakeForegroundHwnd(), 0, 0, 0, 0);
-        assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
-        assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
-        assert(!control.syntheticLeftDown && !escapeReleasePending && acceptingInput && hook == fakeKeyHook());
-        assert(wideStringsEqual(trayStatusText(), L"Active"));
-        assert(!safetyTimerRunning && capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
-        expectKey(capturedInputs[0][0], pendingMode == 0 ? VK_LCONTROL : VK_ESCAPE, true);
-        assert(openHandleBalance == 0);
     }
 
     // Active pending press (chord key down or Caps Lock up) seeing elevated foreground cancels cleanly
@@ -3986,34 +4105,45 @@ int main() {
     assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
     assert(mouseHook == nullptr && mouseHookUninstalls == 1);
 
-    // Holding Control when elevated foreground arrives and Caps Lock up reaches interceptTrackedKey before foregroundChanged:
-    // refuses doomed VK_LCONTROL key-up while elevated, preserves control.syntheticLeftDown, and releases on normal focus.
-    resetCheck();
-    window = fakeWindow();
-    hook = fakeKeyHook();
-    fakeForegroundWindow = fakeForegroundHwnd();
-    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
-    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), WM_TIMER, holdTimer, 0) == 0);
-    assert(behavior.isHoldingControl() && capsDown && control.syntheticLeftDown && safetyTimerRunning);
-    capturedInputs.clear();
-    postedMessages.clear();
-    fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
-    assert(!interceptKey(caps, false));
-    assert(!acceptingInput && !behavior.isPressed() && !capsDown && control.syntheticLeftDown);
-    assert(capturedInputs.empty() && enabled && lastError == nullptr);
-    assert(safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
-    assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
-    assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
-    assert(hook == nullptr && hookUninstalls == 1 && control.syntheticLeftDown && capturedInputs.empty());
-    assert(enabled && lastError == nullptr && safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
-    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
-    postedMessages.clear();
-    foregroundChanged(nullptr, EVENT_SYSTEM_FOREGROUND, fakeForegroundHwnd(), 0, 0, 0, 0);
-    assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
-    assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
-    assert(!control.syntheticLeftDown && acceptingInput && hook == fakeKeyHook() && !safetyTimerRunning);
-    assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
-    expectKey(capturedInputs[0][0], VK_LCONTROL, true);
+    // Holding Control when elevated foreground or Winlogon desktop arrives and Caps Lock up reaches interceptTrackedKey:
+    // refuses doomed VK_LCONTROL key-up, preserves control.syntheticLeftDown, and releases on return to normal desktop/focus.
+    for (int blockMode = 0; blockMode < 2; ++blockMode) {
+        resetCheck();
+        window = fakeWindow();
+        hook = fakeKeyHook();
+        fakeForegroundWindow = fakeForegroundHwnd();
+        fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+        assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), WM_TIMER, holdTimer, 0) == 0);
+        assert(behavior.isHoldingControl() && capsDown && control.syntheticLeftDown && safetyTimerRunning);
+        capturedInputs.clear();
+        postedMessages.clear();
+        if (blockMode == 0) {
+            fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+        } else {
+            fakeInputDesktop = L"Winlogon";
+        }
+        assert(!interceptKey(caps, false));
+        assert(!acceptingInput && !behavior.isPressed() && !capsDown && control.syntheticLeftDown);
+        assert(capturedInputs.empty() && enabled && lastError == nullptr);
+        assert(safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
+        assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
+        assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
+        assert(hook == nullptr && hookUninstalls == 1 && control.syntheticLeftDown && capturedInputs.empty());
+        assert(enabled && lastError == nullptr && safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
+        postedMessages.clear();
+        if (blockMode == 0) {
+            fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+            foregroundChanged(nullptr, EVENT_SYSTEM_FOREGROUND, fakeForegroundHwnd(), 0, 0, 0, 0);
+        } else {
+            fakeInputDesktop = L"Default";
+            desktopSwitched(nullptr, EVENT_SYSTEM_DESKTOPSWITCH, nullptr, 0, 0, 0, 0);
+        }
+        assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
+        assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
+        assert(!control.syntheticLeftDown && acceptingInput && hook == fakeKeyHook() && !safetyTimerRunning);
+        assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
+        expectKey(capturedInputs[0][0], VK_LCONTROL, true);
+    }
 
     // Holding Control + elevated foreground when physical Left Control UP arrives preserves synthetic Control;
     // physical Left Control DOWN hands ownership to the physical key without calling SendInput.
@@ -4147,6 +4277,71 @@ int main() {
     assert(lastMessageBoxText.find(L"Escape could not be released") != std::wstring::npos
            && lastMessageBoxText.find(L"Quit NoCaps anyway?") != std::wstring::npos);
 
+    // handleClose (WM_CLOSE) on an inactive desktop (Winlogon) with pending Control or Escape (acceptedCount = UINT_MAX):
+    // must NOT exit silently or emit doomed SendInput; shows the normal-desktop warning and recovers on return to Default.
+    for (int keyMode = 0; keyMode < 2; ++keyMode) {
+        resetCheck();
+        window = fakeWindow();
+        hook = fakeKeyHook();
+        activeIcon = initialActive;
+        pausedIcon = initialPaused;
+        lastTrayIcon = initialActive;
+        if (keyMode == 0) {
+            assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), WM_TIMER, holdTimer, 0) == 0);
+            assert(behavior.isHoldingControl() && control.syntheticLeftDown);
+            capturedInputs.clear();
+        } else {
+            escapeReleasePending = true;
+        }
+        fakeInputDesktop = L"Winlogon";
+        fakeMessageBoxResult = IDNO;
+        assert(windowProcedure(fakeWindow(), WM_CLOSE, 0, 0) == 0);
+        assert(hook == nullptr && hookUninstalls == 1 && destroyWindowCalls == 0);
+        assert(capturedInputs.empty() && !behavior.isPressed() && !capsDown);
+        assert(keyMode == 0 ? control.syntheticLeftDown : escapeReleasePending);
+        assert(!enabled && !acceptingInput && releaseErrorPending && lastError != nullptr);
+        assert(safetyTimerRunning && safetyTimerInterval == fastSafetyInterval && workingSetTrims == 1);
+        const wchar_t* expectedPrefix = keyMode == 0 ? L"Control could not be released." : L"Escape could not be released.";
+        assert(messageBoxCalls == 1
+               && lastMessageBoxFlags == static_cast<UINT>(MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2)
+               && lastMessageBoxText.find(expectedPrefix) != std::wstring::npos
+               && lastMessageBoxText.find(L"Return to your normal desktop and try quitting again.") != std::wstring::npos
+               && lastMessageBoxText.find(L"Quit NoCaps anyway?") != std::wstring::npos);
+        assert(wideStringsEqual(trayStatusText(), L"Needs attention"));
+        // Still on Winlogon: safetyTimer skips doomed SendInput and keeps pending state + releaseErrorPending.
+        assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+        assert(capturedInputs.empty() && (keyMode == 0 ? control.syntheticLeftDown : escapeReleasePending)
+               && releaseErrorPending && lastError != nullptr && safetyTimerRunning);
+        // Returning to Default desktop: desktopSwitched -> refreshMessage releases the key and clears error to Paused.
+        fakeInputDesktop = L"Default";
+        postedMessages.clear();
+        desktopSwitched(nullptr, EVENT_SYSTEM_DESKTOPSWITCH, nullptr, 0, 0, 0, 0);
+        assert(postedMessages.size() == 1 && postedMessages[0] == refreshMessage);
+        assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
+        assert(!control.syntheticLeftDown && !escapeReleasePending && !releaseErrorPending && lastError == nullptr);
+        assert(!enabled && !safetyTimerRunning && wideStringsEqual(trayStatusText(), L"Paused"));
+        assert(capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
+        expectKey(capturedInputs[0][0], keyMode == 0 ? VK_LCONTROL : VK_ESCAPE, true);
+
+        // IDYES ("Quit NoCaps anyway?") on Winlogon destroys cleanly with zero doomed SendInput.
+        resetCheck();
+        window = fakeWindow();
+        hook = fakeKeyHook();
+        if (keyMode == 0) {
+            control.syntheticLeftDown = true;
+        } else {
+            escapeReleasePending = true;
+        }
+        fakeInputDesktop = L"Winlogon";
+        fakeMessageBoxResult = IDYES;
+        assert(windowProcedure(fakeWindow(), WM_CLOSE, 0, 0) == 0);
+        assert(hook == nullptr && destroyWindowCalls == 1 && capturedInputs.empty() && messageBoxCalls == 1);
+        assert(lastMessageBoxText.find(L"Return to your normal desktop and try quitting again.") != std::wstring::npos
+               && lastMessageBoxText.find(L"Quit NoCaps anyway?") != std::wstring::npos);
+        assert(windowProcedure(fakeWindow(), WM_DESTROY, 0, 0) == 0);
+        assert(capturedInputs.empty() && !safetyTimerRunning && postQuitMessageCalls == 1 && lastQuitCode == 0);
+    }
+
     // WM_QUERYENDSESSION / WM_ENDSESSION remain 100% non-blocking when an elevated window is foreground (acceptedCount = UINT_MAX).
     // Aborted shutdown (WM_ENDSESSION(FALSE)) preserves pending release while elevated and recovers on normal focus.
     resetCheck();
@@ -4186,29 +4381,89 @@ int main() {
     assert(windowProcedure(fakeWindow(), WM_DESTROY, 0, 0) == 0);
     assert(capturedInputs.empty() && !safetyTimerRunning && postQuitMessageCalls == 1 && lastQuitCode == 0);
 
-    // 12h. WM_DEVICECHANGE keyboard removal while foreground is elevated (acceptedCount = UINT_MAX):
-    // emits zero doomed SendInput, preserves control.syntheticLeftDown without clobbering physicalLeftDown, and recovers on normal focus.
+    // 12h. WM_DEVICECHANGE keyboard removal while foreground is elevated or desktop is Winlogon (acceptedCount = UINT_MAX)
+    // or SendInput fails: emits zero doomed SendInput, preserves pending synthetic state without clobbering physicalLeftDown,
+    // immediately updates the tray icon & tooltip without waiting for WM_TIMER, and recovers cleanly.
+    for (int failMode = 0; failMode < 3; ++failMode) {
+        resetCheck();
+        window = fakeWindow();
+        hook = fakeKeyHook();
+        activeIcon = initialActive;
+        pausedIcon = initialPaused;
+        lastTrayIcon = initialActive;
+        fakeForegroundWindow = fakeForegroundHwnd();
+        fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+        assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), WM_TIMER, holdTimer, 0) == 0);
+        assert(behavior.isHoldingControl() && capsDown && control.syntheticLeftDown);
+        capturedInputs.clear();
+        trayCalls.clear();
+        if (failMode == 0) {
+            fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+        } else if (failMode == 1) {
+            fakeInputDesktop = L"Winlogon";
+        } else {
+            acceptedCount = 0;
+        }
+        fakeAsyncLeftControlState = static_cast<SHORT>(0x8000);
+        assert(windowProcedure(fakeWindow(), WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE,
+                               reinterpret_cast<LPARAM>(&keyboardRemoved)) == TRUE);
+        assert(!behavior.isPressed() && !capsDown && !acceptingInput && control.syntheticLeftDown && !control.physicalLeftDown);
+        assert((failMode < 2 ? capturedInputs.empty() : capturedInputs.size() == 1) && enabled && lastError == nullptr
+               && safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
+        assert(wideStringsEqual(trayStatusText(), L"Waiting to release Control") && !trayShowsActiveIcon());
+        // Immediate tray update on WM_DEVICECHANGE (no 250 ms lag waiting for WM_TIMER).
+        assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_MODIFY
+               && trayCalls[0].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
+               && trayCalls[0].icon == initialPaused
+               && trayCalls[0].tip == std::wstring(appTitle) + L" - Waiting to release Control");
+        if (failMode == 0) {
+            fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+        } else if (failMode == 1) {
+            fakeInputDesktop = L"Default";
+        } else {
+            acceptedCount = std::numeric_limits<UINT>::max();
+        }
+        capturedInputs.clear();
+        fakeAsyncLeftControlState = 0;
+        assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+        assert(!control.syntheticLeftDown && !control.physicalLeftDown && acceptingInput && hook == fakeKeyHook());
+        assert(!safetyTimerRunning && capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
+        expectKey(capturedInputs[0][0], VK_LCONTROL, true);
+        assert(wideStringsEqual(trayStatusText(), L"Active") && trayShowsActiveIcon());
+        assert(trayCalls.size() == 2 && trayCalls[1].message == NIM_MODIFY
+               && trayCalls[1].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
+               && trayCalls[1].icon == initialActive
+               && trayCalls[1].tip == std::wstring(appTitle) + L" - Active");
+    }
+
+    // WM_DEVICECHANGE with failing escapeReleasePending also updates tray immediately without waiting for WM_TIMER,
+    // while a successful WM_DEVICECHANGE cancelPress() while active causes zero redundant tray updates.
     resetCheck();
     window = fakeWindow();
     hook = fakeKeyHook();
-    fakeForegroundWindow = fakeForegroundHwnd();
-    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
-    assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), WM_TIMER, holdTimer, 0) == 0);
-    assert(behavior.isHoldingControl() && capsDown && control.syntheticLeftDown);
-    capturedInputs.clear();
-    fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
-    fakeAsyncLeftControlState = static_cast<SHORT>(0x8000);
+    activeIcon = initialActive;
+    pausedIcon = initialPaused;
+    lastTrayIcon = initialActive;
+    escapeReleasePending = true;
+    fakeInputDesktop = L"Winlogon";
     assert(windowProcedure(fakeWindow(), WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE,
                            reinterpret_cast<LPARAM>(&keyboardRemoved)) == TRUE);
-    assert(!behavior.isPressed() && !capsDown && !acceptingInput && control.syntheticLeftDown && !control.physicalLeftDown);
-    assert(capturedInputs.empty() && enabled && lastError == nullptr
+    assert(!acceptingInput && escapeReleasePending && capturedInputs.empty()
            && safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
-    fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
-    fakeAsyncLeftControlState = 0;
+    assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_MODIFY
+           && trayCalls[0].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
+           && trayCalls[0].icon == initialPaused
+           && trayCalls[0].tip == std::wstring(appTitle) + L" - Waiting to release Escape");
+    fakeInputDesktop = L"Default";
     assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
-    assert(!control.syntheticLeftDown && !control.physicalLeftDown && acceptingInput && hook == fakeKeyHook());
-    assert(!safetyTimerRunning && capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
-    expectKey(capturedInputs[0][0], VK_LCONTROL, true);
+    assert(!escapeReleasePending && acceptingInput && !safetyTimerRunning && capturedInputs.size() == 1);
+    expectKey(capturedInputs[0][0], VK_ESCAPE, true);
+    assert(trayCalls.size() == 2 && trayCalls[1].icon == initialActive
+           && trayCalls[1].tip == std::wstring(appTitle) + L" - Active");
+    // Successful active WM_DEVICECHANGE cancellation leaves tray untouched (zero extra Shell_NotifyIconW calls).
+    assert(windowProcedure(fakeWindow(), WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE,
+                           reinterpret_cast<LPARAM>(&keyboardRemoved)) == TRUE);
+    assert(acceptingInput && trayCalls.size() == 2);
 
     // WM_DEVICECHANGE while releaseErrorPending and elevated does not clear releaseErrorPending until normal focus returns.
     resetCheck();
@@ -4389,42 +4644,52 @@ int main() {
         assert(mouseHook == nullptr && mouseHookUninstalls == 1 && mouseHookInstalls == mouseHookUninstalls);
     }
 
-    for (int keyMode = 0; keyMode < 2; ++keyMode) {
-        resetCheck();
-        window = fakeWindow();
-        hook = fakeKeyHook();
-        fakeForegroundWindow = fakeForegroundHwnd();
-        fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
-        assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
-        assert(mouseHook == fakeMouseHook());
-        if (keyMode == 0) {
-            control.syntheticLeftDown = true;
-        } else {
-            escapeReleasePending = true;
+    for (int blockMode = 0; blockMode < 2; ++blockMode) {
+        for (int keyMode = 0; keyMode < 2; ++keyMode) {
+            resetCheck();
+            window = fakeWindow();
+            hook = fakeKeyHook();
+            fakeForegroundWindow = fakeForegroundHwnd();
+            fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+            assert(interceptKey(caps, true) && windowProcedure(fakeWindow(), armMouseHookMessage, pendingGeneration, 0) == 0);
+            assert(mouseHook == fakeMouseHook());
+            if (keyMode == 0) {
+                control.syntheticLeftDown = true;
+            } else {
+                escapeReleasePending = true;
+            }
+            if (blockMode == 0) {
+                fakeInputDesktop = L"Winlogon";
+            } else {
+                fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
+            }
+            postedMessages.clear();
+            auto blockedClick = makeMouse();
+            assert(callMouseHook(HC_ACTION, WM_LBUTTONDOWN, reinterpret_cast<LPARAM>(&blockedClick)) == 0);
+            assert(nextHookCalls == 1 && !acceptingInput && !capsDown && !behavior.isPressed());
+            assert(!holdTimerRunning && holdTimerKills == 1 && capturedInputs.empty());
+            assert(enabled && lastError == nullptr && safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
+            assert(keyMode == 0 ? control.syntheticLeftDown : escapeReleasePending);
+            assert(mouseHook == fakeMouseHook() && mouseHookUninstalls == 0);
+            assert(postedMessages.size() == 2 && postedMessages[0] == refreshMessage
+                   && postedMessages[1] == disarmMouseHookMessage);
+            assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
+            assert(mouseHook == nullptr && mouseHookUninstalls == 1);
+            assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
+            assert(hook == nullptr && hookUninstalls == 1 && capturedInputs.empty());
+            assert(keyMode == 0 ? control.syntheticLeftDown : escapeReleasePending);
+            assert(enabled && lastError == nullptr && safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
+            if (blockMode == 0) {
+                fakeInputDesktop = L"Default";
+            } else {
+                fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
+            }
+            assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
+            assert(!control.syntheticLeftDown && !escapeReleasePending && acceptingInput && hook == fakeKeyHook());
+            assert(!safetyTimerRunning && capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
+            expectKey(capturedInputs[0][0], keyMode == 0 ? VK_LCONTROL : VK_ESCAPE, true);
+            assert(mouseHookInstalls == mouseHookUninstalls && openHandleBalance == 0);
         }
-        fakeForegroundIntegrity = SECURITY_MANDATORY_HIGH_RID;
-        postedMessages.clear();
-        auto elevatedClick = makeMouse();
-        assert(callMouseHook(HC_ACTION, WM_LBUTTONDOWN, reinterpret_cast<LPARAM>(&elevatedClick)) == 0);
-        assert(nextHookCalls == 1 && !acceptingInput && !capsDown && !behavior.isPressed());
-        assert(!holdTimerRunning && holdTimerKills == 1 && capturedInputs.empty());
-        assert(enabled && lastError == nullptr && safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
-        assert(keyMode == 0 ? control.syntheticLeftDown : escapeReleasePending);
-        assert(mouseHook == fakeMouseHook() && mouseHookUninstalls == 0);
-        assert(postedMessages.size() == 2 && postedMessages[0] == refreshMessage
-               && postedMessages[1] == disarmMouseHookMessage);
-        assert(windowProcedure(fakeWindow(), disarmMouseHookMessage, 0, 0) == 0);
-        assert(mouseHook == nullptr && mouseHookUninstalls == 1);
-        assert(windowProcedure(fakeWindow(), refreshMessage, 0, 0) == 0);
-        assert(hook == nullptr && hookUninstalls == 1 && capturedInputs.empty());
-        assert(keyMode == 0 ? control.syntheticLeftDown : escapeReleasePending);
-        assert(enabled && lastError == nullptr && safetyTimerRunning && safetyTimerInterval == fastSafetyInterval);
-        fakeForegroundIntegrity = SECURITY_MANDATORY_MEDIUM_RID;
-        assert(windowProcedure(fakeWindow(), WM_TIMER, safetyTimer, 0) == 0);
-        assert(!control.syntheticLeftDown && !escapeReleasePending && acceptingInput && hook == fakeKeyHook());
-        assert(!safetyTimerRunning && capturedInputs.size() == 1 && capturedInputs[0].size() == 1);
-        expectKey(capturedInputs[0][0], keyMode == 0 ? VK_LCONTROL : VK_ESCAPE, true);
-        assert(mouseHookInstalls == mouseHookUninstalls && openHandleBalance == 0);
     }
 
     // 13f. Physical Left Control held + sub-180 ms mouse chord promotes cleanly without duplicate VK_LCONTROL down.

@@ -638,9 +638,10 @@ bool releaseKey(WORD key) {
 
 bool releaseKeys() {
     if (!control.needsRelease()) control.released();
-    // UIPI silently drops SendInput to an elevated foreground window while still returning count,
-    // so refuse to emit key-ups until focus leaves the elevated window.
-    if ((control.needsRelease() || escapeReleasePending) && foregroundWindowIsElevated()) {
+    // SendInput targets the thread desktop and UIPI silently drops it to elevated windows while still
+    // returning count, so refuse to emit key-ups until our desktop is active and focus is non-elevated.
+    if ((control.needsRelease() || escapeReleasePending)
+        && (!inputDesktopIsActive() || foregroundWindowIsElevated())) {
         return false;
     }
     if (control.needsRelease() && releaseKey(VK_LCONTROL)) control.released();
@@ -958,11 +959,11 @@ bool toggleLogin() {
 
 const wchar_t* trayStatusText() noexcept {
     if (lastError) return L"Needs attention";
-    if (!enabled) return L"Paused";
     if (!acceptingInput) {
         if (control.syntheticLeftDown) return L"Waiting to release Control";
         if (escapeReleasePending) return L"Waiting to release Escape";
     }
+    if (!enabled) return L"Paused";
     if (!sessionNotificationRegistered) return L"Waiting for your session";
     return acceptingInput ? L"Active" : L"Waiting for your desktop";
 }
@@ -1468,7 +1469,7 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
             if (!control.syntheticLeftDown) {
                 control.physicalLeftDown = (getAsyncKeyState(VK_LCONTROL) & 0x8000) != 0;
             }
-            if (clearResolvedReleaseError()) updateTray();
+            if (clearResolvedReleaseError() || !acceptingInput) updateTray();
         }
         return TRUE;
     case WM_QUERYENDSESSION:
