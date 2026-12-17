@@ -2823,16 +2823,19 @@ int main() {
     assert(!sessionActive && !acceptingInput && hook == nullptr && hookInstalls == 0 && wtsQueryCalls == 1 && wtsFreeCalls == 0);
     assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Waiting for your desktop");
 
-    // Defense-in-depth: even if WTSActive heals sessionActive, a non-interactive Winlogon desktop still blocks hooking.
+    // Opening the menu on a non-interactive Winlogon desktop returns early without mutating state,
+    // querying WTS, arming the safety timer, or tracking a popup menu on the background desktop.
     resetCheck();
+    sleeping = true;
     sessionActive = false;
     acceptingInput = false;
     hook = nullptr;
     fakeSessionState = WTSActive;
     fakeInputDesktop = L"Winlogon";
     assert(windowProcedure(nullptr, trayMessage, packAnchor(142, 242), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
-    assert(sessionActive && !acceptingInput && hook == nullptr && safetyTimerRunning);
-    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Waiting for your desktop");
+    assert(sleeping && !sessionActive && !acceptingInput && hook == nullptr && !safetyTimerRunning
+           && safetyTimerSets == 0 && wtsQueryCalls == 0 && createMenuCalls == 0 && trackMenuCalls == 0
+           && setForegroundCalls == 0 && menuItems.empty() && workingSetTrims == 0);
 
     // Stale sleeping + Caps Lock toggled ON transitions cleanly to Needs attention on menu open.
     resetCheck();
@@ -2933,24 +2936,24 @@ int main() {
     assert(behavior.isPending() && capsDown && lastError == nullptr && workingSetTrims == 0);
     assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Active");
 
-    // Opening the menu while active on a stale desktop switches cleanly to Waiting for your desktop.
+    // Opening the menu (or focusing a modal) while the input desktop is Winlogon is a clean UI no-op.
     resetCheck();
+    window = fakeWindow();
     hook = fakeKeyHook();
     activeIcon = initialActive;
     pausedIcon = initialPaused;
     lastTrayIcon = initialActive;
     fakeInputDesktop = L"Winlogon";
     fakeTrackCommand = 0;
-    assert(windowProcedure(nullptr, trayMessage, packAnchor(70, 80), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
-    assert(enabled && !acceptingInput && hook == nullptr && hookUninstalls == 1 && safetyTimerRunning);
-    assert(trayCalls.size() == 1 && trayCalls[0].message == NIM_MODIFY
-           && trayCalls[0].flags == static_cast<UINT>(NIF_ICON | NIF_TIP | NIF_SHOWTIP)
-           && trayCalls[0].icon == initialPaused
-           && trayCalls[0].tip == std::wstring(appTitle) + L" - Waiting for your desktop");
-    assert(menuItems.size() == 6
-           && menuItems[0].flags == static_cast<UINT>(MF_STRING | MF_DISABLED | MF_GRAYED)
-           && menuItems[0].text == std::wstring(appTitle) + L" - Waiting for your desktop");
-    assert(workingSetTrims == 1);
+    assert(windowProcedure(fakeWindow(), trayMessage, packAnchor(70, 80), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(enabled && acceptingInput && hook == fakeKeyHook() && hookUninstalls == 0 && !safetyTimerRunning
+           && createMenuCalls == 0 && trackMenuCalls == 0 && setForegroundCalls == 0
+           && trayCalls.empty() && menuItems.empty() && workingSetTrims == 0);
+    modalUiOpen = true;
+    fakeLastActivePopup = fakePopupWindow();
+    assert(windowProcedure(fakeWindow(), trayMessage, packAnchor(70, 80), MAKELPARAM(WM_CONTEXTMENU, 1)) == 0);
+    assert(getLastActivePopupCalls == 0 && setForegroundCalls == 0 && createMenuCalls == 0 && trackMenuCalls == 0
+           && modalUiOpen);
 
     // Paused state + NIN_KEYSELECT anchor + Caps Lock ON stays Paused (user intentionally paused) and trims working set on cancel.
     resetCheck();
@@ -3494,6 +3497,58 @@ int main() {
     };
     assert(windowProcedure(fakeWindow(), WM_CLOSE, 0, 0) == 0);
     assert(!modalUiOpen && messageBoxCalls == 1 && destroyWindowCalls == 0 && workingSetTrims == 1);
+
+    // reopenMessage while locked (!sessionActive, sleeping, WTSActive, Winlogon desktop) neither opens TrackPopupMenu,
+    // nor mutates sessionActive/sleeping, nor arms the 250 ms fastSafetyInterval timer.
+    resetCheck();
+    window = fakeWindow();
+    sessionActive = false;
+    sleeping = true;
+    acceptingInput = false;
+    hook = nullptr;
+    fakeSessionState = WTSActive;
+    fakeInputDesktop = L"Winlogon";
+    assert(windowProcedure(fakeWindow(), reopenMessage, 0, 0) == 0);
+    assert(!sessionActive && sleeping && !acceptingInput && hook == nullptr && hookInstalls == 0);
+    assert(!safetyTimerRunning && safetyTimerSets == 0 && safetyTimerInterval == 0);
+    assert(wtsQueryCalls == 0 && createMenuCalls == 0 && trackMenuCalls == 0 && setForegroundCalls == 0
+           && getLastActivePopupCalls == 0 && getCursorPosCalls == 0 && postedMessages.empty()
+           && workingSetTrims == 0 && !modalUiOpen);
+
+    // reopenMessage on Winlogon with a modal popup open also returns early without focusing background UI.
+    modalUiOpen = true;
+    fakeLastActivePopup = fakePopupWindow();
+    assert(windowProcedure(fakeWindow(), reopenMessage, 0, 0) == 0);
+    assert(getLastActivePopupCalls == 0 && setForegroundCalls == 0 && createMenuCalls == 0 && trackMenuCalls == 0
+           && !safetyTimerRunning && modalUiOpen);
+    modalUiOpen = false;
+
+    // reopenMessage on a secure desktop (sessionActive == true, Winlogon) or when OpenInputDesktop fails is also a no-op.
+    sessionActive = true;
+    sleeping = false;
+    assert(windowProcedure(fakeWindow(), reopenMessage, 0, 0) == 0);
+    assert(createMenuCalls == 0 && trackMenuCalls == 0 && setForegroundCalls == 0 && !safetyTimerRunning
+           && safetyTimerSets == 0 && hook == nullptr);
+    fakeInputDesktop = L"Default";
+    openDesktopSucceeds = false;
+    sessionActive = false;
+    sleeping = true;
+    assert(windowProcedure(fakeWindow(), reopenMessage, 0, 0) == 0);
+    assert(!sessionActive && sleeping && createMenuCalls == 0 && trackMenuCalls == 0 && setForegroundCalls == 0
+           && !safetyTimerRunning && safetyTimerSets == 0 && wtsQueryCalls == 0);
+
+    // Once back on the active Default desktop, reopenMessage recovers cleanly and opens the menu as usual.
+    openDesktopSucceeds = true;
+    fakeInputDesktop = L"Default";
+    fakeCursorPos = {320, 240};
+    fakeTrackCommand = 0;
+    assert(windowProcedure(fakeWindow(), reopenMessage, 0, 0) == 0);
+    assert(sessionActive && !sleeping && acceptingInput && hook == fakeKeyHook() && hookInstalls == 1);
+    assert(!safetyTimerRunning && wtsQueryCalls == 1 && wtsFreeCalls == 1);
+    assert(createMenuCalls == 1 && trackMenuCalls == 1 && destroyMenuCalls == 1 && setForegroundCalls == 1
+           && lastForegroundWindow == fakeWindow() && lastTrackPoint.x == 320 && lastTrackPoint.y == 240);
+    assert(menuItems.size() == 6 && menuItems[0].text == std::wstring(appTitle) + L" - Active");
+    assert(postedMessages.size() == 1 && postedMessages[0] == WM_NULL && workingSetTrims == 1);
 
     // 12. Elevated foreground detection (UIPI), foregroundChanged hook, and stuck-Control prevention.
     // 12a. foregroundWindowIsElevated() edge cases + own-token caching + zero handle leaks.

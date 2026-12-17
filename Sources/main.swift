@@ -626,6 +626,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, AppLif
     }
 
     func handleReopen() -> Bool {
+        guard isConsoleSession(), !isScreenLocked() else {
+            return false
+        }
         if lifecycle.focusExistingModalAlert() {
             return false
         }

@@ -2097,6 +2097,71 @@ private func checkEventTapValidationAndRecovery(in directory: URL) throws {
     let idleTap4 = mouseController.ports(for: .idleMouse)[3]
     check(CFMachPortIsValid(idleTap4) && mouseController.isEnabled(idleTap4))
 
+    // Transient createTap(.idleMouse) failure during enterIdle() latches hot paths, then recovers on start() tap reuse.
+    var idleRetryCurrent = [caps]
+    let idleRetryKbd = KeyboardMapping.Keyboard(
+        id: "retry-idle",
+        readProperty: { idleRetryCurrent as CFArray },
+        writeMappings: { idleRetryCurrent = $0 })
+    let idleRetryJournalURL = directory.appendingPathComponent("retry-idle.plist")
+    let idleRetryMapping = KeyboardMapping(journalURL: idleRetryJournalURL, keyboards: { [idleRetryKbd] })
+    let idleRetryController = FakeTapController()
+    idleRetryController.failCreateKinds.insert(.idleMouse)
+    var idleRetryCreateCalls = 0
+    let idleRetryBaseDriver = idleRetryController.makeDriver()
+    let idleRetryDriver = KeyRemapper.TapDriver(
+        create: { kind in
+            if kind == .idleMouse { idleRetryCreateCalls += 1 }
+            return idleRetryBaseDriver.create(kind)
+        },
+        isValid: idleRetryBaseDriver.isValid,
+        setEnabled: idleRetryBaseDriver.setEnabled,
+        isEnabled: idleRetryBaseDriver.isEnabled,
+        invalidate: idleRetryBaseDriver.invalidate
+    )
+    let idleRetryRemapper = KeyRemapper(
+        mapping: idleRetryMapping,
+        eventCollector: { _, _ in },
+        secureInputEnabled: { false },
+        physicalFlags: { [] },
+        tapDriver: idleRetryDriver)
+    try idleRetryRemapper.updateSession(isActive: true)
+    let idleRetryInitialCount = try idleRetryRemapper.start()
+    check(idleRetryInitialCount == 1 && idleRetryRemapper.isRunning)
+    check(idleRetryController.ports(for: .keyboard).count == 1 && idleRetryCreateCalls == 0)
+    check(idleRetryRemapper.enterIdle() && idleRetryRemapper.isIdle)
+    check(idleRetryCreateCalls == 1 && idleRetryController.ports(for: .idleMouse).isEmpty)
+    // Transient failure clears, yet hot-path rearm and idle re-entry stay latched and do NOT spin tap creation.
+    idleRetryController.failCreateKinds.remove(.idleMouse)
+    idleRetryRemapper.rearmIdleMouseTap()
+    check(idleRetryCreateCalls == 1 && idleRetryController.ports(for: .idleMouse).isEmpty)
+    let idleRetryWake = keyboardEvent(kVK_ANSI_A, type: .keyDown)
+    check(
+        idleRetryRemapper.handle(proxy: nil, type: .keyDown, event: idleRetryWake)?.takeUnretainedValue()
+            === idleRetryWake)
+    check(!idleRetryRemapper.isIdle && idleRetryRemapper.enterIdle() && idleRetryRemapper.isIdle)
+    check(idleRetryCreateCalls == 1 && idleRetryController.ports(for: .idleMouse).isEmpty)
+    // Explicit start() reusing the valid keyboard eventTap clears idleMouseTapAttempted so next enterIdle() recovers.
+    let idleRetryReuseCount = try idleRetryRemapper.start()
+    check(idleRetryReuseCount == 1 && idleRetryController.ports(for: .keyboard).count == 1)
+    check(idleRetryCreateCalls == 1 && !idleRetryRemapper.isIdle)
+    check(idleRetryRemapper.enterIdle() && idleRetryRemapper.isIdle)
+    check(idleRetryCreateCalls == 2 && idleRetryController.ports(for: .idleMouse).count == 1)
+    let recoveredIdleTap = idleRetryController.ports(for: .idleMouse)[0]
+    check(CFMachPortIsValid(recoveredIdleTap) && idleRetryController.isEnabled(recoveredIdleTap))
+    // Re-running start() with a valid idleMouseTap disables and reuses it on next enterIdle() without recreating.
+    let idleRetrySteadyCount = try idleRetryRemapper.start()
+    check(idleRetrySteadyCount == 1 && idleRetryController.ports(for: .keyboard).count == 1)
+    check(!idleRetryController.isEnabled(recoveredIdleTap))
+    check(idleRetryRemapper.enterIdle() && idleRetryRemapper.isIdle)
+    check(
+        idleRetryCreateCalls == 2 && idleRetryController.ports(for: .idleMouse).count == 1
+            && idleRetryController.isEnabled(recoveredIdleTap))
+    let idleRetryStopped = try idleRetryRemapper.stop()
+    check(idleRetryStopped)
+    check(idleRetryCurrent == [caps] && !FileManager.default.fileExists(atPath: idleRetryJournalURL.path))
+    check(idleRetryController.createdByKind.values.flatMap { $0 }.allSatisfy { !CFMachPortIsValid($0) })
+
     // stop() cleans up all taps and restores Caps Lock cleanly.
     let mouseStopped = try mouseRemapper.stop()
     check(mouseStopped)

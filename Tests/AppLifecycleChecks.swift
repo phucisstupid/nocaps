@@ -1355,12 +1355,39 @@ private func checkScreenSleepSessionAndMenu() {
     lifecycle.handleScreenLockChanged(locked: false)
     check(!lifecycle.screenLocked && host.isRemapperRunning)
 
-    // Menu opening clears screenAsleep and screenLocked and performs a full permission + keyboard refresh.
+    // Menu opening while the screen is still locked keeps screenLocked true and stays paused without starting.
+    host.screenLocked = true
+    lifecycle.handleScreenSleepChanged(sleeping: true)
+    lifecycle.handleScreenLockChanged(locked: true)
+    check(lifecycle.screenAsleep && lifecycle.screenLocked && !host.isRemapperRunning)
+    host.callOrder.removeAll()
+    lifecycle.handleMenuWillOpen()
+    check(
+        !lifecycle.screenAsleep && lifecycle.screenLocked && !host.isRemapperRunning
+            && lifecycle.isPaused && lifecycle.safetyMode == .off
+            && lifecycle.statusSnapshot.statusText == "paused while screen is locked"
+            && !host.callOrder.contains("start"))
+
+    // Menu opening reconciles screenLocked = host.isScreenLocked() and self-heals a dropped unlock notification.
+    host.screenLocked = false
     lifecycle.handleScreenSleepChanged(sleeping: true)
     lifecycle.handleScreenLockChanged(locked: true)
     check(lifecycle.screenAsleep && lifecycle.screenLocked && !host.isRemapperRunning)
     lifecycle.handleMenuWillOpen()
     check(!lifecycle.screenAsleep && !lifecycle.screenLocked && host.isRemapperRunning)
+
+    // Menu opening while unlocked in state but actually locked on host stops remapping instead of keeping it active.
+    host.screenLocked = true
+    host.callOrder.removeAll()
+    lifecycle.handleMenuWillOpen()
+    check(
+        lifecycle.screenLocked && !host.isRemapperRunning && lifecycle.isPaused
+            && lifecycle.safetyMode == .off
+            && lifecycle.statusSnapshot.statusText == "paused while screen is locked"
+            && host.callOrder == ["stop"])
+    host.screenLocked = false
+    lifecycle.handleMenuWillOpen()
+    check(!lifecycle.screenLocked && host.isRemapperRunning)
 
     // Menu opening recovers from dropped didWake / sessionDidBecomeActive when back on the console session.
     lifecycle.handleScreenSleepChanged(sleeping: true)
@@ -2521,7 +2548,7 @@ func checkMainHost(in directory: URL) throws {
                 && button.toolTipSetCount == 3)
     }
 
-    // 4. AppDelegate.applicationShouldHandleReopen / handleReopen: modal focus vs status button performClick.
+    // 4. AppDelegate.applicationShouldHandleReopen / handleReopen: modal focus, status button performClick, and locked/off-console guards.
     do {
         let delegate = AppDelegate()
         check(
@@ -2529,15 +2556,34 @@ func checkMainHost(in directory: URL) throws {
         let button = TrackingStatusButton()
         var focusModalCalls = 0
         var hasExternalModal = false
+        var consoleSession = true
+        var screenLocked = false
+        var startRemapperCalls = 0
         delegate.testStatusButton = button
         delegate.testHooks = AppDelegate.TestHooks(
+            sessionIsActive: { consoleSession },
+            isRemapperRunning: { false },
+            hasRemapperEventTap: { false },
+            isRemapperIdle: { false },
+            isRemapperKeyPressed: { false },
             hasModalWindow: { hasExternalModal },
+            isConsoleSession: { consoleSession },
+            isScreenLocked: { screenLocked },
+            isSecureInputEnabled: { false },
+            checkAccessStatus: { .granted },
+            hasAllApplicationsTrust: { true },
+            startRemapper: {
+                startRemapperCalls += 1
+                return 1
+            },
+            stopRemapper: { true },
+            updateSession: { _ in },
             focusModalWindow: { focusModalCalls += 1 }
         )
 
         // No modal open: opens status menu via performClick(nil) and returns false.
         check(!delegate.handleReopen())
-        check(button.performClickCount == 1 && focusModalCalls == 0)
+        check(button.performClickCount == 1 && focusModalCalls == 0 && startRemapperCalls == 0)
 
         // Modal alert open via lifecycle.performModalAlert: focuses existing modal without clicking status button.
         delegate.appLifecycle.performModalAlert(fallback: ()) {
@@ -2552,6 +2598,31 @@ func checkMainHost(in directory: URL) throws {
         hasExternalModal = false
         check(!delegate.handleReopen())
         check(button.performClickCount == 2 && focusModalCalls == 2)
+
+        // Locked screen: returns false without clicking statusButton, focusing modals, or starting remapping.
+        screenLocked = true
+        check(!delegate.handleReopen())
+        hasExternalModal = true
+        check(!delegate.handleReopen())
+        hasExternalModal = false
+        delegate.appLifecycle.performModalAlert(fallback: ()) {
+            check(!delegate.handleReopen())
+        }
+        check(button.performClickCount == 2 && focusModalCalls == 2 && startRemapperCalls == 0)
+
+        // Off-console session: returns false without clicking statusButton, focusing modals, or starting remapping.
+        screenLocked = false
+        consoleSession = false
+        check(!delegate.handleReopen())
+        hasExternalModal = true
+        check(!delegate.handleReopen())
+        hasExternalModal = false
+        check(button.performClickCount == 2 && focusModalCalls == 2 && startRemapperCalls == 0)
+
+        // Back on unlocked console session: reopen works normally again.
+        consoleSession = true
+        check(!delegate.handleReopen())
+        check(button.performClickCount == 3 && focusModalCalls == 2 && startRemapperCalls == 0)
     }
 
     // 5. AppDelegate.promptForPermissions: never steals focus when already trusted; activates only for modals or requestAccess.
@@ -3169,6 +3240,8 @@ func checkMainHost(in directory: URL) throws {
         let button = TrackingStatusButton()
         var focusModalCalls = 0
         var hasExternalModal = false
+        var consoleSession = true
+        var screenLocked = false
 
         func waitFor(_ predicate: () -> Bool) {
             let deadline = Date(timeIntervalSinceNow: 1.0)
@@ -3182,6 +3255,8 @@ func checkMainHost(in directory: URL) throws {
             delegate.testStatusButton = button
             delegate.testHooks = AppDelegate.TestHooks(
                 hasModalWindow: { hasExternalModal },
+                isConsoleSession: { consoleSession },
+                isScreenLocked: { screenLocked },
                 focusModalWindow: { focusModalCalls += 1 }
             )
             delegate.testRegisterReopenObserver(name: uniqueName)
@@ -3202,6 +3277,30 @@ func checkMainHost(in directory: URL) throws {
             waitFor { focusModalCalls == 1 }
             check(button.performClickCount == 1 && focusModalCalls == 1)
             hasExternalModal = false
+
+            // Distributed reopen while locked or off-console is ignored without clicking the status button.
+            screenLocked = true
+            postReopenNotification(name: uniqueName.rawValue)
+            let lockedDrain = Date(timeIntervalSinceNow: 0.05)
+            while Date() < lockedDrain {
+                RunLoop.main.run(mode: .default, before: lockedDrain)
+            }
+            check(button.performClickCount == 1 && focusModalCalls == 1)
+
+            screenLocked = false
+            consoleSession = false
+            postReopenNotification(name: uniqueName.rawValue)
+            let offConsoleDrain = Date(timeIntervalSinceNow: 0.05)
+            while Date() < offConsoleDrain {
+                RunLoop.main.run(mode: .default, before: offConsoleDrain)
+            }
+            check(button.performClickCount == 1 && focusModalCalls == 1)
+
+            // Once unlocked on console again, distributed reopen opens the menu normally.
+            consoleSession = true
+            postReopenNotification(name: uniqueName.rawValue)
+            waitFor { button.performClickCount == 2 }
+            check(button.performClickCount == 2 && focusModalCalls == 1)
         }
 
         // After AppDelegate.deinit unregisters its distributed observer, posting again must be a clean no-op.
@@ -3210,7 +3309,7 @@ func checkMainHost(in directory: URL) throws {
         while Date() < drainDeadline {
             RunLoop.main.run(mode: .default, before: drainDeadline)
         }
-        check(button.performClickCount == 1 && focusModalCalls == 1)
+        check(button.performClickCount == 2 && focusModalCalls == 1)
     }
 
     // 10. AppDelegate.toggleLaunchAtLogin(): all SMAppService branches, error handling, modal guard, and menu refresh.

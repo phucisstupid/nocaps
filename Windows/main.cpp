@@ -1314,6 +1314,7 @@ void handleClose(HWND handle) {
 }
 
 void showMenu(WPARAM anchor) {
+    if (!inputDesktopIsActive()) return;
     if (modalUiOpen) {
         focusModalPopup();
         return;
@@ -1387,6 +1388,7 @@ LRESULT CALLBACK windowProcedure(HWND handle, UINT message, WPARAM wParam, LPARA
         refresh();
         return 0;
     case reopenMessage:
+        if (!inputDesktopIsActive()) return 0;
         if (modalUiOpen) {
             focusModalPopup();
         } else {

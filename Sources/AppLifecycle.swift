@@ -339,7 +339,7 @@ final class AppLifecycle {
 
     func handleMenuWillOpen() {
         screenAsleep = false
-        screenLocked = false
+        screenLocked = host.isScreenLocked()
         guard resumeConsoleSessionIfNeeded() else { return }
         refresh(checkPermission: true, keyboardsChanged: true)
     }

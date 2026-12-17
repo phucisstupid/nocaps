@@ -322,6 +322,9 @@ final class KeyRemapper {
             abortStart(restoreMapping: true)
             throw error
         }
+        if idleMouseTap == nil {
+            idleMouseTapAttempted = false
+        }
         prepareHeldMouseTap(retryMissing: true)
         return count
     }
