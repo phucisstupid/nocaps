@@ -120,7 +120,7 @@ try {
                 }
             }
         )
-        return , $entries
+        return $entries
     }
 
     function Read-PeResourceDataPayload([byte[]]$Bytes, [int64]$ResRootOffset, [int64]$ResLimit, [int64]$DataEntryRelOffset, [object[]]$Sections, [int64]$SizeOfHeaders) {
